@@ -2968,7 +2968,9 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         height: 36px;
                         spacing: 8px;
-                        alignment: start;
+                        // No alignment: start here — it packs the row
+                        // left and defeats the stretch spacer, stranding
+                        // Scan/+ mid-row instead of at the right edge.
                         Text {
                             text: "Computers";
                             color: Theme.text;
@@ -3033,8 +3035,9 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
-                            // to the right edge.
-                            alignment: start;
+                            // to the right edge. No alignment: start — it
+                            // would pack the row left and strand the 3-dot
+                            // wherever the fixed columns end.
                             // SET-03: one-based index, left-aligned so it
                             // starts at the box edge; numbers renumber
                             // automatically after a delete.
@@ -3870,7 +3873,8 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         height: 36px;
                         spacing: 8px;
-                        alignment: start;
+                        // No alignment: start (see Devices header): the
+                        // spacer must push Scan/+ to the right edge.
                         Text {
                             text: "Allowed connections";
                             color: Theme.text;
@@ -3935,8 +3939,9 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
-                            // to the right edge.
-                            alignment: start;
+                            // to the right edge. No alignment: start — it
+                            // would pack the row left and strand the 3-dot
+                            // wherever the fixed columns end.
                             // SET-03: one-based index, left-aligned so it
                             // starts at the box edge; numbers renumber
                             // automatically after a delete.
