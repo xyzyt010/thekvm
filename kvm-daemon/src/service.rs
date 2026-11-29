@@ -1635,6 +1635,83 @@ pub(crate) fn interactive_session_active() -> bool {
     false
 }
 
+/// True when the console is showing a lock screen (Windows) or a locked
+/// user session (Linux). Distinct from [`interactive_session_active`]: at a
+/// Windows lock screen a user IS logged in, so the username check alone
+/// would suppress the pre-login controller in the very situation the
+/// lock-screen opt-in exists for. A locked console has nobody who can
+/// approve a link, so both directions must run unattended there.
+#[cfg(target_os = "windows")]
+pub(crate) fn screen_locked() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    let mut locked = false;
+    while more {
+        let units: Vec<u16> = entry
+            .szExeFile
+            .iter()
+            .copied()
+            .take_while(|unit| *unit != 0)
+            .collect();
+        if String::from_utf16_lossy(&units).eq_ignore_ascii_case("LogonUI.exe") {
+            locked = true;
+            break;
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    locked
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn screen_locked() -> bool {
+    // A greeter is already covered by !interactive_session_active(). Here we
+    // only need a locked graphical session (gnome-shell/light-locker/dmrc).
+    let Ok(output) = std::process::Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(id) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(info) = std::process::Command::new("loginctl")
+            .args(["show-session", id, "-p", "LockedHint", "-p", "State"])
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&info.stdout);
+        let locked = text.lines().any(|f| f.trim() == "LockedHint=yes");
+        let active = text.lines().any(|f| f.trim() == "State=active");
+        if locked && active {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub(crate) fn screen_locked() -> bool {
+    false
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) fn interactive_session_active() -> bool {
     false
@@ -11284,7 +11361,11 @@ pub async fn run() -> Result<()> {
                 // default OFF): at a fresh greeter/lock screen the local
                 // user must always be able to drive THIS machine — the app
                 // launch re-opens the link at login instead.
-                if ui_present() || interactive_session_active() {
+                // At a lock screen there is nobody to approve anything: the
+                // service controller must drive in BOTH directions there,
+                // exactly as it does at a fresh greeter. Only an actively
+                // used desktop (or a live UI) suppresses it.
+                if ui_present() || (interactive_session_active() && !screen_locked()) {
                     tokio::select! {
                         _ = shutdown_notifier().notified() => return,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -11368,7 +11449,10 @@ pub async fn run() -> Result<()> {
                 // sitting at — at its greeter/lock screen — is a trap for
                 // the local user, not a convenience. Only a deliberate
                 // allow_prelogin_auto_connect opts a station in.
-                let unattended = !present && !interactive_session_active();
+                // Locked console counts as unattended on both OSes: the
+                // lock-screen opt-in is exactly the permission to drive a
+                // machine nobody is sitting at.
+                let unattended = !present && (!interactive_session_active() || screen_locked());
                 let target_address = cfg
                     .auto_connect_address
                     .clone()
@@ -11751,7 +11835,7 @@ async fn handle_connection(
                     let prelogin_ok = prelogin_inbound_allowed(
                         &local_config,
                         peers.read().await.is_pinned(&peer_fingerprint),
-                        !interactive_session_active(),
+                        !interactive_session_active() || screen_locked(),
                     );
                     if !prelogin_ok {
                         reject(
@@ -11903,7 +11987,7 @@ async fn handle_connection(
                     let prelogin_trusted = prelogin_inbound_allowed(
                         &config,
                         peers.read().await.is_pinned(&peer_fingerprint),
-                        !interactive_session_active(),
+                        !interactive_session_active() || screen_locked(),
                     );
                     let known = config.auto_connect_enabled
                         || prelogin_trusted
@@ -15996,6 +16080,13 @@ unsafe extern "system" fn windows_service_handler(
             let _ = SetServiceStatus(handle, &status);
         }
         shutdown_notifier().notify_waiters();
+        // SCM stop is cooperative: if a blocking worker wedges, the
+        // service would sit in STOP_PENDING forever and every deploy or
+        // reboot would hang. Give teardown a bounded window, then exit.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(12));
+            std::process::exit(0);
+        });
     }
     0
 }
@@ -16039,9 +16130,13 @@ unsafe extern "system" fn windows_service_main(
         .enable_all()
         .build();
     let result = runtime.and_then(|runtime| {
-        runtime
+        let outcome = runtime
             .block_on(run())
-            .map_err(|error| std::io::Error::other(error.to_string()))
+            .map_err(|error| std::io::Error::other(error.to_string()));
+        // Never let a wedged blocking worker (input-helper teardown,
+        // capture join) keep SCM in STOP_PENDING after run() returned.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        outcome
     });
 
     status.dwCurrentState = SERVICE_STOPPED;

@@ -389,6 +389,49 @@ mod tray_bridge {
     }
 }
 
+/// Observe the main window's minimized/hidden/size state. Used by the
+/// repaint guard: winit on Windows never sends an `Occluded` event, so the
+/// software renderer keeps its partial-repaint cache across a minimize or
+/// tray hide. The next frames then present only the damaged (hovered)
+/// rectangle and the rest of the window stays transparent/white. Watching
+/// the real Win32 window lets us dirt the whole surface the moment it comes
+/// back, regardless of how it was restored.
+#[cfg(target_os = "windows")]
+pub fn main_window_state() -> Option<(bool, bool, i32, i32)> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
+    };
+
+    struct Found {
+        slot: Option<(bool, bool, i32, i32)>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, param: LPARAM) -> BOOL {
+        let found = &mut *(param.0 as *mut Found);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() || GetWindowTextLengthW(hwnd) == 0 {
+            return true.into();
+        }
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        found.slot = Some((
+            IsIconic(hwnd).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        ));
+        false.into()
+    }
+
+    let mut found = Found { slot: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut Found as isize));
+    }
+    found.slot
+}
+
 /// Bring this app's main window to the foreground (tray "Show TheKVM" and
 /// left-click). Slint exposes no focus API, so the titled top-level window
 /// owned by this process is located and foregrounded directly.

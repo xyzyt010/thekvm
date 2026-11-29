@@ -377,6 +377,21 @@ impl Controller {
                     touch.moved = 0.0;
                     touch.multi = false;
                     touch.dragging = false;
+                    // A fresh primary down always starts a clean gesture:
+                    // a stale multi flag from a two-finger gesture whose
+                    // end was swallowed must never mute this one.
+                    self.multi_finger.store(false, Ordering::Relaxed);
+                } else if touch.points.contains_key(&finger) {
+                    // Duplicate down with no matching up (the pointer was
+                    // taken by the two-finger gesture handler): start over
+                    // instead of treating this as a second finger, which
+                    // would suppress every move until the next up.
+                    touch.points.clear();
+                    touch.down_at = Some(Instant::now());
+                    touch.moved = 0.0;
+                    touch.multi = false;
+                    touch.dragging = false;
+                    self.multi_finger.store(false, Ordering::Relaxed);
                 } else {
                     // Second finger: mark multi so the synthesized release
                     // of finger 1 does not produce a left click.
@@ -540,11 +555,20 @@ impl Controller {
         }
         // Always release the synthetic Ctrl held by a pinch expansion.
         let _ = self.events.send(InputEvent::PinchEnd);
-        let multi = self.multi_finger.clone();
-        self.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            multi.store(false, Ordering::Relaxed);
-        });
+        // The two-finger gesture handler takes the pointers away from the
+        // trackpad TouchArea, so a finger that was already down may never
+        // receive its own `up`. Clear the single-finger state here; without
+        // this the next one-finger drag sees a non-empty point set, marks
+        // itself multi, and every move is suppressed — the "cursor moves
+        // once, then a second gesture does nothing" failure.
+        {
+            let mut touch = self.touch.lock().unwrap();
+            touch.points.clear();
+            touch.down_at = None;
+            touch.multi = false;
+            touch.dragging = false;
+        }
+        self.multi_finger.store(false, Ordering::Relaxed);
     }
 
     /// Connect to one desktop. `known = None` means first contact: complete

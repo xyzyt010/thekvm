@@ -17,7 +17,26 @@ $backupDir = Join-Path $PSScriptRoot 'deploy-backup-v4'
 New-Item -ItemType Directory -Force $backupDir | Out-Null
 
 Write-Log 'stopping service TheKVM'
-Stop-Service -Name TheKVM -Force -ErrorAction SilentlyContinue
+# `sc stop` returns immediately; Stop-Service blocks forever when a
+# wedged daemon sits in STOP_PENDING (observed on Windows). Poll for a
+# bounded time, then kill the service process so deployment always
+# makes progress.
+sc.exe stop TheKVM 2>&1 | Out-Null
+$deadline = (Get-Date).AddSeconds(15)
+while ((Get-Service TheKVM).Status -eq 'StopPending' -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 500
+}
+$svcState = (Get-Service TheKVM).Status
+if ($svcState -ne 'Stopped') {
+    $pidText = (sc.exe queryex TheKVM | Select-String -Pattern '^\s*PID\s*:\s*(\d+)').Matches
+    if ($pidText.Count -gt 0) {
+        $svcPid = [int]$pidText[0].Groups[1].Value
+        if ($svcPid -gt 0) {
+            Write-Log "service stuck in $svcState; force-killing pid $svcPid"
+            taskkill /F /PID $svcPid 2>&1 | Out-Null
+        }
+    }
+}
 Start-Sleep -Seconds 2
 Get-Process kvm-ui, kvm-daemon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2

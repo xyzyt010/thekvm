@@ -248,6 +248,17 @@ fn main() -> Result<()> {
     }
 
     let ui = AppWindow::new()?;
+    // Internal verification aid: launch the installed binary with
+    // THEKVM_START_VIEW=settings to capture the Settings screen on machines
+    // where synthetic mouse input is unavailable. Normal launches are
+    // unaffected (and always start on Connect).
+    if std::env::var("THEKVM_START_VIEW").as_deref() == Ok("settings") {
+        ui.set_view(slint::SharedString::from("settings"));
+        ui.set_settings_section(slint::SharedString::from("devices"));
+    }
+    // Windows software-rendering repair: see spawn_repaint_guard.
+    #[cfg(target_os = "windows")]
+    spawn_repaint_guard(ui.as_weak());
     // Explicit initial size in LOGICAL pixels. The design is two
     // panels wide; letting winit pick the layout's preferred size made
     // the first frame inconsistent across DPI scales (on 125% it opened
@@ -2569,6 +2580,9 @@ fn main() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_start_daemon(move || {
         let weak = weak.clone();
+        if let Some(ui) = weak.upgrade() {
+            ui.set_service_starting(true);
+        }
         std::thread::spawn(move || {
             // Explicit button press, so an admin prompt is appropriate:
             // when the packaged system service exists but is stopped,
@@ -2591,12 +2605,32 @@ fn main() -> Result<()> {
                     return;
                 }
             }
+            // Windows: the packaged machine service is the only daemon
+            // that can serve the lock screen. Start it through SCM (one
+            // UAC prompt when not already elevated); machines without it
+            // fall through to the user-session daemon below.
+            #[cfg(target_os = "windows")]
+            if start_machine_service() {
+                ui_log("background service started from the Start button (SCM)");
+                set_status(&weak, "Background service started.".into());
+                return;
+            }
             match ensure_user_daemon() {
                 Ok(()) => set_status(&weak, "Background service started, connecting…".into()),
-                Err(error) => set_status(
-                    &weak,
-                    format!("Could not start background service: {error}"),
-                ),
+                Err(error) => {
+                    let _ = slint::invoke_from_event_loop({
+                        let weak = weak.clone();
+                        move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.set_service_starting(false);
+                            }
+                        }
+                    });
+                    set_status(
+                        &weak,
+                        format!("Could not start background service: {error}"),
+                    );
+                }
             }
         });
     });
@@ -2967,11 +3001,26 @@ fn main() -> Result<()> {
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = weak.upgrade() {
                                     let _ = ui.window().show();
+                                    force_full_redraw(&ui);
                                 }
                                 // Show must also raise + foreground the window:
                                 // a minimized or behind-the-scenes app has to
                                 // come to the user, exactly like every tray app.
                                 tray::focus_main_window();
+                            });
+                            // Win32 restores the window outside Slint's event
+                            // loop, so repaint once more after the window
+                            // manager has settled. This is what clears the
+                            // "mostly transparent, a few controls opaque"
+                            // stale softbuffer after a long hide/minimize.
+                            let weak = watch_weak.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = weak.upgrade() {
+                                        force_full_redraw(&ui);
+                                    }
+                                });
                             });
                         }
                         tray::TrayCommand::Disconnect => {
@@ -2982,6 +3031,7 @@ fn main() -> Result<()> {
                                     // Visible feedback even when the user was
                                     // in another app: bring the window forward.
                                     let _ = ui.window().show();
+                                    force_full_redraw(&ui);
                                 }
                                 tray::focus_main_window();
                             });
@@ -3194,6 +3244,9 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_connected(true);
+                // The banner spinner (if any) is done: the poll loop has
+                // a live daemon, so hide it and release the click lock.
+                ui.set_service_starting(false);
                 ui.set_status_text(SharedString::from(format!(
                     "Daemon online · {} trusted peer(s) · {} active session(s)",
                     status.peer_count, status.active_session_count
@@ -3245,6 +3298,84 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
             }
         }
     });
+}
+
+/// Force a full-window repaint. Bumping the nonce changes the 1/255-alpha
+/// invalidation overlay in AppWindow, which dirties every pixel; the
+/// explicit request makes the backend present it. Used after Show/restore,
+/// where the software renderer can otherwise keep a stale, mostly
+/// transparent softbuffer.
+fn force_full_redraw(ui: &AppWindow) {
+    ui.set_repaint_tick(ui.get_repaint_tick().wrapping_add(1));
+    ui.window().request_redraw();
+}
+
+/// Windows-only self-healing repaint guard.
+///
+/// The winit backend creates Slint windows transparent and its software
+/// renderer presents only the damaged bounding box. Winit never sends an
+/// `Occluded` event on Windows, so after a minimize or a tray hide the
+/// renderer keeps reusing a stale partial-repaint cache: the desktop shows
+/// through most of the window and only controls under the cursor repaint.
+/// `force_full_redraw` at tray Show helped only that one path; a window
+/// minimized/restored by the taskbar still glitched. This guard watches the
+/// real Win32 window and forces two full-surface repaints whenever it is
+/// restored, shown or resized, plus a slow safety repaint so a stale frame
+/// can never persist.
+#[cfg(target_os = "windows")]
+fn spawn_repaint_guard(weak: slint::Weak<AppWindow>) {
+    std::thread::Builder::new()
+        .name("thekvm-repaint-guard".into())
+        .spawn(move || {
+            let mut previous: Option<(bool, bool, i32, i32)> = None;
+            let mut safety_ticks = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let Some(state) = tray::main_window_state() else {
+                    continue;
+                };
+                let changed = previous != Some(state);
+                previous = Some(state);
+                if !state.1 || state.0 {
+                    continue;
+                }
+                safety_ticks += 1;
+                let safety = safety_ticks >= 8;
+                if safety {
+                    safety_ticks = 0;
+                }
+                if !changed && !safety {
+                    continue;
+                }
+                if changed {
+                    ui_log(&format!(
+                        "repaint guard: window restored/shown/resized -> full repaint (iconic={} visible={} {}x{})",
+                        state.0, state.1, state.2, state.3
+                    ));
+                }
+                let first = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = first.upgrade() {
+                        force_full_redraw(&ui);
+                    }
+                });
+                if changed {
+                    // DWM finishes the restore outside our event loop: a
+                    // second full present after it settles clears the
+                    // transparent/white frame completely.
+                    let second = weak.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = second.upgrade() {
+                                force_full_redraw(&ui);
+                            }
+                        });
+                    });
+                }
+            }
+        })
+        .ok();
 }
 
 fn set_daemon_offline(weak: &slint::Weak<AppWindow>, message: String) {
@@ -6253,6 +6384,67 @@ fn daemon_binary() -> Result<PathBuf> {
         }
     }
     anyhow::bail!("no daemon binary found next to this app; reinstall TheKVM")
+}
+
+/// Start the packaged Windows machine service (`TheKVM`) if it is
+/// installed. Returns true only once SCM reports it RUNNING. A direct
+/// `sc start` succeeds when this process is already elevated; otherwise
+/// one UAC prompt is raised, the same contract as the Linux pkexec path.
+/// Machines without the service return false immediately so the caller
+/// falls through to a user-session daemon.
+#[cfg(target_os = "windows")]
+fn start_machine_service() -> bool {
+    use std::process::{Command, Stdio};
+
+    fn query_running() -> Option<bool> {
+        let output = Command::new("sc.exe")
+            .args(["query", "TheKVM"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            // 1060 = service does not exist; any other failure is treated
+            // the same: there is nothing safe to start here.
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
+        Some(text.contains("RUNNING"))
+    }
+
+    let Some(running) = query_running() else {
+        return false;
+    };
+    if running {
+        return true;
+    }
+    let direct = Command::new("sc.exe")
+        .args(["start", "TheKVM"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if direct || query_running() == Some(true) {
+        return true;
+    }
+    let elevated = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath sc.exe -ArgumentList 'start','TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    elevated && query_running() == Some(true)
 }
 
 /// Start a user-session daemon so opening TheKVM always yields a working app,

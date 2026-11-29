@@ -346,18 +346,20 @@ component PageScroll inherits Rectangle {
         }
     }
     if root.max-scroll > 0px : track := Rectangle {
-        x: parent.width - 10px;
+        // 12px lane with an 8px thumb: comfortable to grab, still out of
+        // the content's way. Always visible while the page overflows.
+        x: parent.width - 14px;
         y: 2px;
-        width: 8px;
+        width: 12px;
         height: parent.height - 4px;
-        border-radius: 4px;
+        border-radius: 6px;
         background: Theme.dark ? #ffffff14 : #00000014;
         thumb := Rectangle {
-            x: 1px;
-            width: 6px;
+            x: 2px;
+            width: 8px;
             height: max(28px, track.height * flick.height / max(1px, flick.viewport-height));
             y: (track.height - self.height) * (-flick.viewport-y / root.max-scroll);
-            border-radius: 3px;
+            border-radius: 4px;
             background: drag.has-hover || drag.pressed ? Theme.faint : Theme.border-strong;
             drag := TouchArea {
                 property <length> press-abs-y: 0px;
@@ -1850,8 +1852,12 @@ export component AppWindow inherits Window {
     // design width; the screen is 1536x960 logical on this machine.
     preferred-width: 1200px;
     preferred-height: 780px;
-    min-width: 1000px;
-    min-height: 620px;
+    // The layout is usable from the older 720x560 floor: the Connect
+    // column scrolls, so a smaller window never clips content. Keeping
+    // the larger 1000x620 floor made the app impossible to shrink on
+    // small laptops and 125% displays.
+    min-width: 720px;
+    min-height: 560px;
     background: Theme.bg;
     // Crisp native-feeling text: resolve the desktop's own UI family
     // (Ubuntu on Mint, Segoe UI on Windows) instead of Slint's embedded
@@ -1988,6 +1994,15 @@ export component AppWindow inherits Window {
     // Taskbar/dock alert: set while an incoming pairing waits, so a
     // minimized window still announces the request.
     in property <string> title-alert: "";
+    // True from the moment the offline banner is clicked until the poll
+    // loop proves the daemon is reachable (or the attempt fails). Drives
+    // the banner spinner and blocks double-clicks.
+    in-out property <bool> service-starting: false;
+    // Full-window invalidation nonce. The 1/255-alpha overlay below is
+    // bound to it: bumping the value dirties the entire window, which
+    // clears the software renderer's stale/transparent buffer after a
+    // hide→show or minimize→restore.
+    in-out property <int> repaint-tick: 0;
     in-out property <bool> advanced-open: false;
     in-out property <bool> dark-mode: true;
     // Multi-node grid: opt-in in Devices. Placement persists locally and
@@ -2153,32 +2168,76 @@ export component AppWindow inherits Window {
         if !connected : Rectangle {
             vertical-stretch: 0;
             height: 34px;
-            background: #3b2f07;
+            background: root.service-starting ? #4a3a08 : #3b2f07;
             border-width: 1px;
             border-color: #f59e0b;
+            // The whole banner is the control. One click starts the
+            // packaged machine service (UAC / polkit only when the OS
+            // needs it) or a user-session daemon, and the spinner stays
+            // until the poll loop proves the daemon answers. A second
+            // click while starting is ignored.
+            banner-hit := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (!root.service-starting) {
+                        root.service-starting = true;
+                        root.start-daemon();
+                    }
+                }
+            }
             HorizontalLayout {
                 padding-left: 12px;
-                padding-right: 12px;
+                padding-right: 10px;
                 spacing: 8px;
+                // Fixed spinner slot: reserved in both states so the
+                // warning text never shifts when the spinner appears.
+                Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    if root.service-starting : SpinnerArc {
+                        diameter: 18px;
+                        tick: root.spinner-tick;
+                    }
+                }
                 Text {
-                    text: "⚠ Background service is offline";
+                    text: root.service-starting ? "Starting background service…" : "⚠ Background service is offline";
                     color: #fbbf24;
                     font-size: 14px;
                     font-weight: 700;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
                 Text {
-                    text: "the link cannot work until it is running";
+                    text: root.service-starting ? "waiting for the daemon" : "the link cannot work until it is running";
                     color: #fcd34d;
                     font-size: 14px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                KvmButton {
-                    text: "Start service";
-                    clicked => { root.start-daemon(); }
+                Rectangle {
+                    width: 96px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: root.service-starting ? transparent : #f59e0b;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.service-starting ? "" : "Start service";
+                        color: #1c1503;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
+            }
+            // Safety net: if the service never comes up, release the
+            // banner so the user can retry instead of spinning forever.
+            Timer {
+                interval: 20s;
+                running: root.service-starting;
+                triggered => { root.service-starting = false; }
             }
         }
 
@@ -2243,26 +2302,35 @@ export component AppWindow inherits Window {
                             padding-left: 11px;
                             padding-right: 11px;
                             spacing: 8px;
-                            // Fixed 24px slot, gear optically centred
-                            // against the label whatever the row height:
-                            // the glyph sits at (slot - glyph) / 2 both
-                            // ways and never stretches with the layout.
+                            // Fixed 28px column, FULL row height: the gear's
+                            // centre line is the row's centre line exactly like
+                            // the label's. Slint top-aligns fixed-size children
+                            // on the cross axis, so the glyph is centred by hand.
                             Rectangle {
-                                width: 24px;
-                                height: 24px;
+                                width: 28px;
+                                height: parent.height;
                                 Path {
                                     x: 1px;
-                                    y: 1px;
-                                    width: 22px;
-                                    height: 22px;
+                                    y: (parent.height - 27px) / 2;
+                                    width: 27px;
+                                    height: 27px;
                                     viewbox-width: 24;
                                     viewbox-height: 24;
-                                    animate fill { duration: 150ms; easing: ease-in-out; }
-                                    fill: settings-hit.has-hover ? Theme.text : Theme.text-2;
+                                    // Minimal, outline-only gear: no white
+                                    // fill at all, just a slightly thicker
+                                    // white stroke (the material gear path
+                                    // includes its centre hole, so the
+                                    // stroke outlines both contours).
+                                    fill: transparent;
+                                    stroke: Theme.text;
+                                    stroke-width: 1.8px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
                                     commands: "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.03-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
                                 }
                             }
                             Text {
+                                height: parent.height;
                                 text: "Settings";
                                 color: Theme.text;
                                 font-size: 15px;
@@ -2441,7 +2509,6 @@ export component AppWindow inherits Window {
                                 text: "Connect";
                                 primary: true;
                                 enabled: addr.text != "" && !session-active;
-                                tooltip: session-active ? "Disconnect the current session first" : (addr.text == "" ? "Enter the other computer's address" : "");
                                 clicked => { connect-to(addr.text, code-field.text); }
                             }
                             Rectangle { horizontal-stretch: 1; }
@@ -2496,25 +2563,28 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             width: 22px;
+                            height: parent.height;
                             text: "1.";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 15px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
                         }
                         Text {
+                            height: parent.height;
                             text: "This computer";
                             color: Theme.text;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Text {
+                            height: parent.height;
                             text: root.local-address == "" ? "—" : root.local-address;
                             color: Theme.text-2;
-                            font-size: 14px;
+                            font-size: 15px;
                             overflow: elide;
                             vertical-alignment: center;
                         }
@@ -2544,25 +2614,28 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             width: 22px;
+                            height: parent.height;
                             text: peer.number + ".";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 15px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
                         }
                         Text {
+                            height: parent.height;
                             text: peer.name == "" ? "Unnamed computer" : peer.name;
                             color: Theme.text;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             overflow: elide;
                             vertical-alignment: center;
                         }
                         Text {
+                            height: parent.height;
                             text: peer.address;
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             overflow: elide;
                             horizontal-stretch: 1;
                             vertical-alignment: center;
@@ -2589,74 +2662,87 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             width: 22px;
+                            height: parent.height;
                             text: "2.";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 15px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
                         }
                         Text {
+                            height: parent.height;
                             text: root.linked-peer-name == "" ? "Connected computer" : root.linked-peer-name;
                             color: Theme.text;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Text {
+                            height: parent.height;
                             text: root.details-peer-address;
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             overflow: elide;
                             horizontal-stretch: 1;
                             vertical-alignment: center;
                         }
                     }
                     // Android controllers: a separate, smaller section
-                    // of their own — never computers, and only while
-                    // actually connected.
-                    if root.android-live-count > 0 : Text {
+                    // BELOW the computers — never interleaved with them,
+                    // and only while actually connected. The wrapper's
+                    // top padding pushes the section down as soon as a
+                    // computer row exists, so the two groups never read
+                    // as one list.
+                    if root.android-live-count > 0 : VerticalLayout {
                         vertical-stretch: 0;
-                        text: "Android controllers";
-                        color: Theme.text;
-                        font-size: 16px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                        horizontal-alignment: left;
-                    }
-                    for name in root.connected-androids : HorizontalLayout {
-                        vertical-stretch: 0;
-                        height: 32px;
-                        spacing: 8px;
-                        alignment: start;
-                        Rectangle {
-                            width: 24px;
-                            height: 32px;
-                            Rectangle {
-                                x: 0px;
-                                y: 11px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                background: #facc15;
-                            }
-                        }
-                        Rectangle { width: 22px; }
+                        spacing: 6px;
+                        padding-top: 4px;
                         Text {
-                            text: name;
+                            vertical-stretch: 0;
+                            text: "Android controllers";
                             color: Theme.text;
-                            font-size: 13px;
-                            font-weight: 600;
-                            overflow: elide;
+                            font-size: 16px;
+                            font-weight: 700;
                             vertical-alignment: center;
+                            horizontal-alignment: left;
                         }
-                        Text {
-                            text: "Android controller";
-                            color: Theme.faint;
-                            font-size: 12px;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
+                        for name in root.connected-androids : HorizontalLayout {
+                            vertical-stretch: 0;
+                            height: 32px;
+                            spacing: 8px;
+                            alignment: start;
+                            Rectangle {
+                                width: 24px;
+                                height: 32px;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 11px;
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: #facc15;
+                                }
+                            }
+                            Rectangle { width: 22px; }
+                            Text {
+                                height: parent.height;
+                                text: name;
+                                color: Theme.text;
+                                font-size: 13px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                height: parent.height;
+                                text: "Android controller";
+                                color: Theme.faint;
+                                font-size: 12px;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
                         }
                     }
 
@@ -2825,12 +2911,9 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if !connected : KvmButton {
-                        vertical-stretch: 0;
-                        text: "Start background service";
-                        clicked => { start-daemon(); }
-                    }
-                
+                    // The offline banner at the top is the single service
+                    // control (spinner + Start service); there is no
+                    // second button down here any more.
                     // Absorbs all spare vertical space so every row above
                     // keeps its natural height instead of stretching.
                     Rectangle { height: 28px; background: transparent; }
@@ -2850,34 +2933,45 @@ export component AppWindow inherits Window {
                     height: 44px;
                     spacing: 8px;
                     alignment: start;
+                    // Full-height wrapper: HorizontalLayout top-aligns a
+                    // fixed 36px child, which put the arrow 4px above the
+                    // "Settings" text. Centring it in a full-row container
+                    // makes both centres the row centre.
                     Rectangle {
                         width: 36px;
-                        height: 36px;
-                        border-radius: 9px;
-                        background: back-hit.has-hover ? Theme.hover : transparent;
-                        back-hit := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.view = "main"; }
-                        }
-                        accessible-role: button;
-                        accessible-label: "Back";
-                        accessible-action-default => { root.view = "main"; }
-                        Path {
-                            x: 11px;
-                            y: 10px;
-                            width: 14px;
-                            height: 16px;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            stroke: Theme.text-2;
-                            stroke-width: 2.4px;
-                            stroke-line-cap: round;
-                            stroke-line-join: round;
-                            fill: transparent;
-                            commands: "M 15 4 L 7 12 L 15 20";
+                        height: parent.height;
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - 36px) / 2;
+                            width: 36px;
+                            height: 36px;
+                            border-radius: 9px;
+                            background: back-hit.has-hover ? Theme.hover : transparent;
+                            back-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.view = "main"; }
+                            }
+                            accessible-role: button;
+                            accessible-label: "Back";
+                            accessible-action-default => { root.view = "main"; }
+                            Path {
+                                x: 11px;
+                                y: 10px;
+                                width: 14px;
+                                height: 16px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                stroke: Theme.text;
+                                stroke-width: 2.4px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                                fill: transparent;
+                                commands: "M 15 4 L 7 12 L 15 20";
+                            }
                         }
                     }
                     Text {
+                        height: parent.height;
                         text: "Settings";
                         color: Theme.text;
                         font-size: 20px;
@@ -3031,8 +3125,8 @@ export component AppWindow inherits Window {
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
-                            padding-right: 4px;
-                            spacing: 8px;
+                            padding-right: 2px;
+                            spacing: 6px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
                             // to the right edge. No alignment: start — it
@@ -3043,13 +3137,14 @@ export component AppWindow inherits Window {
                             // automatically after a delete.
                             Text {
                                 width: 32px;
+                                height: parent.height;
                                 text: (i + 1) + ".";
-                                // SET-03: one type level above the 14px
+                                // SET-03: same 15px type level as the
                                 // name/IP, bold, left-aligned in its own
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 16px;
+                                font-size: 15px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3060,27 +3155,36 @@ export component AppWindow inherits Window {
                             // hollow gap between the name and the IP.
                             Text {
                                 width: 150px;
+                                height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 14px;
+                                font-size: 15px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // SET-04: one 1px VERTICAL hairline, 24px,
-                            // centred and dark-theme-visible (a #3a3a3a
-                            // line on #121212 was invisible).
+                            // SET-04: one 2px VERTICAL rule, 22px tall,
+                            // centred on the row's middle line (a fixed
+                            // 24px child was top-aligned and read as a
+                            // stub hanging from the top). 2px survives
+                            // the software renderer's pixel snapping.
                             Rectangle {
-                                width: 1px;
-                                height: 24px;
-                                background: #5b6675;
+                                width: 2px;
+                                height: parent.height;
+                                Rectangle {
+                                    y: (parent.height - 22px) / 2;
+                                    width: parent.width;
+                                    height: 22px;
+                                    background: #5b6675;
+                                }
                             }
                             Text {
                                 width: 150px;
+                                height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
-                                font-size: 14px;
+                                font-size: 15px;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3092,8 +3196,12 @@ export component AppWindow inherits Window {
                             // outside click or Escape (PopupWindow
                             // close-on-click-outside).
                             Rectangle {
-                                width: 36px;
-                                height: 36px;
+                                width: 32px;
+                                height: parent.height;
+                                Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: (parent.height - 32px) / 2;
                                 border-radius: 8px;
                                 background: over-hit.has-hover ? Theme.hover : transparent;
                                 // SET-10: keyboard-navigable (SET-06). Tab
@@ -3123,7 +3231,7 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: "More actions for " + peer.name + ", row " + (i + 1) + " of " + root.trusted-peers.length;
                                 accessible-action-default => { over-popup.show(); }
-                                OverflowIcon { x: 9px; y: 9px; }
+                                OverflowIcon { x: 7px; y: 7px; }
                                 over-popup := PopupWindow {
                                     x: parent.width - 220px;
                                     y: 40px;
@@ -3175,6 +3283,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
                             }
                             // SET-05: deletion lives inside the 3-dot menu
                             // as "Remove" — no separate trash button. The
@@ -3935,8 +4044,8 @@ export component AppWindow inherits Window {
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
-                            padding-right: 4px;
-                            spacing: 8px;
+                            padding-right: 2px;
+                            spacing: 6px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
                             // to the right edge. No alignment: start — it
@@ -3947,13 +4056,14 @@ export component AppWindow inherits Window {
                             // automatically after a delete.
                             Text {
                                 width: 32px;
+                                height: parent.height;
                                 text: (i + 1) + ".";
-                                // SET-03: one type level above the 14px
+                                // SET-03: same 15px type level as the
                                 // name/IP, bold, left-aligned in its own
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 16px;
+                                font-size: 15px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3964,27 +4074,36 @@ export component AppWindow inherits Window {
                             // hollow gap between the name and the IP.
                             Text {
                                 width: 150px;
+                                height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 14px;
+                                font-size: 15px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // SET-04: one 1px VERTICAL hairline, 24px,
-                            // centred and dark-theme-visible (a #3a3a3a
-                            // line on #121212 was invisible).
+                            // SET-04: one 2px VERTICAL rule, 22px tall,
+                            // centred on the row's middle line (a fixed
+                            // 24px child was top-aligned and read as a
+                            // stub hanging from the top). 2px survives
+                            // the software renderer's pixel snapping.
                             Rectangle {
-                                width: 1px;
-                                height: 24px;
-                                background: #5b6675;
+                                width: 2px;
+                                height: parent.height;
+                                Rectangle {
+                                    y: (parent.height - 22px) / 2;
+                                    width: parent.width;
+                                    height: 22px;
+                                    background: #5b6675;
+                                }
                             }
                             Text {
                                 width: 150px;
+                                height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
-                                font-size: 14px;
+                                font-size: 15px;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3996,8 +4115,12 @@ export component AppWindow inherits Window {
                             // outside click or Escape (PopupWindow
                             // close-on-click-outside).
                             Rectangle {
-                                width: 36px;
-                                height: 36px;
+                                width: 32px;
+                                height: parent.height;
+                                Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: (parent.height - 32px) / 2;
                                 border-radius: 8px;
                                 background: over-hit-g.has-hover ? Theme.hover : transparent;
                                 // SET-10: keyboard-navigable (SET-06). Tab
@@ -4027,7 +4150,7 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: "More actions for " + peer.name + ", row " + (i + 1) + " of " + root.trusted-peers.length;
                                 accessible-action-default => { over-popup-g.show(); }
-                                OverflowIcon { x: 9px; y: 9px; }
+                                OverflowIcon { x: 7px; y: 7px; }
                                 over-popup-g := PopupWindow {
                                     x: parent.width - 220px;
                                     y: 40px;
@@ -4079,6 +4202,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
                             }
                             // SET-05: deletion lives inside the 3-dot menu
                             // as "Remove" — no separate trash button. The
@@ -4731,6 +4855,19 @@ export component AppWindow inherits Window {
                     overflow: elide;
                 }
             }
+    }
+
+    // Full-window invalidation layer (see repaint-tick): 1/255-alpha
+    // black is invisible to the eye but forces the software renderer to
+    // repaint every pixel whenever the nonce changes. Without it a window
+    // restored from the tray or from minimize can keep a stale, mostly
+    // transparent softbuffer until the user resizes it.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Math.mod(root.repaint-tick, 2) == 0 ? #00000000 : #00000001;
     }
 }
 
