@@ -340,3 +340,57 @@ loop: live 3-node crossing + clipboard 9-step acceptance on real
 machines, plus physical Android controller verification (desktop-side
 labels and vocabulary are aligned; Android clipboard capability is
 still disabled in its Hello advertisement).
+
+## Fix pass 9, 2026-11-29 (user: gear/back-arrow alignment, outline gear, transparency glitch, both-direction pre-login)
+- ROOT CAUSE of the persistent transparency/white glitch: Slint's winit
+  backend creates windows transparent (`with_transparent(true)`) and the
+  software renderer presents only the dirty bounding box via
+  `present_with_damage`. Winit sends no `Occluded` event on Windows, so
+  after minimize/tray-hide the partial-repaint cache survives while DWM
+  has dropped the presented surface: only hovered regions repaint. The
+  1/255-alpha overlay + `request_redraw()` alone only covered the tray
+  Show path, not taskbar minimize. Added `spawn_repaint_guard`:
+  `tray::main_window_state()` polls the real Win32 window and a nonce
+  bump dirties the whole window on restore/show/resize (plus a 2s
+  safety tick). `ui.log` records e.g. "repaint guard: window
+  restored/shown/resized -> full repaint (iconic=false visible=true
+  1518x1022)".
+- PROVEN on installed apps (not build trees):
+  - Windows `C:\Program Files\TheKVM\kvm-ui.exe`, captured after a
+    forced minimize/restore: `dist/win-main4.png`, `dist/win-restored.png`
+    — full dark window, gear at top right, only connected computers
+    (1. This computer 192.168.1.3:42110 / 2. peer). `dist/win-settings-final.png`
+    shows the Settings screen with the back arrow centred on the
+    "Settings" title, allowed-connection rows vertically centred
+    (32px index, 2px separator, 150px name/IP, 3-dot at right edge).
+  - Mint `/usr/bin/kvm-ui` built from commit b0a0043, SHA-256
+    `dc46c89b84aaba571da64a8eba44a0480a6394eb4ccfbe42ae8645896c660c51`
+    (daemon `0c86feed85c262c5c48c6fe89302f60317ff4e4bcf4a007d870c1a0bd7ba9726`);
+    `thekvmd.service` active. `dist/linux-main-final.png` and
+    `dist/linux-settings-final.png` captured from the installed app on
+    :0 after clicking Settings/Back with xdotool — same geometry.
+- Home gear is now an outline-only glyph: 27px, `fill: transparent`,
+  white `Theme.text` stroke 1.8px, no filled white shape.
+- Pre-login both directions: added `screen_locked()` (Windows LogonUI
+  process in ToolHelp snapshot; Linux `LockedHint=yes` on an active
+  loginctl session). All four gates now treat a locked console as
+  unattended: the outbound service/controller dial and both inbound
+  admission paths (`prelogin_ok`, `prelogin_trusted`). Both machines'
+  modes and both opt-in flags are still required, so an attended
+  desktop still refuses. `cargo test -p kvm-daemon`: 99 passed.
+- Android: a two-finger gesture whose `gesture_end` was swallowed left
+  `touch.points` non-empty, so the next single-finger down was treated
+  as multi and every move muted ("moves once, then nothing").
+  `gesture_end` now clears single-finger state and a duplicate down
+  restarts cleanly. APK rebuilt (single artifact):
+  `dist/TheKVM-Android.apk`, SHA-256
+  `789f3e2196276fa97c10435bc78465ff37f951444cf3a62eeec73f228bbd7381`.
+- Release hygiene: v0.9.99 now carries exactly four assets (Windows
+  zip, Linux tar.gz, .deb, APK) with the hashes above in the body;
+  seven stale assets removed. Only two releases remain
+  (v0.9.99, v0.9.95-android).
+- Still pending physical/user evidence: real lock-screen/greeter
+  crossover end-to-end, 3-node sequence, clipboard steps 5-9, and an
+  Android device attached (`adb devices` empty). Horizontal pan and
+  browser pinch are covered by unit tests at capture/wire/inject but
+  need a physical gesture census on the final build.
