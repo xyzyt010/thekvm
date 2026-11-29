@@ -9,16 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientKind {
+    #[default]
     Desktop,
     Android,
-}
-
-impl Default for ClientKind {
-    fn default() -> Self {
-        Self::Desktop
-    }
 }
 
 impl ClientKind {

@@ -7,11 +7,11 @@
 /// animates only when this returns false.
 #[cfg(target_os = "windows")]
 pub fn reduced_motion() -> bool {
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegQueryValueExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
     };
-    use windows::core::PCWSTR;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }

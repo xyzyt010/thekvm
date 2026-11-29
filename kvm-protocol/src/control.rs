@@ -1,4 +1,4 @@
-﻿//! Local daemon-control protocol shared by the daemon and the desktop UI.
+//! Local daemon-control protocol shared by the daemon and the desktop UI.
 
 use crate::pairing::Peer;
 use kvm_core::{Config, DoubleEdgeStyle, EdgeMode, Layout, Mode, TransportProtocol};
@@ -141,7 +141,9 @@ pub enum ControlRequest {
     /// Push a whole multi-node arrangement to every pinned peer: the daemon
     /// opens a fresh pinned connection to each, sends `MeshConfig`, and each
     /// receiver rebuilds its layout from the shared 5x3 grid.
-    PushMesh { mesh: crate::wire::MeshConfig },
+    PushMesh {
+        mesh: crate::wire::MeshConfig,
+    },
     /// Lift the inbound "locally disconnected" latch for one peer. Sent by
     /// the desktop app when the user explicitly clicks Connect again in the
     /// same app run. A fresh app launch clears all latches instead.
@@ -910,4 +912,3 @@ mod tests {
         assert_eq!(status.recent_inbound[0].last_seen_secs_ago, 3);
     }
 }
-

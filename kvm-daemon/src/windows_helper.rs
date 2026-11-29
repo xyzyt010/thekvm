@@ -25,7 +25,10 @@ enum HelperMessage {
     Input(InputEvent),
     /// Unicode text from an Android controller. `paste` chooses real
     /// keystrokes (false) or clipboard + Ctrl+V (true).
-    TextInput { text: String, paste: bool },
+    TextInput {
+        text: String,
+        paste: bool,
+    },
     ReleaseAll,
     WarpCursor {
         x: u32,
@@ -355,8 +358,10 @@ impl ServiceInputProxy {
 
     /// Ask one helper round for its display dims (see TakePrimaryDims):
     /// first sane reply wins; silence keeps None (fallback dims). The
-    /// reply is small and helpers answer from cached metrics, so the
-    /// 250ms bound from receipts applies.
+    /// reply is small and helpers answer from cached metrics, but the
+    /// bound is 1s, not the receipts' 250ms: this runs at session start
+    /// on a busy daemon, and a helper thread starved past 250ms used to
+    /// drop the one sane answer and fall back to guessed geometry.
     pub fn primary_dims(&mut self) -> Option<(u32, u32, u32, u32, u32)> {
         let message = serde_json::to_vec(&HelperMessage::TakePrimaryDims).ok()?;
         let _ = fan_out(
@@ -365,7 +370,7 @@ impl ServiceInputProxy {
             "take primary dims from Windows helper",
             &message,
         );
-        const DIMS_TIMEOUT: Duration = Duration::from_millis(250);
+        const DIMS_TIMEOUT: Duration = Duration::from_secs(1);
         const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
         let mut dims = None;
         self.streams.retain_mut(|stream| {
@@ -560,10 +565,7 @@ impl Drop for ServiceInputProxy {
         // their helper processes exit immediately on EOF.
         if released
             && !self.streams.is_empty()
-            && self
-                .desktops
-                .iter()
-                .any(|d| d.starts_with("winsta0\\"))
+            && self.desktops.iter().any(|d| d.starts_with("winsta0\\"))
             && self.ensure_session().is_ok()
         {
             if let Ok(mut guard) = pooled_input_proxies().lock() {
@@ -911,22 +913,22 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             }
         };
         match message {
-            HelperMessage::TextInput { text, paste } => {
-                match current_desktop_is_input() {
-                    Ok(true) => match injector.send_text(&text, paste, None) {
-                        Ok(()) => receipt_ok(),
-                        Err(error) => {
-                            tracing::warn!(%error, "helper text injection failed");
-                            receipt_failed(error.to_string());
-                        }
-                    },
-                    Ok(false) => { let _ = injector.release_all(); }
+            HelperMessage::TextInput { text, paste } => match current_desktop_is_input() {
+                Ok(true) => match injector.send_text(&text, paste, None) {
+                    Ok(()) => receipt_ok(),
                     Err(error) => {
-                        tracing::warn!(%error, "helper desktop check failed on text");
+                        tracing::warn!(%error, "helper text injection failed");
                         receipt_failed(error.to_string());
                     }
+                },
+                Ok(false) => {
+                    let _ = injector.release_all();
                 }
-            }
+                Err(error) => {
+                    tracing::warn!(%error, "helper desktop check failed on text");
+                    receipt_failed(error.to_string());
+                }
+            },
             HelperMessage::Input(event) => {
                 // Both helpers stay alive so a desktop transition does not
                 // require tearing down the QUIC session. SendInput is a

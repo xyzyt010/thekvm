@@ -281,7 +281,9 @@ pub fn file_list_total_bytes(paths: &[std::path::PathBuf]) -> u64 {
 /// wire validator re-caps it on the far side). Directories are refused:
 /// a folder copy degenerates to the paste-path adaptation (CB-11), never
 /// to a silent recursive archive.
-pub fn load_file_list(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
+pub fn load_file_list(
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let meta = std::fs::metadata(path)
@@ -366,7 +368,10 @@ fn files_fingerprint(paths: &[std::path::PathBuf]) -> Vec<(String, u64)> {
 }
 
 /// Percent-encode one filesystem path into a file:// URI body (the part
-/// after `file://`), per RFC 8089: unreserved bytes pass through.
+/// after `file://`), per RFC 8089: unreserved bytes pass through. Only
+/// the Linux X11 file-selection path uses this in production; the
+/// round-trip test exercises it on every platform.
+#[cfg(any(target_os = "linux", test))]
 fn file_uri_encode(path: &std::path::Path) -> String {
     let mut out = String::with_capacity(path.as_os_str().len() + 8);
     for &b in path.as_os_str().as_encoded_bytes() {
@@ -382,6 +387,7 @@ fn file_uri_encode(path: &std::path::Path) -> String {
 
 /// Decode one file:// URI back into a path (percent-decode the UTF-8
 /// path bytes; malformed escapes fail closed to None).
+#[cfg(any(target_os = "linux", test))]
 fn file_uri_decode(uri: &str) -> Option<std::path::PathBuf> {
     let bytes = uri.as_bytes();
     let mut raw = Vec::with_capacity(bytes.len());
@@ -479,9 +485,7 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         })?;
         let ptr = GlobalLock(memory);
         if ptr.is_null() {
-            return Err(PlatformError::Clipboard(
-                "lock file clipboard".into(),
-            ));
+            return Err(PlatformError::Clipboard("lock file clipboard".into()));
         }
         let drop = DropFiles {
             p_files: header as u32,
@@ -495,20 +499,20 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
             ptr as *mut u8,
             header,
         );
-        std::ptr::copy_nonoverlapping(
-            wide.as_ptr(),
-            ptr.add(header) as *mut u16,
-            wide.len(),
-        );
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.add(header) as *mut u16, wide.len());
         let _ = GlobalUnlock(memory);
         if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
-            return Err(PlatformError::Clipboard("open clipboard for file paste".into()));
+            return Err(PlatformError::Clipboard(
+                "open clipboard for file paste".into(),
+            ));
         }
         let _ = EmptyClipboard();
         let offered = SetClipboardData(CF_HDROP, windows::Win32::Foundation::HANDLE(memory.0));
         let _ = CloseClipboard();
         if offered.is_err() {
-            return Err(PlatformError::Clipboard("offer files to OS clipboard".into()));
+            return Err(PlatformError::Clipboard(
+                "offer files to OS clipboard".into(),
+            ));
         }
     }
     Ok(())
@@ -531,7 +535,12 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     };
     let clipboard = intern(b"CLIPBOARD")?;
     let uri_list = intern(b"text/uri-list")?;
-    let owner = connection.get_selection_owner(clipboard).ok()?.reply().ok()?.owner;
+    let owner = connection
+        .get_selection_owner(clipboard)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner;
     if owner == 0 {
         return None;
     }
@@ -607,6 +616,7 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 static FILES_OWNER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Publish `paths` as the X11 CLIPBOARD selection (text/uri-list). The
@@ -637,7 +647,10 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
 }
 
 #[cfg(target_os = "linux")]
-fn serve_file_selection(paths: Vec<std::path::PathBuf>, generation: u64) -> Result<(), PlatformError> {
+fn serve_file_selection(
+    paths: Vec<std::path::PathBuf>,
+    generation: u64,
+) -> Result<(), PlatformError> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
     let (connection, screen) = x11rb::connect(None).map_err(|error| {
@@ -693,9 +706,7 @@ fn serve_file_selection(paths: Vec<std::path::PathBuf>, generation: u64) -> Resu
         .map(|path| format!("file://{}\r\n", file_uri_encode(path)))
         .collect::<String>()
         .into_bytes();
-    use x11rb::protocol::xproto::{
-        EventMask, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT,
-    };
+    use x11rb::protocol::xproto::{EventMask, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
     fn send_selection_notify(
         connection: &x11rb::rust_connection::RustConnection,
         requestor: u32,
@@ -712,8 +723,7 @@ fn serve_file_selection(paths: Vec<std::path::PathBuf>, generation: u64) -> Resu
             property: event.property,
         };
         let raw: [u8; 32] = notify.into();
-        let _ = connection
-            .send_event(false, requestor, EventMask::NO_EVENT, raw);
+        let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, raw);
     }
     fn send_selection_notify_fail(
         connection: &x11rb::rust_connection::RustConnection,
@@ -731,8 +741,7 @@ fn serve_file_selection(paths: Vec<std::path::PathBuf>, generation: u64) -> Resu
             property: 0,
         }
         .into();
-        let _ = connection
-            .send_event(false, requestor, EventMask::NO_EVENT, raw);
+        let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, raw);
     }
     loop {
         if generation != FILES_OWNER_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
@@ -747,10 +756,7 @@ fn serve_file_selection(paths: Vec<std::path::PathBuf>, generation: u64) -> Resu
                 let ok = event.target == uri_list || event.target == utf8_string;
                 if event.target == targets {
                     let list = [targets, uri_list, utf8_string, timestamp_atom];
-                    let bytes: Vec<u8> = list
-                        .iter()
-                        .flat_map(|atom| atom.to_le_bytes())
-                        .collect();
+                    let bytes: Vec<u8> = list.iter().flat_map(|atom| atom.to_le_bytes()).collect();
                     let _ = connection.change_property(
                         PropMode::REPLACE,
                         event.requestor,
@@ -1137,12 +1143,8 @@ impl ClipboardWatcher {
             }
             let wait_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(
-                    None,
-                    wait_ms,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
+                let _ =
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }

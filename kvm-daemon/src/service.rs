@@ -1,4 +1,4 @@
-﻿//! Daemon main loop, pairing flow, and test client.
+//! Daemon main loop, pairing flow, and test client.
 
 use anyhow::{bail, Context, Result};
 use kvm_core::{
@@ -9,8 +9,8 @@ use kvm_platform::inject::Injector;
 use kvm_protocol::pairing::{Identity, PeerBook};
 use kvm_protocol::transport;
 use kvm_protocol::wire::{
-    decode_input_datagram, read_frame, write_frame, DatagramInput, Hello, MeshConfig, ScreenGeometry,
-    WireMessage,
+    decode_input_datagram, read_frame, write_frame, DatagramInput, Hello, MeshConfig,
+    ScreenGeometry, WireMessage,
 };
 use kvm_protocol::DEFAULT_PORT;
 use std::collections::BTreeSet;
@@ -1432,8 +1432,9 @@ fn persist_paused_peers(dir: &std::path::Path) {
 /// Connect again). Deliberately process-local: a daemon restart alone must
 /// not re-arm a link the user meant to keep dead, while a fresh app launch
 /// clears every latch.
-static DISCONNECTED_PEERS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-    std::sync::OnceLock::new();
+static DISCONNECTED_PEERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeSet<String>>,
+> = std::sync::OnceLock::new();
 
 fn disconnected_peers() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
     DISCONNECTED_PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
@@ -1509,7 +1510,8 @@ fn address_controller_paused(peers: &PeerBook, address: &str) -> bool {
 #[cfg(target_os = "windows")]
 pub(crate) fn interactive_session_active() -> bool {
     use windows::Win32::System::RemoteDesktop::{
-        WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE,
+        WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+        WTS_CURRENT_SERVER_HANDLE,
     };
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
@@ -1533,12 +1535,15 @@ pub(crate) fn interactive_session_active() -> bool {
         String::new()
     } else {
         let slice = unsafe { std::slice::from_raw_parts(bytes.0, (returned as usize) / 2) };
-        let end = slice.iter().position(|unit| *unit == 0).unwrap_or(slice.len());
+        let end = slice
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(slice.len());
         String::from_utf16_lossy(&slice[..end])
     };
     if !bytes.is_null() {
         unsafe {
-            let _ = windows::Win32::System::RemoteDesktop::WTSFreeMemory(bytes.0 as *mut _);
+            windows::Win32::System::RemoteDesktop::WTSFreeMemory(bytes.0 as *mut _);
         }
     }
     let name = name.trim().to_owned();
@@ -1642,17 +1647,15 @@ pub(crate) fn interactive_session_active() -> bool {
 /// (no desktop user and no interactive login session). Every other gate
 /// still applies downstream (paused, mode, ban). Pure for tests.
 fn prelogin_inbound_allowed(config: &Config, pinned: bool, unattended: bool) -> bool {
-    config.allow_prelogin_auto_connect
-        && config.allow_lock_screen_control
-        && pinned
-        && unattended
+    config.allow_prelogin_auto_connect && config.allow_lock_screen_control && pinned && unattended
 }
 
 /// True when the dial failed because the peer deliberately ended this link
 /// epoch (Disconnect there). Callers exit instead of retrying: a banned
 /// link must stay dead. Matches only our own ban wording (lowercase), never
 /// the UI's display texts.
-fn is_link_ended_rejection(error: &anyhow::Error) -> bool {    error
+fn is_link_ended_rejection(error: &anyhow::Error) -> bool {
+    error
         .chain()
         .any(|cause| cause.to_string().contains("link ended"))
 }
@@ -2533,10 +2536,8 @@ pub async fn capture(address: &str) -> Result<()> {
     )
     .await?;
     let clipboard_enabled = capabilities.clipboard_enabled;
-    let mut clipboard = start_clipboard_agent(
-        clipboard_enabled,
-        config.clipboard_max_bytes() as u64,
-    );
+    let mut clipboard =
+        start_clipboard_agent(clipboard_enabled, config.clipboard_max_bytes() as u64);
     let mut clipboard_revision = 0;
     let snapshot = capture_control.snapshot();
     send_state_sync(&mut send, snapshot.state).await?;
@@ -2601,8 +2602,7 @@ async fn read_identity_stdin() -> Result<Identity> {
     Identity::from_der(cert_der, key_der).context("adopt daemon identity")
 }
 
-static SUPERVISED_BY_UI: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SUPERVISED_BY_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn mint_epoch_id() -> u64 {
     static SALT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2750,14 +2750,15 @@ async fn heal_peer_address(
         }
     }
     for candidate_dir in daemon_control_candidates(dir) {
-        if let Ok(Ok(kvm_protocol::control::ControlResponse::Status(status))) = tokio::time::timeout(
-            Duration::from_millis(300),
-            crate::control::request(
-                candidate_dir,
-                kvm_protocol::control::ControlRequest::Status,
-            ),
-        )
-        .await
+        if let Ok(Ok(kvm_protocol::control::ControlResponse::Status(status))) =
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                crate::control::request(
+                    candidate_dir,
+                    kvm_protocol::control::ControlRequest::Status,
+                ),
+            )
+            .await
         {
             for session in &status.sessions {
                 if matches_target(&session.fingerprint_hex, &session.node_name)
@@ -2816,10 +2817,8 @@ async fn heal_peer_address(
         ] {
             let resolved = tokio::task::spawn_blocking(move || {
                 use std::net::ToSocketAddrs;
-                host_query.to_socket_addrs().ok().and_then(|addrs| {
-                    addrs
-                        .filter(|a| a.is_ipv4() && !a.ip().is_loopback() && !a.ip().is_unspecified())
-                        .next()
+                host_query.to_socket_addrs().ok().and_then(|mut addrs| {
+                    addrs.find(|a| a.is_ipv4() && !a.ip().is_loopback() && !a.ip().is_unspecified())
                 })
             })
             .await
@@ -3196,7 +3195,8 @@ async fn run_windows_service_controller(
                 }
                 Err(error) => {
                     tracing::warn!(%error, peer = %address, "Windows service peer unavailable; retrying");
-                    if let Some(fresh) = heal_peer_address(&data_dir(), &peer_book, &address).await {
+                    if let Some(fresh) = heal_peer_address(&data_dir(), &peer_book, &address).await
+                    {
                         tracing::info!(old = %address, fresh = %fresh, "Windows service controller healed peer IP");
                         address = fresh;
                     }
@@ -3806,9 +3806,10 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     let mut config_watch = tokio::time::interval(Duration::from_millis(500));
     config_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let config_path = dir.join("config.json");
-    let mut config_meta_seen: Option<(std::time::SystemTime, u64)> = std::fs::metadata(&config_path)
-        .ok()
-        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mut config_meta_seen: Option<(std::time::SystemTime, u64)> =
+        std::fs::metadata(&config_path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
     let mut config_bytes_seen: Option<Vec<u8>> = std::fs::read(&config_path).ok();
     let mut pending_layout: Option<kvm_core::Layout> = None;
     let mut yield_probe = tokio::time::interval(Duration::from_millis(300));
@@ -6507,10 +6508,7 @@ async fn handle_topology_event(
                 match found {
                     Some(id) => id,
                     None => {
-                        tracing::warn!(
-                            number,
-                            "hotkey switch: no placed computer has that number"
-                        );
+                        tracing::warn!(number, "hotkey switch: no placed computer has that number");
                         return Ok(());
                     }
                 }
@@ -6521,8 +6519,8 @@ async fn handle_topology_event(
                     let from = session.target;
                     release_suppression(capture_control, Some(&mut *suppression_requested));
                     tokio::spawn(session.finish());
-                    *discarded_event_barrier = (*discarded_event_barrier)
-                        .max(capture_control.snapshot().last_event_id);
+                    *discarded_event_barrier =
+                        (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                     let _ = router.restore_local(from);
                     resync_home_to_truth(router);
                     let (x, y) = router.cursor_position();
@@ -6535,7 +6533,10 @@ async fn handle_topology_event(
                 }
                 return Ok(());
             }
-            if active.as_ref().is_some_and(|session| session.target == target) {
+            if active
+                .as_ref()
+                .is_some_and(|session| session.target == target)
+            {
                 return Ok(());
             }
             // A direct switch replaces the current drive. Finish it (one
@@ -6545,8 +6546,8 @@ async fn handle_topology_event(
                 let from = session.target;
                 release_suppression(capture_control, Some(&mut *suppression_requested));
                 tokio::spawn(session.finish());
-                *discarded_event_barrier = (*discarded_event_barrier)
-                    .max(capture_control.snapshot().last_event_id);
+                *discarded_event_barrier =
+                    (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                 let _ = router.restore_local(from);
                 resync_home_to_truth(router);
             }
@@ -6643,7 +6644,11 @@ async fn handle_topology_event(
                     resync_home_to_truth(router);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
-                    tracing::warn!(?target, number, "hotkey switch timed out; control remains local");
+                    tracing::warn!(
+                        ?target,
+                        number,
+                        "hotkey switch timed out; control remains local"
+                    );
                 }
             }
             return Ok(());
@@ -7757,8 +7762,7 @@ const CLIPBOARD_VERSION_SENDER_SHIFT: u32 = 8;
 const CLIPBOARD_VERSION_SENDER_MASK: u64 = 0x0fff;
 const CLIPBOARD_VERSION_SEQ_MASK: u64 = 0x00ff;
 const CLIPBOARD_VERSION_MS_MASK: u64 = (1_u64 << 44) - 1;
-static LAST_CLIPBOARD_VERSION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_CLIPBOARD_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn clipboard_version_candidate(now_ms: u64, sender_tag: u64, sequence: u64) -> u64 {
     ((now_ms & CLIPBOARD_VERSION_MS_MASK) << CLIPBOARD_VERSION_MS_SHIFT)
@@ -8337,8 +8341,11 @@ async fn cold_topology_dial(
     } else {
         &merged
     };
-    let address = resolve_peer_address(book_ref, fingerprint, peer_name)
-        .or_else(|_| live_fallback.clone().context("target screen peer has no saved address"))?;
+    let address = resolve_peer_address(book_ref, fingerprint, peer_name).or_else(|_| {
+        live_fallback
+            .clone()
+            .context("target screen peer has no saved address")
+    })?;
     match dial_session(identity, book_ref, &address, policy, Some(fingerprint), dir).await {
         Ok((conn, send, recv, motion_send, capabilities)) => {
             Ok((conn, send, recv, motion_send, capabilities, address))
@@ -9152,10 +9159,7 @@ async fn send_clipboard_change(
     let bytes = match &change {
         ClipboardChanged::Text(text) => text.len() as u64,
         ClipboardChanged::Image(paste) => paste.png_base64.len() as u64,
-        ClipboardChanged::Files(files) => files
-            .iter()
-            .map(|(_, bytes)| bytes.len() as u64)
-            .sum(),
+        ClipboardChanged::Files(files) => files.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
         ClipboardChanged::ApplyFiles(_) | ClipboardChanged::FilesOverLimit { .. } => {
             // Apply-only and notify-only changes never touch the wire.
             return Ok(None);
@@ -9264,10 +9268,7 @@ async fn send_clipboard_files_inner(
     files: &[(String, Vec<u8>)],
 ) -> Result<()> {
     use base64::Engine as _;
-    let total_bytes: u64 = files
-        .iter()
-        .map(|(_, bytes)| bytes.len() as u64)
-        .sum();
+    let total_bytes: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
     write_frame(
         send,
         &WireMessage::ClipboardFilesStart {
@@ -9329,9 +9330,8 @@ fn apply_inbound_clipboard_files(
     }
     let mut files = Vec::with_capacity(staged.len());
     for path in staged {
-        let bytes = std::fs::read(path).map_err(|error| {
-            anyhow::anyhow!("read staged file {}: {error}", path.display())
-        })?;
+        let bytes = std::fs::read(path)
+            .map_err(|error| anyhow::anyhow!("read staged file {}: {error}", path.display()))?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -9398,10 +9398,7 @@ async fn send_initial_clipboard(
         }
     }
     if let Some(files) = initial.files.as_ref() {
-        let total: u64 = files
-            .iter()
-            .map(|(_, bytes)| bytes.len() as u64)
-            .sum();
+        let total: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         if total <= clipboard_max_bytes && !files.is_empty() {
             *clipboard_revision = next_clipboard_version(*clipboard_revision);
             send_clipboard_files(send, *clipboard_revision, files).await?;
@@ -9747,7 +9744,7 @@ struct FilesAssembly {
     done_files: u32,
     aggregate_bytes: u64, // decoded bytes across completed files
     name: String,
-    per_file_total: u64, // decoded bytes for the current file
+    per_file_total: u64,     // decoded bytes for the current file
     per_file_total_b64: u64, // base64 length the chunks must sum to
     per_file_chunks: u32,
     per_file_index: u32,
@@ -9770,8 +9767,14 @@ impl FilesAssembly {
         Self::default()
     }
 
-    fn feed_start(&mut self, revision: u64, total_bytes: u64, files: u32, max_bytes: u64) -> FilesFeed {
-        let old = std::mem::replace(self, Self::default());
+    fn feed_start(
+        &mut self,
+        revision: u64,
+        total_bytes: u64,
+        files: u32,
+        max_bytes: u64,
+    ) -> FilesFeed {
+        let old = std::mem::take(self);
         // Stale staging from an aborted transfer is deleted on replace.
         cleanup_staged_dir(&old.staged);
         if total_bytes > max_bytes || files == 0 || files > 64 {
@@ -9910,11 +9913,12 @@ fn persist_clipboard_queue(
     let _ = std::fs::write(path, bytes);
 }
 
+/// The CB-09 offline queue: stashed text plus (name, bytes) file payloads.
+type ClipboardQueue = (Option<String>, Option<Vec<(String, Vec<u8>)>>);
+
 /// Load the CB-09 offline queue at drive-loop startup. Old/absent/corrupt
 /// state falls back to empty (CB-09-safe: never resurrected garbage).
-fn load_clipboard_queue(
-    dir: &std::path::Path,
-) -> (Option<String>, Option<Vec<(String, Vec<u8>)>>) {
+fn load_clipboard_queue(dir: &std::path::Path) -> ClipboardQueue {
     let Ok(bytes) = std::fs::read(dir.join("clipboard-queue.json")) else {
         return (None, None);
     };
@@ -11407,9 +11411,8 @@ pub async fn run() -> Result<()> {
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null());
-                        if let Some(addr) = target_address
-                            .as_deref()
-                            .filter(|a| !a.trim().is_empty())
+                        if let Some(addr) =
+                            target_address.as_deref().filter(|a| !a.trim().is_empty())
                         {
                             cmd.arg(addr);
                         }
@@ -11751,19 +11754,19 @@ async fn handle_connection(
                         !interactive_session_active(),
                     );
                     if !prelogin_ok {
-                    reject(
+                        reject(
                         &mut send,
                         "the TheKVM app is not running on this computer; open it there and connect again",
                     )
                     .await?;
-                    audit_event(
+                        audit_event(
                         audit_dir,
                         &format!(
                             "session-rejected peer={peer_fingerprint} remote={} reason=local_app_not_running",
                             conn.remote_address(),
                         ),
                     );
-                    bail!("incoming link refused: the local TheKVM app is not running");
+                        bail!("incoming link refused: the local TheKVM app is not running");
                     }
                     tracing::info!(
                         peer = %peer_fingerprint,
@@ -12954,7 +12957,7 @@ async fn handle_connection(
                                 if clipboard_enabled
                                     && clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) =>
                             {
-                                match files_assembly_association.feed_file_end(revision, &audit_dir) {
+                                match files_assembly_association.feed_file_end(revision, audit_dir) {
                                     FilesFeed::FileReady(path) => {
                                         tracing::info!(path = %path.display(), "peer file staged");
                                     }
@@ -13701,7 +13704,6 @@ fn receiver_edge_truth_veto(
 /// only after a local settings change, never per input event. Placement
 /// edits never overwrite measured geometry: dimensions this session has
 /// already learned for a screen id win over the config file's fallback.
-
 /// Apply a controller-distributed multi-node grid to this machine's live
 /// config. The grid carries every peer's fingerprint and cell; the machine
 /// whose fingerprint matches our own becomes the local screen, and every
@@ -13720,7 +13722,9 @@ async fn apply_mesh_config(mesh: &MeshConfig, shared: &tokio::sync::RwLock<Confi
             bail!("mesh cell outside the 5x3 grid");
         }
     }
-    let me = Identity::load_or_create(&data_dir())?.fingerprint_hex().to_ascii_lowercase();
+    let me = Identity::load_or_create(&data_dir())?
+        .fingerprint_hex()
+        .to_ascii_lowercase();
     let mut layout = Layout::default();
     let mut self_screen = None;
     for (index, entry) in mesh.screens.iter().enumerate() {
@@ -14818,7 +14822,9 @@ pub(crate) async fn push_mesh_to_peer(
     let identity = Identity::load_or_create(dir)?;
     let endpoint = transport::make_pinned_client_endpoint(&identity, fingerprint_hex)?;
     let addr = normalize_addr(&address)?;
-    let connecting = endpoint.connect(addr, "thekvm").context("mesh push connect")?;
+    let connecting = endpoint
+        .connect(addr, "thekvm")
+        .context("mesh push connect")?;
     let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
         .await
         .context("mesh push handshake timed out")?
@@ -16049,7 +16055,7 @@ mod tests {
     #[test]
     fn files_assembly_stages_then_applies_once() {
         use base64::Engine as _;
-        let mut dir = std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "thekvm-files-assembly-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17427,9 +17433,18 @@ mod tests {
         );
         // Either modifier alone, a release, an auto-repeat, "0", F-keys
         // and ordinary keys are never switches.
-        assert_eq!(hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &shift_only), None);
-        assert_eq!(hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &ctrl_only), None);
-        assert_eq!(hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &plain), None);
+        assert_eq!(
+            hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &shift_only),
+            None
+        );
+        assert_eq!(
+            hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &ctrl_only),
+            None
+        );
+        assert_eq!(
+            hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &plain),
+            None
+        );
         assert_eq!(
             hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, false, false), &both),
             None
@@ -17442,11 +17457,11 @@ mod tests {
             hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE - 1, true, false), &both),
             None
         );
+        assert_eq!(hotkey_switch_number(&key(0x3a, true, false), &both), None);
         assert_eq!(
-            hotkey_switch_number(&key(0x3a, true, false), &both),
+            hotkey_switch_number(&InputEvent::MouseMove { dx: 9, dy: 0 }, &both),
             None
         );
-        assert_eq!(hotkey_switch_number(&InputEvent::MouseMove { dx: 9, dy: 0 }, &both), None);
     }
 
     #[test]
@@ -18049,4 +18064,3 @@ mod tests {
         assert!(validate_input_capability(&Config::default(), false).is_ok());
     }
 }
-

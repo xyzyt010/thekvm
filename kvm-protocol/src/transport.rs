@@ -30,7 +30,7 @@ fn input_transport_config() -> quinn::TransportConfig {
     // holds its own endpoint and quinn preallocates against these
     // windows, so tight windows directly shrink the idle RSS of every
     // link process on both platforms.
-    transport.send_window(1 * 1024 * 1024);
+    transport.send_window(1024 * 1024);
     transport.stream_receive_window(quinn::VarInt::from_u32(256 * 1024));
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(8));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(8));

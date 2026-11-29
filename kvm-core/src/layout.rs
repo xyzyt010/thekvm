@@ -111,11 +111,7 @@ impl Layout {
         // vice versa). Two-device links deliberately keep strict clamping —
         // wrapping there would let a right-edge brush teleport home.
         if self.screens.len() >= 3 {
-            let row: Vec<&Screen> = self
-                .screens
-                .iter()
-                .filter(|s| s.y == mine.y)
-                .collect();
+            let row: Vec<&Screen> = self.screens.iter().filter(|s| s.y == mine.y).collect();
             let min_x = row.iter().map(|s| s.x).min();
             let max_x = row.iter().map(|s| s.x).max();
             let wrapped = match edge {
@@ -1108,7 +1104,8 @@ impl EdgeRouter {
                             && matches!(edge, Edge::Left | Edge::Right)
                             && from != self.local_screen
                             && self.layout.single_peer_screen().is_some();
-                        let faces_home = self.layout.neighbor_for_edge(from, edge) == Some(self.local_screen)
+                        let faces_home = self.layout.neighbor_for_edge(from, edge)
+                            == Some(self.local_screen)
                             || lone_double_horizontal;
                         if faces_home && !unarmed_entry {
                             // Brush-proof armed return (see RETURN_EDGE_PX):
@@ -1711,9 +1708,17 @@ impl EdgeRouter {
             ));
         }
         let edge = if report.0 != 0 {
-            Some(if report.0 < 0 { Edge::Left } else { Edge::Right })
+            Some(if report.0 < 0 {
+                Edge::Left
+            } else {
+                Edge::Right
+            })
         } else if report.1 != 0 {
-            Some(if report.1 < 0 { Edge::Top } else { Edge::Bottom })
+            Some(if report.1 < 0 {
+                Edge::Top
+            } else {
+                Edge::Bottom
+            })
         } else {
             None
         };
@@ -3029,7 +3034,13 @@ mod tests {
         // it is a return, not a clamp.
         let home = router.route(InputEvent::MouseMove { dx: -5000, dy: 0 });
         assert!(
-            matches!(home, RoutedEvent::ReturnHome { edge: Edge::Left, .. }),
+            matches!(
+                home,
+                RoutedEvent::ReturnHome {
+                    edge: Edge::Left,
+                    ..
+                }
+            ),
             "mirror double returns through the other horizontal edge too, got {home:?}"
         );
         // Mirror landing (Double inverse): back through the peer's
@@ -3419,7 +3430,13 @@ mod tests {
         let _ = router.route(InputEvent::MouseMove { dx: -10, dy: 0 });
         let home = router.route(InputEvent::MouseMove { dx: -30, dy: 0 });
         assert!(
-            matches!(home, RoutedEvent::ReturnHome { edge: Edge::Left, .. }),
+            matches!(
+                home,
+                RoutedEvent::ReturnHome {
+                    edge: Edge::Left,
+                    ..
+                }
+            ),
             "sustained shove must return, got {home:?}"
         );
         assert_eq!(router.active_remote(), None);
@@ -3624,7 +3641,6 @@ mod tests {
             "single mode must return through its facing edge, got {home:?}"
         );
     }
-
 
     #[test]
     fn opposite_edges_mirror() {
@@ -3957,10 +3973,13 @@ mod tests {
         assert!(router.active_remote().is_none());
 
         // A peer id that is not the active remote is refused outright.
-        let mut router = EdgeRouter::new(Layout::pair_default("me", "peer", &"ab".repeat(32))).unwrap();
+        let mut router =
+            EdgeRouter::new(Layout::pair_default("me", "peer", &"ab".repeat(32))).unwrap();
         router.set_edge_mode(EdgeMode::Double);
         router.set_double_style(DoubleEdgeStyle::Mirror);
-        assert!(router.return_from_peer_report(ScreenId(77), (1, 0)).is_err());
+        assert!(router
+            .return_from_peer_report(ScreenId(77), (1, 0))
+            .is_err());
     }
 
     #[test]
@@ -4000,7 +4019,6 @@ mod tests {
         );
         assert_eq!(router.active_remote(), None);
     }
-
 
     #[test]
     fn grid_far_edge_clamps_without_returning() {

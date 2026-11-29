@@ -1299,11 +1299,7 @@ impl CaptureBackend for X11Capture {
             let mt_base = pollfds.len();
             self.mt_pinch.append_pollfds(&mut pollfds);
 
-            let timeout_ms = if !self.held_keys.is_empty() {
-                16
-            } else {
-                100
-            };
+            let timeout_ms = if !self.held_keys.is_empty() { 16 } else { 100 };
             let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, timeout_ms) };
             if rc > 0 {
                 if let Some(idx) = wake_index {

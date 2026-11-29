@@ -338,7 +338,10 @@ pub fn current_cursor_position() -> Result<Option<(u32, u32)>, PlatformError> {
     let mut guard = x11_cached_cache()
         .lock()
         .map_err(|_| PlatformError::Capture("X11 pointer cache poisoned".into()))?;
-    if guard.as_ref().is_none_or(|(disp, _, _, _, _)| disp.is_some()) {
+    if guard
+        .as_ref()
+        .is_none_or(|(disp, _, _, _, _)| disp.is_some())
+    {
         let (connection, screen) = x11rb::connect(None).map_err(|error| {
             PlatformError::Capture(format!("connect to X11 for pointer query: {error}"))
         })?;
@@ -356,7 +359,8 @@ pub fn current_cursor_position() -> Result<Option<(u32, u32)>, PlatformError> {
         *guard = Some((None, connection, root, w, h));
     }
     let reply_result = {
-        let (_, connection, root, _, _) = guard.as_ref().expect("X11 pointer cache was just filled");
+        let (_, connection, root, _, _) =
+            guard.as_ref().expect("X11 pointer cache was just filled");
         connection
             .query_pointer(*root)
             .map_err(|error| PlatformError::Capture(format!("query X11 pointer: {error}")))
@@ -391,7 +395,10 @@ pub fn screen_size() -> Result<Option<(u32, u32)>, PlatformError> {
     let mut guard = x11_cached_cache()
         .lock()
         .map_err(|_| PlatformError::Capture("X11 screen size cache poisoned".into()))?;
-    if guard.as_ref().is_none_or(|(disp, _, _, _, _)| disp.is_some()) {
+    if guard
+        .as_ref()
+        .is_none_or(|(disp, _, _, _, _)| disp.is_some())
+    {
         let (connection, screen) = x11rb::connect(None).map_err(|error| {
             PlatformError::Capture(format!("connect to X11 for screen size: {error}"))
         })?;
@@ -701,7 +708,9 @@ mod win32_hooks {
     fn arrow_cursor() -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
         let cached = ARROW_CURSOR.load(Ordering::Relaxed);
         if cached != 0 {
-            return windows::Win32::UI::WindowsAndMessaging::HCURSOR(cached as *mut std::ffi::c_void);
+            return windows::Win32::UI::WindowsAndMessaging::HCURSOR(
+                cached as *mut std::ffi::c_void,
+            );
         }
         if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
             ARROW_CURSOR.store(cursor.0 as isize, Ordering::Relaxed);
@@ -771,7 +780,10 @@ mod win32_hooks {
         // (normal teardown OR the watchdog) arms the latch so a wedged
         // capture loop cannot silently swallow local input again.
         SUPPRESSION_FORCE_RELEASE.store(!exclusive, Ordering::Release);
-        BLOCK_LOCAL.store(exclusive && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire), Ordering::Release);
+        BLOCK_LOCAL.store(
+            exclusive && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         // Precision-touchpad scroll never produces a hook-visible wheel
         // event, so the hook swallow above cannot stop it reaching local
         // windows. Ask the hook thread (which owns the RawInput window)
@@ -3668,10 +3680,7 @@ mod win32_hooks {
                 // Spread wanders ±6 around 100 while the midpoint
                 // advances 10/frame — common-mode dominates frames.
                 let wobble = if step % 3 == 0 { 6 } else { -3 };
-                let (zoom, ended) = pinch.feed(
-                    &[(x, 400), (x + 100 + wobble, 400)],
-                    false,
-                );
+                let (zoom, ended) = pinch.feed(&[(x, 400), (x + 100 + wobble, 400)], false);
                 assert_eq!((zoom, ended), (0, false));
                 assert!(!pinch.engaged());
             }

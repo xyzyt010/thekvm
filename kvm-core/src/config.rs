@@ -1,4 +1,4 @@
-﻿use crate::layout::DoubleEdgeStyle;
+use crate::layout::DoubleEdgeStyle;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
@@ -615,4 +615,3 @@ mod tests {
         assert_eq!(back.transport, TransportProtocol::Quic);
     }
 }
-

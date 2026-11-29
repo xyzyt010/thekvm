@@ -90,7 +90,6 @@ pub fn spawn_tray() -> Option<Receiver<TrayCommand>> {
     // exists.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
 
-
     // Linux: libappindicator's menu activation callbacks are dispatched by
     // the GTK main loop. Creating the tray without iterating that loop
     // leaves a visible but completely inert icon (Show/Disconnect/Quit
@@ -150,7 +149,12 @@ pub fn spawn_tray() -> Option<Receiver<TrayCommand>> {
                 // menu messages can be dispatched without the menu crate
                 // (owner-drawn items deliver WM_MENUCOMMAND, which it
                 // ignores), then install the dark menu subclass.
-                let ids = [handles.show_id, handles.disconnect_id, handles.logs_id, handles.quit_id];
+                let ids = [
+                    handles.show_id,
+                    handles.disconnect_id,
+                    handles.logs_id,
+                    handles.quit_id,
+                ];
                 tray_bridge::publish(tx.clone(), ids);
                 install_windows_dark_menu();
                 let (show_id, disconnect_id, logs_id, quit_id) = handles.ids();
@@ -260,8 +264,6 @@ fn drain_events(
 
 /// Menu labels shared by every platform's menu builder (the Windows
 /// owner-draw handler indexes the same order).
-
-
 fn build_tray_handles() -> Option<TrayHandles> {
     let menu = Menu::new();
     let show = MenuItem::new(TRAY_MENU_LABELS[0], true, None);
@@ -394,8 +396,8 @@ mod tray_bridge {
 pub fn focus_main_window() {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId,
-        IsWindowVisible, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        BringWindowToTop, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     let target_pid = std::process::id();
@@ -435,7 +437,12 @@ pub fn focus_main_window() {
     let Ok((connection, screen_number)) = x11rb::connect(None) else {
         return;
     };
-    let Some(root) = connection.setup().roots.get(screen_number).map(|screen| screen.root) else {
+    let Some(root) = connection
+        .setup()
+        .roots
+        .get(screen_number)
+        .map(|screen| screen.root)
+    else {
         return;
     };
     let intern = |name: &[u8]| -> Option<xproto::Atom> {
@@ -446,12 +453,27 @@ pub fn focus_main_window() {
             .map(|reply| reply.atom)
             .ok()
     };
-    let Some(atom_net_client_list) = intern(b"_NET_CLIENT_LIST") else { return };
-    let Some(atom_net_active_window) = intern(b"_NET_ACTIVE_WINDOW") else { return };
-    let Some(atom_wm_name) = intern(b"_NET_WM_NAME") else { return };
-    let Some(atom_utf8) = intern(b"UTF8_STRING") else { return };
+    let Some(atom_net_client_list) = intern(b"_NET_CLIENT_LIST") else {
+        return;
+    };
+    let Some(atom_net_active_window) = intern(b"_NET_ACTIVE_WINDOW") else {
+        return;
+    };
+    let Some(atom_wm_name) = intern(b"_NET_WM_NAME") else {
+        return;
+    };
+    let Some(atom_utf8) = intern(b"UTF8_STRING") else {
+        return;
+    };
     let reply = match connection
-        .get_property(false, root, atom_net_client_list, xproto::AtomEnum::WINDOW, 0, u32::MAX)
+        .get_property(
+            false,
+            root,
+            atom_net_client_list,
+            xproto::AtomEnum::WINDOW,
+            0,
+            u32::MAX,
+        )
         .map_err(|_| ())
         .and_then(|cookie| cookie.reply().map_err(|_| ()))
     {
@@ -563,7 +585,10 @@ fn install_windows_dark_menu() {
         pid
     }
 
-    unsafe extern "system" fn enum_proc(hwnd: HWND, param: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::BOOL {
+    unsafe extern "system" fn enum_proc(
+        hwnd: HWND,
+        param: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::BOOL {
         use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
         if pid_of(hwnd) != std::process::id() {
             return true.into();
@@ -595,12 +620,7 @@ fn install_windows_dark_menu() {
     unsafe {
         set_dark_theme_globals(hwnd);
         let proc: windows::Win32::UI::Shell::SUBCLASSPROC = Some(tray_menu_subclass_proc);
-        let _ = windows::Win32::UI::Shell::SetWindowSubclass(
-            hwnd,
-            proc,
-            TRAY_SUBCLASS_ID,
-            0,
-        );
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, proc, TRAY_SUBCLASS_ID, 0);
     }
 }
 
@@ -631,7 +651,7 @@ unsafe fn set_dark_theme_globals(hwnd: windows::Win32::Foundation::HWND) {
 
     type BoolFn = unsafe extern "system" fn(usize, bool) -> bool;
     type ModeFn = unsafe extern "system" fn(i32);
-    type FlushFn = unsafe extern "system" fn ();
+    type FlushFn = unsafe extern "system" fn();
     let module: HMODULE = GetModuleHandleW(windows::core::w!("uxtheme.dll")).unwrap_or_default();
     if module.0.is_null() {
         return;
@@ -644,8 +664,8 @@ unsafe fn set_dark_theme_globals(hwnd: windows::Win32::Foundation::HWND) {
         proc.map(|proc| proc as usize)
     };
     // AllowDarkModeForWindow(hwnd, true)
-    if let Some(address) = ordinal(Some(b"AllowDarkModeForWindow\0"), 133)
-        .or_else(|| ordinal(None, 133))
+    if let Some(address) =
+        ordinal(Some(b"AllowDarkModeForWindow\0"), 133).or_else(|| ordinal(None, 133))
     {
         let func: BoolFn = std::mem::transmute(address);
         func(hwnd.0 as usize, true);
@@ -670,13 +690,15 @@ fn menu_font() -> usize {
         CreateFontIndirectW, GetStockObject, DEFAULT_GUI_FONT, LOGFONTW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
+        SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
     };
 
     static FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *FONT.get_or_init(|| unsafe {
-        let mut metrics = NONCLIENTMETRICSW::default();
-        metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
         let ok = SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             metrics.cbSize,
@@ -712,10 +734,30 @@ unsafe fn frame_rect_solid(
     let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(color));
     let thickness = 1;
     let parts = [
-        RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.top + thickness },
-        RECT { left: rect.left, top: rect.bottom - thickness, right: rect.right, bottom: rect.bottom },
-        RECT { left: rect.left, top: rect.top + thickness, right: rect.left + thickness, bottom: rect.bottom - thickness },
-        RECT { left: rect.right - thickness, top: rect.top + thickness, right: rect.right, bottom: rect.bottom - thickness },
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + thickness,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.bottom - thickness,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.top + thickness,
+            right: rect.left + thickness,
+            bottom: rect.bottom - thickness,
+        },
+        RECT {
+            left: rect.right - thickness,
+            top: rect.top + thickness,
+            right: rect.right,
+            bottom: rect.bottom - thickness,
+        },
     ];
     for part in parts {
         FillRect(hdc, &part, brush);
@@ -728,8 +770,8 @@ unsafe fn frame_rect_solid(
 #[cfg(target_os = "windows")]
 unsafe fn owner_draw_menu_items(menu: windows::Win32::UI::WindowsAndMessaging::HMENU) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_DATA, MIIM_ID,
-        MIIM_SUBMENU, MIIM_TYPE, SetMenuItemInfoW,
+        GetMenuItemCount, GetMenuItemInfoW, SetMenuItemInfoW, MENUITEMINFOW, MFT_OWNERDRAW,
+        MIIM_DATA, MIIM_ID, MIIM_SUBMENU, MIIM_TYPE,
     };
 
     let count = GetMenuItemCount(menu);
@@ -756,7 +798,7 @@ unsafe fn owner_draw_menu_items(menu: windows::Win32::UI::WindowsAndMessaging::H
         // previous payload (0), which made every owner-draw row paint the
         // label at index 0 ("Show TheKVM") while the background click still
         // invoked the right command.
-        let mut update = MENUITEMINFOW {
+        let update = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
             fMask: MIIM_TYPE | MIIM_ID | MIIM_DATA,
             fType: MFT_OWNERDRAW,
@@ -764,7 +806,7 @@ unsafe fn owner_draw_menu_items(menu: windows::Win32::UI::WindowsAndMessaging::H
             dwItemData: position as usize,
             ..Default::default()
         };
-        let _ = SetMenuItemInfoW(menu, position as u32, true, &mut update);
+        let _ = SetMenuItemInfoW(menu, position as u32, true, &update);
     }
 }
 
@@ -820,7 +862,9 @@ fn dark_brush() -> windows::Win32::Graphics::Gdi::HBRUSH {
     unsafe impl Send for SharedBrush {}
     unsafe impl Sync for SharedBrush {}
     static BRUSH: std::sync::OnceLock<SharedBrush> = std::sync::OnceLock::new();
-    BRUSH.get_or_init(|| SharedBrush(unsafe { CreateSolidBrush(COLORREF(MENU_BG_RGB)) })).0
+    BRUSH
+        .get_or_init(|| SharedBrush(unsafe { CreateSolidBrush(COLORREF(MENU_BG_RGB)) }))
+        .0
 }
 /// Called from a short-lived thread spawned on WM_INITMENUPOPUP so the tray
 #[cfg(target_os = "windows")]
@@ -908,16 +952,16 @@ unsafe extern "system" fn tray_menu_subclass_proc(
     id: usize,
     _data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{LRESULT, COLORREF, SIZE};
+    use windows::Win32::Foundation::{COLORREF, LRESULT, SIZE};
     use windows::Win32::Graphics::Gdi::{
-        CreateSolidBrush, DeleteObject, DrawTextW, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FillRect,
-        GetTextExtentPoint32W, GetWindowDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+        CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetTextExtentPoint32W, GetWindowDC,
+        ReleaseDC, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
         HBRUSH, HDC, HGDIOBJ, TRANSPARENT,
     };
     use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
     use windows::Win32::UI::Shell::DefSubclassProc;
     use windows::Win32::UI::WindowsAndMessaging::{
-        HMENU, MENUINFO, MIM_BACKGROUND, SetMenuInfo, WM_COMMAND, WM_DRAWITEM, WM_INITMENUPOPUP,
+        SetMenuInfo, HMENU, MENUINFO, MIM_BACKGROUND, WM_COMMAND, WM_DRAWITEM, WM_INITMENUPOPUP,
         WM_MEASUREITEM, WM_MENUCOMMAND,
     };
 
@@ -981,10 +1025,7 @@ unsafe extern "system" fn tray_menu_subclass_proc(
             if draw.CtlType != ODT_MENU {
                 return DefSubclassProc(hwnd, message, wparam, lparam);
             }
-            let label = TRAY_LABELS
-                .get(draw.itemData)
-                .copied()
-                .unwrap_or("TheKVM");
+            let label = TRAY_LABELS.get(draw.itemData).copied().unwrap_or("TheKVM");
             let mut wide: Vec<u16> = label.encode_utf16().collect();
             // ODS_SELECTED = 0x0001
             let selected = draw.itemState.0 & 0x1 != 0;
@@ -1026,4 +1067,3 @@ unsafe extern "system" fn tray_menu_subclass_proc(
     }
     DefSubclassProc(hwnd, message, wparam, lparam)
 }
-

@@ -5,18 +5,30 @@
 //! Allow/Deny on the desktop (no typed code). Several desktops can stay
 //! connected at once; the active one receives all input until switched.
 
+// On non-Android hosts this crate is compiled only so workspace tests and
+// clippy can check it; everything is driven from `android_main`, so
+// without that entry point the controller reads as dead code.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+
 slint::include_modules!();
 
-use slint::android::android_activity::AndroidApp;
+// Only the Android entry point needs the activity handle; gating it lets
+// the crate compile (and its tests run) on desktop hosts in CI.
 use anyhow::{anyhow, bail, Context, Result};
-use kvm_core::{ClientKind, InputEvent, InputPacket, InputState, Mode, MouseButton};
+#[cfg(target_os = "android")]
+use kvm_core::InputPacket;
+use kvm_core::{ClientKind, InputEvent, InputState, Mode, MouseButton};
 use kvm_protocol::discovery::scan;
 use kvm_protocol::pairing::Identity;
 use kvm_protocol::transport;
 use kvm_protocol::wire::{read_frame, write_frame, Hello, MeshConfig, MeshScreen, WireMessage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, VecModel, Weak};
+#[cfg(target_os = "android")]
+use slint::android::android_activity::AndroidApp;
+#[cfg(target_os = "android")]
+use slint::{ComponentHandle, Model};
+use slint::{Global, ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -309,7 +321,11 @@ impl Controller {
         self.set_reconnecting(false);
         self.set_connected_name(format!("{} · {}", name, short_fp(fingerprint)));
         self.set_phase("control");
-        self.set_status(format!("Live · Controlling {} · {} connected", name, self.connected_count()));
+        self.set_status(format!(
+            "Live · Controlling {} · {} connected",
+            name,
+            self.connected_count()
+        ));
     }
 
     /// Slint TouchArea events -> trackpad input for the ACTIVE desktop.
@@ -336,8 +352,14 @@ impl Controller {
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             if !multi.load(Ordering::Relaxed) {
-                let _ = events.send(InputEvent::MouseButton { button, pressed: true });
-                let _ = events.send(InputEvent::MouseButton { button, pressed: false });
+                let _ = events.send(InputEvent::MouseButton {
+                    button,
+                    pressed: true,
+                });
+                let _ = events.send(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                });
             }
         });
     }
@@ -396,7 +418,10 @@ impl Controller {
                     let out_dy = (ry * 2.0) as i32;
                     *self.last_delta.lock().unwrap() = (out_dx, out_dy);
                     if out_dx != 0 || out_dy != 0 {
-                        let _ = self.events.send(InputEvent::MouseMove { dx: out_dx, dy: out_dy });
+                        let _ = self.events.send(InputEvent::MouseMove {
+                            dx: out_dx,
+                            dy: out_dy,
+                        });
                     }
                 }
             }
@@ -444,7 +469,7 @@ impl Controller {
                 self.multi_finger.store(false, Ordering::Relaxed);
             }
         }
-        if count % 8 == 0 {
+        if count.is_multiple_of(8) {
             self.publish_diag();
         }
     }
@@ -462,7 +487,7 @@ impl Controller {
 
     fn gesture_update(&self, x: f32, y: f32, scale: f32) {
         let count = self.gesture_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if count % 6 == 0 {
+        if count.is_multiple_of(6) {
             self.publish_diag();
         }
         let (dx, dy, zoom) = {
@@ -548,15 +573,15 @@ impl Controller {
             }
         }
         if self.connected_count() >= MAX_DEVICES {
-            self.set_status(format!("Error · Already connected to the maximum of {MAX_DEVICES} computers"));
+            self.set_status(format!(
+                "Error · Already connected to the maximum of {MAX_DEVICES} computers"
+            ));
             return;
         }
         // One attempt per computer at a time. A pairing wait can last
         // minutes (a human must click Allow); auto-connect must not
         // spawn parallel attempts that replace each other's sessions.
-        let connect_key = fingerprint_hint
-            .clone()
-            .unwrap_or_else(|| address.clone());
+        let connect_key = fingerprint_hint.clone().unwrap_or_else(|| address.clone());
         {
             let mut connecting = self.connecting.lock().unwrap();
             if !connecting.insert(connect_key.clone()) {
@@ -569,11 +594,7 @@ impl Controller {
         }
         impl Drop for ConnectGuard {
             fn drop(&mut self) {
-                self.controller
-                    .connecting
-                    .lock()
-                    .unwrap()
-                    .remove(&self.key);
+                self.controller.connecting.lock().unwrap().remove(&self.key);
             }
         }
         let _connect_guard = ConnectGuard {
@@ -584,13 +605,16 @@ impl Controller {
         let result: Result<(Arc<Session>, String, String)> = self.runtime.block_on(async {
             let identity = Identity::load_or_create(&self.data_dir)?;
             let endpoint = match known.as_ref() {
-                Some(device) => transport::make_pinned_client_endpoint(&identity, &device.fingerprint)?,
+                Some(device) => {
+                    transport::make_pinned_client_endpoint(&identity, &device.fingerprint)?
+                }
                 None => transport::make_client_endpoint(&identity)?,
             };
             let addr = normalize_addr(&address)?;
-            let connection = tokio::time::timeout(Duration::from_secs(8), endpoint.connect(addr, "thekvm")?)
-                .await
-                .context("connect timed out")??;
+            let connection =
+                tokio::time::timeout(Duration::from_secs(8), endpoint.connect(addr, "thekvm")?)
+                    .await
+                    .context("connect timed out")??;
 
             let mut fingerprint = fingerprint_hint.clone().unwrap_or_default();
             let mut peer_name = display_name.clone();
@@ -628,7 +652,9 @@ impl Controller {
 
                 // Confirm our side, then wait for the human to click Allow
                 // on the desktop. The desktop sends Accepted only after that.
-                self.set_status(format!("Connecting · Allow access on {peer_name} to continue…"));
+                self.set_status(format!(
+                    "Connecting · Allow access on {peer_name} to continue…"
+                ));
                 write_frame(
                     &mut pair_send,
                     &WireMessage::PairConfirm {
@@ -677,8 +703,7 @@ impl Controller {
             // One writer task owns the send stream. Input frames, Ping
             // replies and typed text all queue through `frames`, so no
             // lock can ever be held across a stalled network write.
-            let (frame_tx, mut frame_rx) =
-                tokio::sync::mpsc::unbounded_channel::<WireMessage>();
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<WireMessage>();
             let session = Arc::new(Session {
                 connection,
                 frames: frame_tx,
@@ -698,7 +723,9 @@ impl Controller {
                         .await;
                         match written {
                             Ok(Ok(())) => {
-                                writer_controller.frame_count.fetch_add(1, Ordering::Relaxed);
+                                writer_controller
+                                    .frame_count
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                             _ => break,
                         }
@@ -728,7 +755,11 @@ impl Controller {
 
         match result {
             Ok((session, fingerprint, peer_name)) => {
-                let name = if known.is_some() { display_name } else { peer_name };
+                let name = if known.is_some() {
+                    display_name
+                } else {
+                    peer_name
+                };
                 // An in-flight auto-connect may finish after a manual Stop.
                 // Never resurrect a session or re-arm auto-connect in that
                 // case — close it and leave the Disconnect intact.
@@ -764,7 +795,11 @@ impl Controller {
                     store.devices.retain(|d| d.fingerprint != fingerprint);
                     store.devices.insert(
                         0,
-                        KnownDevice { name: name.clone(), address, fingerprint: fingerprint.clone() },
+                        KnownDevice {
+                            name: name.clone(),
+                            address,
+                            fingerprint: fingerprint.clone(),
+                        },
                     );
                     store.devices.truncate(MAX_DEVICES);
                     store.save(&self.data_dir);
@@ -772,7 +807,10 @@ impl Controller {
                 self.set_reconnecting(false);
                 self.set_connected_name(format!("{} · {}", name, short_fp(&fingerprint)));
                 self.set_phase("control");
-                self.set_status(format!("Live · Controlling {name} · {} connected", self.connected_count()));
+                self.set_status(format!(
+                    "Live · Controlling {name} · {} connected",
+                    self.connected_count()
+                ));
                 self.refresh_remembered();
             }
             Err(error) => self.set_status(format!("Error · {error:#}")),
@@ -887,7 +925,10 @@ impl Controller {
             store.deleted.push(fingerprint.clone());
         }
         store.save(&self.data_dir);
-        self.retry_now.lock().unwrap().retain(|fp| fp != &fingerprint);
+        self.retry_now
+            .lock()
+            .unwrap()
+            .retain(|fp| fp != &fingerprint);
         if self.is_connected(&fingerprint) {
             self.stop(fingerprint.clone());
         } else {
@@ -905,10 +946,16 @@ impl Controller {
         let store = self.store();
         let mut rows: Vec<GridNode> = Vec::new();
         for (name, _, fingerprint, _) in discovered {
-            if rows.iter().any(|row| row.fingerprint.as_str() == fingerprint) {
+            if rows
+                .iter()
+                .any(|row| row.fingerprint.as_str() == fingerprint)
+            {
                 continue;
             }
-            let cell = store.mesh_grid.iter().find(|entry| entry.fingerprint == *fingerprint);
+            let cell = store
+                .mesh_grid
+                .iter()
+                .find(|entry| entry.fingerprint == *fingerprint);
             rows.push(GridNode {
                 name: SharedString::from(name.clone()),
                 fingerprint: SharedString::from(fingerprint.clone()),
@@ -917,7 +964,10 @@ impl Controller {
             });
         }
         for entry in &store.mesh_grid {
-            if !rows.iter().any(|row| row.fingerprint.as_str() == entry.fingerprint) {
+            if !rows
+                .iter()
+                .any(|row| row.fingerprint.as_str() == entry.fingerprint)
+            {
                 rows.push(GridNode {
                     name: SharedString::from(entry.name.clone()),
                     fingerprint: SharedString::from(entry.fingerprint.clone()),
@@ -955,7 +1005,10 @@ impl Controller {
     }
 
     fn set_mesh_mode(&self, mode: String) {
-        if !matches!(mode.as_str(), "bidirectional" | "server_client" | "client_only") {
+        if !matches!(
+            mode.as_str(),
+            "bidirectional" | "server_client" | "client_only"
+        ) {
             return;
         }
         let mut store = self.store();
@@ -966,7 +1019,11 @@ impl Controller {
 
     fn grid_device_tap(&self, fingerprint: String) {
         let mut pending = self.pending_device.lock().unwrap();
-        *pending = if *pending == fingerprint { String::new() } else { fingerprint.clone() };
+        *pending = if *pending == fingerprint {
+            String::new()
+        } else {
+            fingerprint.clone()
+        };
         let value = pending.clone();
         drop(pending);
         self.notify_ui(move |ui| ui.set_pending_device(SharedString::from(value)));
@@ -998,14 +1055,20 @@ impl Controller {
             }
         }
         let (c, r) = (col, row);
-        self.notify_ui(move |ui| { ui.set_hover_col(c); ui.set_hover_row(r); });
+        self.notify_ui(move |ui| {
+            ui.set_hover_col(c);
+            ui.set_hover_row(r);
+        });
     }
 
     fn grid_cell_move(&self, col: i32, row: i32) {
         if self.dragging.lock().unwrap().is_empty() {
             return;
         }
-        self.notify_ui(move |ui| { ui.set_hover_col(col); ui.set_hover_row(row); });
+        self.notify_ui(move |ui| {
+            ui.set_hover_col(col);
+            ui.set_hover_row(row);
+        });
     }
 
     fn grid_cell_up(&self, col: i32, row: i32) {
@@ -1055,7 +1118,9 @@ impl Controller {
 
     fn remove_grid_node(&self, fingerprint: String) {
         let mut store = self.store();
-        store.mesh_grid.retain(|entry| entry.fingerprint != fingerprint);
+        store
+            .mesh_grid
+            .retain(|entry| entry.fingerprint != fingerprint);
         store.save(&self.data_dir);
         *self.dragging.lock().unwrap() = String::new();
         *self.pending_device.lock().unwrap() = String::new();
@@ -1109,7 +1174,14 @@ impl Controller {
             let status = if applied == 0 {
                 "Grid saved locally — connect a computer to apply it everywhere".to_owned()
             } else {
-                format!("Grid applied to {applied} computer(s){}, right edge wraps around", if failed > 0 { format!(" · {failed} failed") } else { String::new() })
+                format!(
+                    "Grid applied to {applied} computer(s){}, right edge wraps around",
+                    if failed > 0 {
+                        format!(" · {failed} failed")
+                    } else {
+                        String::new()
+                    }
+                )
             };
             controller.set_status(status);
             controller.notify_ui(|ui| ui.set_mesh_applying(false));
@@ -1118,7 +1190,9 @@ impl Controller {
 
     fn send_text(&self, text: String) {
         let paste = *self.paste_mode.lock().unwrap();
-        let Some(session) = self.active_session() else { return };
+        let Some(session) = self.active_session() else {
+            return;
+        };
         // Through the session's single writer like every other frame:
         // no second lock holder can ever stall typing or touch.
         session.queue(WireMessage::TextInput { text, paste });
@@ -1150,6 +1224,7 @@ fn peer_fingerprint(conn: &quinn::Connection) -> Result<String> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     let data_dir = app
@@ -1256,29 +1331,68 @@ fn android_main(app: AndroidApp) {
             std::thread::spawn(move || controller.connect(address, known, name, false));
         }
     });
-    ui.on_toggle_theme({ let c = controller.clone(); move || c.toggle_theme() });
-    ui.on_toggle_multi_node({ let c = controller.clone(); move || c.toggle_multi_node() });
-    ui.on_set_mesh_mode({ let c = controller.clone(); move |mode| c.set_mesh_mode(mode.to_string()) });
+    ui.on_toggle_theme({
+        let c = controller.clone();
+        move || c.toggle_theme()
+    });
+    ui.on_toggle_multi_node({
+        let c = controller.clone();
+        move || c.toggle_multi_node()
+    });
+    ui.on_set_mesh_mode({
+        let c = controller.clone();
+        move |mode| c.set_mesh_mode(mode.to_string())
+    });
     ui.on_open_mesh_grid({
         let c = controller.clone();
-        move || { c.refresh_grid(); c.notify_ui(|ui| ui.set_grid_open(true)); }
+        move || {
+            c.refresh_grid();
+            c.notify_ui(|ui| ui.set_grid_open(true));
+        }
     });
     ui.on_close_mesh_grid({
         let c = controller.clone();
         move || c.notify_ui(|ui| ui.set_grid_open(false))
     });
-    ui.on_grid_device_tap({ let c = controller.clone(); move |fp| c.grid_device_tap(fp.to_string()) });
-    ui.on_grid_cell_down({ let c = controller.clone(); move |col, row| c.grid_cell_down(col, row) });
-    ui.on_grid_cell_move({ let c = controller.clone(); move |col, row| c.grid_cell_move(col, row) });
-    ui.on_grid_cell_up({ let c = controller.clone(); move |col, row| c.grid_cell_up(col, row) });
+    ui.on_grid_device_tap({
+        let c = controller.clone();
+        move |fp| c.grid_device_tap(fp.to_string())
+    });
+    ui.on_grid_cell_down({
+        let c = controller.clone();
+        move |col, row| c.grid_cell_down(col, row)
+    });
+    ui.on_grid_cell_move({
+        let c = controller.clone();
+        move |col, row| c.grid_cell_move(col, row)
+    });
+    ui.on_grid_cell_up({
+        let c = controller.clone();
+        move |col, row| c.grid_cell_up(col, row)
+    });
     ui.on_apply_mesh({
         let c = controller.clone();
-        move || { let c = c.clone(); c.apply_mesh(); }
+        move || {
+            let c = c.clone();
+            c.apply_mesh();
+        }
     });
-    ui.on_remove_grid_node({ let c = controller.clone(); move |fp| c.remove_grid_node(fp.to_string()) });
-    ui.on_disconnect({ let c = controller.clone(); move || c.stop(String::new()) });
-    ui.on_stop_device({ let c = controller.clone(); move |fp| c.stop(fp.to_string()) });
-    ui.on_switch_device({ let c = controller.clone(); move |fp| c.activate(&fp.to_string()) });
+    ui.on_remove_grid_node({
+        let c = controller.clone();
+        move |fp| c.remove_grid_node(fp.to_string())
+    });
+    ui.on_disconnect({
+        let c = controller.clone();
+        move || c.stop(String::new())
+    });
+    ui.on_stop_device({
+        let c = controller.clone();
+        move |fp| c.stop(fp.to_string())
+    });
+    ui.on_switch_device({
+        let c = controller.clone();
+        move |fp| c.activate(&fp.to_string())
+    });
     ui.on_open_devices({
         let c = controller.clone();
         move || {
@@ -1293,15 +1407,25 @@ fn android_main(app: AndroidApp) {
             c.set_phase("devices");
         }
     });
-    ui.on_open_settings({ let c = controller.clone(); move || c.set_phase("settings") });
+    ui.on_open_settings({
+        let c = controller.clone();
+        move || c.set_phase("settings")
+    });
     ui.on_back({
         let c = controller.clone();
         move || {
-            let phase = if c.active_session().is_some() { "control" } else { "devices" };
+            let phase = if c.active_session().is_some() {
+                "control"
+            } else {
+                "devices"
+            };
             c.set_phase(phase);
         }
     });
-    ui.on_forget({ let c = controller.clone(); move |fp| c.forget(fp.to_string()) });
+    ui.on_forget({
+        let c = controller.clone();
+        move |fp| c.forget(fp.to_string())
+    });
     ui.on_toggle_paste({
         let c = controller.clone();
         move || {
@@ -1316,7 +1440,10 @@ fn android_main(app: AndroidApp) {
             c.notify_ui(move |ui| ui.set_paste_mode(value));
         }
     });
-    ui.on_send_text({ let c = controller.clone(); move |text| c.send_text(text.to_string()) });
+    ui.on_send_text({
+        let c = controller.clone();
+        move |text| c.send_text(text.to_string())
+    });
     ui.on_trackpad_event({
         let c = controller.clone();
         move |kind, x, y, finger| c.on_trackpad(kind, x, y, finger)
@@ -1329,7 +1456,10 @@ fn android_main(app: AndroidApp) {
         let c = controller.clone();
         move |x, y, scale| c.gesture_update(x, y, scale)
     });
-    ui.on_gesture_end({ let c = controller.clone(); move || c.gesture_end() });
+    ui.on_gesture_end({
+        let c = controller.clone();
+        move || c.gesture_end()
+    });
     ui.on_toggle_horizontal({
         let c = controller.clone();
         move || {
@@ -1387,7 +1517,12 @@ fn discovery_loop(controller: Arc<Controller>) {
                 .get(&ad.fingerprint_hex)
                 .map(|device| device.name.clone())
                 .unwrap_or_else(|| ad.node_name.clone());
-            discovered.push((name, address.to_string(), ad.fingerprint_hex.clone(), remembered));
+            discovered.push((
+                name,
+                address.to_string(),
+                ad.fingerprint_hex.clone(),
+                remembered,
+            ));
 
             if remembered && !controller.is_connected(&ad.fingerprint_hex) {
                 let due = last_auto
@@ -1403,7 +1538,9 @@ fn discovery_loop(controller: Arc<Controller>) {
                         // Use the address from THIS discovery, not possibly
                         // stale persisted data (DHCP / network changes).
                         let live_address = address.to_string();
-                        std::thread::spawn(move || c.connect(live_address, Some(device), name, true));
+                        std::thread::spawn(move || {
+                            c.connect(live_address, Some(device), name, true)
+                        });
                     }
                 }
             }
@@ -1436,7 +1573,8 @@ fn discovery_loop(controller: Arc<Controller>) {
         // couple of seconds (the visible status flicker).
         if controller.current_phase() != "control" {
             let status = if count == 0 {
-                "No computers found — make sure TheKVM is running on a Windows or Linux computer".into()
+                "No computers found — make sure TheKVM is running on a Windows or Linux computer"
+                    .into()
             } else {
                 format!(
                     "{count} computer(s) found · {} connected · remembered devices connect automatically",
@@ -1449,13 +1587,15 @@ fn discovery_loop(controller: Arc<Controller>) {
             let items: Vec<DeviceItem> = rows
                 .iter()
                 .enumerate()
-                .map(|(index, (name, address, fingerprint, remembered))| DeviceItem {
-                    name: SharedString::from(name.clone()),
-                    address: SharedString::from(address.clone()),
-                    fingerprint: SharedString::from(fingerprint.clone()),
-                    known: *remembered,
-                    connected: connected[index],
-                })
+                .map(
+                    |(index, (name, address, fingerprint, remembered))| DeviceItem {
+                        name: SharedString::from(name.clone()),
+                        address: SharedString::from(address.clone()),
+                        fingerprint: SharedString::from(fingerprint.clone()),
+                        known: *remembered,
+                        connected: connected[index],
+                    },
+                )
                 .collect();
             ui.set_devices(ModelRc::new(VecModel::from(items)));
         });

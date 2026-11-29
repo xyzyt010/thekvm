@@ -88,12 +88,11 @@ pub fn derive_udp_key(
 /// [`split_reliable`] for larger JSON messages.
 pub fn encode_packet(key: &[u8; 32], kind: u8, seq: u64, body: &[u8]) -> Vec<u8> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::Fill::try_fill(&mut nonce_bytes[..], &mut rand::thread_rng())
-        .unwrap_or_else(|_| {
-            for byte in nonce_bytes.iter_mut() {
-                *byte = rand::random();
-            }
-        });
+    rand::Fill::try_fill(&mut nonce_bytes[..], &mut rand::thread_rng()).unwrap_or_else(|_| {
+        for byte in nonce_bytes.iter_mut() {
+            *byte = rand::random();
+        }
+    });
     let mut out = Vec::with_capacity(HEADER_LEN + 1 + 1 + 8 + body.len() + TAG_LEN);
     out.extend_from_slice(UDP_MAGIC);
     out.extend_from_slice(&nonce_bytes);
@@ -139,7 +138,10 @@ pub fn decode_packet(
             let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
             let (msg, tag) = stack_buf[..ct_len].split_at_mut(ct_len - TAG_LEN);
             let tag = chacha20poly1305::Tag::from_slice(tag);
-            if cipher.decrypt_in_place_detached(nonce, b"", msg, tag).is_ok() {
+            if cipher
+                .decrypt_in_place_detached(nonce, b"", msg, tag)
+                .is_ok()
+            {
                 if msg.len() < 10 {
                     return Err("plaintext too short".into());
                 }

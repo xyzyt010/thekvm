@@ -604,10 +604,11 @@ where
     // longer than any legit frame write and short enough to reclaim the
     // instance. Parse errors still propagate; a silent client just gets
     // dropped and the pool recovers.
-    let request = match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
-        Ok(result) => result?,
-        Err(_) => return Ok(()),
-    };
+    let request =
+        match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(()),
+        };
     let Some(request) = request else {
         return Ok(());
     };
@@ -738,9 +739,7 @@ where
                 // Already-ended epochs (an earlier teardown, or a stale
                 // lease row finally reaping) are skipped: re-running the
                 // teardown only spams the journal.
-                let already_ended = lease
-                    .link_id
-                    .is_some_and(|id| crate::service::link_ended(id));
+                let already_ended = lease.link_id.is_some_and(crate::service::link_ended);
                 if !already_ended {
                     crate::service::teardown_link(
                         &data_dir,
@@ -845,7 +844,10 @@ where
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 if let Err(error) = stop_and_disable_service(&dir).await {
-                    tracing::warn!(?error, "stop-service: could not disable the background service");
+                    tracing::warn!(
+                        ?error,
+                        "stop-service: could not disable the background service"
+                    );
                 }
                 // The service is on its way out; wake the main loop.
                 crate::service::shutdown_notifier().notify_one();
@@ -1331,11 +1333,11 @@ where
                     .map(str::trim)
                     .filter(|a| !a.is_empty())
                     .map(str::to_owned);
-                match peers
-                    .write()
-                    .await
-                    .pin_with_address(name, fingerprint_hex.clone(), clean_addr.clone())
-                {
+                match peers.write().await.pin_with_address(
+                    name,
+                    fingerprint_hex.clone(),
+                    clean_addr.clone(),
+                ) {
                     Ok(()) => {
                         if let Some(addr) = clean_addr {
                             let mut cfg = config.write().await;
@@ -1537,7 +1539,9 @@ where
 /// itself. Best effort: failures are logged, not propagated — the caller
 /// has already been told `Applied`, and a user-run foreground daemon must
 /// never change the service it doesn't own (the commands simply refuse).
-async fn stop_and_disable_service(#[cfg_attr(target_os = "windows", allow(unused_variables))] data_dir: &std::path::Path) -> Result<()> {
+async fn stop_and_disable_service(
+    #[cfg_attr(target_os = "windows", allow(unused_variables))] data_dir: &std::path::Path,
+) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         // Neutralize the SCM failure actions (restart on failure) first so

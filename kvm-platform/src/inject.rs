@@ -163,7 +163,9 @@ mod linux_uinput {
             }
             // A text failure (no X session, clipboard unavailable) does NOT
             // mean the uinput devices are dead — keep them for pointer/keys.
-            slot.as_mut().expect("just initialized").send_text(text, paste, display)
+            slot.as_mut()
+                .expect("just initialized")
+                .send_text(text, paste, display)
         }
 
         pub fn inject_pinch(&mut self, delta: i32, display: Option<&str>) -> bool {
@@ -429,8 +431,17 @@ mod linux_uinput {
             if paste || !cfg!(target_os = "linux") {
                 let mut clipboard = crate::clipboard::SystemClipboard::create()?;
                 clipboard.set_text(text.to_owned())?;
-                for (usage, down) in [(0xE0u16, true), (0x1Au16, true), (0x1Au16, false), (0xE0u16, false)] {
-                    self.send(InputEvent::Key(KeyEvent { usage, pressed: down, repeat: false }))?;
+                for (usage, down) in [
+                    (0xE0u16, true),
+                    (0x1Au16, true),
+                    (0x1Au16, false),
+                    (0xE0u16, false),
+                ] {
+                    self.send(InputEvent::Key(KeyEvent {
+                        usage,
+                        pressed: down,
+                        repeat: false,
+                    }))?;
                 }
                 return Ok(());
             }
@@ -477,9 +488,9 @@ mod linux_uinput {
                 // are conventionally free for temporary remaps.
                 let keycode: u8 = 250;
                 let original = match connection.get_keyboard_mapping(keycode, 1) {
-                    Ok(cookie) => cookie
-                        .reply()
-                        .map_err(|error| PlatformError::Uinput(format!("X11 keymap reply: {error}")))?,
+                    Ok(cookie) => cookie.reply().map_err(|error| {
+                        PlatformError::Uinput(format!("X11 keymap reply: {error}"))
+                    })?,
                     Err(error) => {
                         return Err(PlatformError::Uinput(format!("X11 keymap query: {error}")))
                     }
@@ -493,7 +504,9 @@ mod linux_uinput {
                     };
                     connection
                         .change_keyboard_mapping(1, keycode, 1, &[keysym])
-                        .map_err(|error| PlatformError::Uinput(format!("X11 keymap change: {error}")))?;
+                        .map_err(|error| {
+                            PlatformError::Uinput(format!("X11 keymap change: {error}"))
+                        })?;
                     connection
                         .flush()
                         .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
@@ -522,7 +535,9 @@ mod linux_uinput {
                         original.keysyms_per_keycode,
                         &original.keysyms,
                     )
-                    .map_err(|error| PlatformError::Uinput(format!("X11 keymap restore: {error}")))?;
+                    .map_err(|error| {
+                        PlatformError::Uinput(format!("X11 keymap restore: {error}"))
+                    })?;
                 connection
                     .flush()
                     .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
@@ -1523,10 +1538,10 @@ mod win32_inject {
     use windows::Win32::Foundation::{GetLastError, HANDLE, HWND, POINT, RECT};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
     };
     use windows::Win32::UI::Input::Pointer::{
         InitializeTouchInjection, InjectTouchInput, POINTER_CHANGE_NONE, POINTER_FLAGS,
@@ -1676,7 +1691,9 @@ mod win32_inject {
     fn absolute_eligible(target: (u32, u32)) -> bool {
         static OPTED_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let opted_in = *OPTED_IN.get_or_init(|| {
-            std::env::var("THEKVM_ABSOLUTE_MOTION").ok().is_some_and(|v| v == "1")
+            std::env::var("THEKVM_ABSOLUTE_MOTION")
+                .ok()
+                .is_some_and(|v| v == "1")
         });
         opted_in && single_monitor() && target.0 >= 2 && target.1 >= 2
     }
@@ -2050,7 +2067,9 @@ mod win32_inject {
                 Err(_) => (None, false),
             };
             let mut detail = describe_absolute(target, single);
-            let opted_in = std::env::var("THEKVM_ABSOLUTE_MOTION").ok().is_some_and(|v| v == "1");
+            let opted_in = std::env::var("THEKVM_ABSOLUTE_MOTION")
+                .ok()
+                .is_some_and(|v| v == "1");
             if !opted_in {
                 detail = "relative: default (THEKVM_ABSOLUTE_MOTION unset)".to_owned();
             }
@@ -2254,10 +2273,7 @@ mod win32_inject {
             for chunk in units.chunks(16) {
                 let mut inputs = Vec::with_capacity(chunk.len() * 2);
                 for &unit in chunk {
-                    for flags in [
-                        KEYEVENTF_UNICODE,
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    ] {
+                    for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
                         inputs.push(INPUT {
                             r#type: INPUT_KEYBOARD,
                             Anonymous: INPUT_0 {

@@ -454,9 +454,8 @@ impl Device {
                                 // horizontal pan with any vertical wobble
                                 // lost its horizontal component entirely and
                                 // cross-OS horizontal scroll never arrived.
-                                self.scroll_y_120ths = self
-                                    .scroll_y_120ths
-                                    .saturating_add((-sy).saturating_mul(4));
+                                self.scroll_y_120ths =
+                                    self.scroll_y_120ths.saturating_add((-sy).saturating_mul(4));
                                 self.scroll_x_120ths =
                                     self.scroll_x_120ths.saturating_add(sx.saturating_mul(4));
                             }
@@ -822,9 +821,8 @@ impl CaptureBackend for EvdevCapture {
             }
             // Wakes in 0ms on any physical input or `set_exclusive` transition
             // via `capture_wake_fd`, sleeping up to 100ms when completely idle.
-            let result = unsafe {
-                libc::poll(self.pollfds.as_mut_ptr(), self.pollfds.len() as _, 100)
-            };
+            let result =
+                unsafe { libc::poll(self.pollfds.as_mut_ptr(), self.pollfds.len() as _, 100) };
             if result < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -836,8 +834,7 @@ impl CaptureBackend for EvdevCapture {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            if self.pollfds.len() > dev_count
-                && self.pollfds[dev_count].revents & libc::POLLIN != 0
+            if self.pollfds.len() > dev_count && self.pollfds[dev_count].revents & libc::POLLIN != 0
             {
                 crate::capture::drain_capture_wake();
             }
