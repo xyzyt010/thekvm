@@ -1,4 +1,4 @@
-﻿// GUI subsystem on Windows so double-clicking the app never flashes a
+// GUI subsystem on Windows so double-clicking the app never flashes a
 // console window; diagnostics go through the status line and logs.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
@@ -171,9 +171,8 @@ fn dialback_suppressed(address: &str) -> bool {
 /// auto-connect exactly the way the app always has. A manual Connect
 /// lifts the ban for the peer (explicit intent is intent) and is never
 /// itself refused by it.
-static PERMANENT_AUTOCONNECT_BANS: std::sync::OnceLock<
-    Mutex<std::collections::HashSet<String>>,
-> = std::sync::OnceLock::new();
+static PERMANENT_AUTOCONNECT_BANS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
 
 fn permanent_bans() -> &'static Mutex<std::collections::HashSet<String>> {
     PERMANENT_AUTOCONNECT_BANS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -194,9 +193,7 @@ fn ban_autoconnect_permanent(address: &str) {
 
 fn autoconnect_banned(address: &str) -> bool {
     let key = dialback_host(address).to_ascii_lowercase();
-    permanent_bans()
-        .lock()
-        .is_ok_and(|set| set.contains(&key))
+    permanent_bans().lock().is_ok_and(|set| set.contains(&key))
 }
 
 fn clear_autoconnect_ban(address: &str) {
@@ -256,8 +253,7 @@ fn main() -> Result<()> {
     // the first frame inconsistent across DPI scales (on 125% it opened
     // at ~920 logical and the right column clipped). 1200x780 fits the
     // 1536x960 logical desktop with room to spare.
-    ui.window()
-        .set_size(slint::LogicalSize::new(1200.0, 780.0));
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 780.0));
     if let Some(listener) = instance_lock {
         let weak = ui.as_weak();
         std::thread::Builder::new()
@@ -299,7 +295,11 @@ fn main() -> Result<()> {
     let mesh_state = Arc::new(Mutex::new(load_mesh_state()));
     ui.set_multi_node(mesh_state.lock().ok().is_some_and(|state| state.multi_node));
     ui.set_mesh_mode(SharedString::from(
-        mesh_state.lock().ok().map(|state| state.mode.clone()).unwrap_or_else(|| "bidirectional".into()),
+        mesh_state
+            .lock()
+            .ok()
+            .map(|state| state.mode.clone())
+            .unwrap_or_else(|| "bidirectional".into()),
     ));
     refresh_grid_peers(&ui.as_weak(), &mesh_state);
 
@@ -480,7 +480,8 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            let Ok(ControlResponse::Status(status)) = control_request(ControlRequest::Status) else {
+            let Ok(ControlResponse::Status(status)) = control_request(ControlRequest::Status)
+            else {
                 ui_log("autoconnect: background service unreachable; not reconnecting");
                 return;
             };
@@ -533,7 +534,10 @@ fn main() -> Result<()> {
                 ensure_user_pin(&p.fingerprint_hex, &p.name, p.address.as_deref());
             }
             for p in &user_peers {
-                if !daemon_peers.iter().any(|dp| dp.fingerprint_hex == p.fingerprint_hex) {
+                if !daemon_peers
+                    .iter()
+                    .any(|dp| dp.fingerprint_hex == p.fingerprint_hex)
+                {
                     pin_daemon_peer(&p.fingerprint_hex, &p.name, p.address.as_deref());
                 }
             }
@@ -660,8 +664,10 @@ fn main() -> Result<()> {
                                             let attempt = AUTOLINK_RETRY_ATTEMPTS
                                                 .load(std::sync::atomic::Ordering::Relaxed)
                                                 .saturating_add(1);
-                                            AUTOLINK_RETRY_ATTEMPTS
-                                                .store(attempt, std::sync::atomic::Ordering::Relaxed);
+                                            AUTOLINK_RETRY_ATTEMPTS.store(
+                                                attempt,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
                                             let backoff = if attempt <= 2 {
                                                 AUTOLINK_RETRY_INITIAL_MS
                                             } else {
@@ -688,8 +694,7 @@ fn main() -> Result<()> {
                             }
                         }
                         if status.active_session_count > 0 {
-                            AUTOLINK_RETRY_ATTEMPTS
-                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                            AUTOLINK_RETRY_ATTEMPTS.store(0, std::sync::atomic::Ordering::Relaxed);
                         }
                         let code_state = if status.pairing_code.is_empty() {
                             "station code unset"
@@ -770,7 +775,8 @@ fn main() -> Result<()> {
                             // Log arrivals and clears: "UI knew but didn't show" vs
                             // "UI never knew" must always be answerable from ui.log.
                             let count = pairings.len();
-                            let prev = LAST_INCOMING_COUNT.swap(count, std::sync::atomic::Ordering::Relaxed);
+                            let prev = LAST_INCOMING_COUNT
+                                .swap(count, std::sync::atomic::Ordering::Relaxed);
                             if prev != count {
                                 ui_log(&format!("poll: {count} incoming pairing(s) listed"));
                             }
@@ -890,7 +896,7 @@ fn main() -> Result<()> {
                                 // used to bury the journal on a wedged link.
                                 let failure = POLL_FAIL_COUNT
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if failure == 0 || failure % 60 == 0 {
+                                if failure == 0 || failure.is_multiple_of(60) {
                                     ui_log(&format!(
                                         "poll: daemon control failed ({failure} consecutive): {message}"
                                     ));
@@ -963,12 +969,14 @@ fn main() -> Result<()> {
                                 // arrowheads never show a stale role.
                                 if let Some(mode) = found_full
                                     .iter()
-                                    .find(|(_, _, fp, _, _)| Some(fp.as_str()) == linked_fp.as_deref())
+                                    .find(|(_, _, fp, _, _)| {
+                                        Some(fp.as_str()) == linked_fp.as_deref()
+                                    })
                                     .map(|(_, _, _, mode, _)| *mode)
                                 {
                                     set_arrangement_modes(&scan_weak, our_m, mode);
                                 }
-                                let found: Vec<(String, String, String, bool)> = found_full
+                                let found: RosterRows = found_full
                                     .into_iter()
                                     .map(|(label, address, fingerprint, _, android)| {
                                         (label, address, fingerprint, android)
@@ -980,8 +988,10 @@ fn main() -> Result<()> {
                                     let changed = scan_peers.lock().ok().is_none_or(|slot| {
                                         let mut old = slot.clone();
                                         old.sort();
-                                        let mut new: Vec<String> =
-                                            found.iter().map(|(_, addr, _, _)| addr.clone()).collect();
+                                        let mut new: Vec<String> = found
+                                            .iter()
+                                            .map(|(_, addr, _, _)| addr.clone())
+                                            .collect();
                                         new.sort();
                                         old != new
                                     });
@@ -1005,7 +1015,8 @@ fn main() -> Result<()> {
                                 set_scan_in_flight(false);
                             })
                             .ok();
-                    }                } else {
+                    }
+                } else {
                     auto_scan_in -= 1;
                 }
             })); // end catch_unwind for one poll iteration
@@ -1195,13 +1206,9 @@ fn main() -> Result<()> {
                 .auto_connect_address
                 .clone()
                 .filter(|a| !a.trim().is_empty())
-                .or_else(|| {
-                    match control_request(ControlRequest::ListPeers) {
-                        Ok(ControlResponse::Peers(peers)) => {
-                            peers.into_iter().find_map(|p| p.address)
-                        }
-                        _ => None,
-                    }
+                .or_else(|| match control_request(ControlRequest::ListPeers) {
+                    Ok(ControlResponse::Peers(peers)) => peers.into_iter().find_map(|p| p.address),
+                    _ => None,
                 })
                 .or_else(|| {
                     kvm_protocol::pairing::PeerBook::load_or_create(&auto_data_dir)
@@ -1220,7 +1227,10 @@ fn main() -> Result<()> {
                     }
                     let note = match &address {
                         Some(addr) => format!("Reconnects to {addr} at startup."),
-                        None => "Auto-connect enabled: will reconnect to paired computers at startup.".to_owned(),
+                        None => {
+                            "Auto-connect enabled: will reconnect to paired computers at startup."
+                                .to_owned()
+                        }
                     };
                     ui_log(&format!("auto-connect: enabled ({note})"));
                     finish_auto_connect(&weak, true, note);
@@ -1669,7 +1679,10 @@ fn main() -> Result<()> {
                     ui.set_multi_node(enabled);
                 }
             });
-            ui_log(&format!("multi-node: {}", if enabled { "on" } else { "off" }));
+            ui_log(&format!(
+                "multi-node: {}",
+                if enabled { "on" } else { "off" }
+            ));
         }
     });
 
@@ -1745,7 +1758,7 @@ fn main() -> Result<()> {
     let weak = ui.as_weak();
     let mesh_for_cell = mesh_state.clone();
     ui.on_grid_cell_down(move |col, row| {
-        let (col, row) = (col as i32, row as i32);
+        let (col, row) = (col, row);
         if !(0..5).contains(&col) || !(0..3).contains(&row) {
             return;
         }
@@ -1790,8 +1803,14 @@ fn main() -> Result<()> {
         let (drag, pending, col, row) = {
             let state = mesh_for_cell.lock().ok();
             (
-                state.as_ref().and_then(|state| state.grid_drag.clone()).unwrap_or_default(),
-                state.as_ref().map(|state| state.grid_pending.clone()).unwrap_or_default(),
+                state
+                    .as_ref()
+                    .and_then(|state| state.grid_drag.clone())
+                    .unwrap_or_default(),
+                state
+                    .as_ref()
+                    .map(|state| state.grid_pending.clone())
+                    .unwrap_or_default(),
                 col,
                 row,
             )
@@ -1822,12 +1841,15 @@ fn main() -> Result<()> {
     let weak = ui.as_weak();
     let mesh_for_up = mesh_state.clone();
     ui.on_grid_cell_up(move |col, row| {
-        let (col, row) = (col as i32, row as i32);
+        let (col, row) = (col, row);
         let fingerprint = mesh_for_up
             .lock()
             .ok()
             .and_then(|mut state| state.grid_drag.take());
-        let placed = match (fingerprint, !(0..5).contains(&col) || !(0..3).contains(&row)) {
+        let placed = match (
+            fingerprint,
+            !(0..5).contains(&col) || !(0..3).contains(&row),
+        ) {
             (Some(fingerprint), false) => {
                 if let Ok(mut state) = mesh_for_up.lock() {
                     let name = state
@@ -1875,7 +1897,9 @@ fn main() -> Result<()> {
     ui.on_grid_remove(move |fingerprint| {
         let fingerprint = fingerprint.to_string();
         if let Ok(mut state) = mesh_for_remove.lock() {
-            state.entries.retain(|entry| entry.fingerprint != fingerprint);
+            state
+                .entries
+                .retain(|entry| entry.fingerprint != fingerprint);
             state.grid_drag = None;
             state.grid_pending = String::new();
             save_mesh_state(&state);
@@ -1893,11 +1917,25 @@ fn main() -> Result<()> {
     let weak = ui.as_weak();
     let mesh_for_apply = mesh_state.clone();
     ui.on_apply_mesh(move || {
-        let entries = mesh_for_apply.lock().ok().map(|state| state.entries.clone()).unwrap_or_default();
-        let mode = mesh_for_apply.lock().ok().map(|state| state.mode.clone()).unwrap_or_else(|| "bidirectional".into());
-        let placed: Vec<MeshEntry> = entries.into_iter().filter(|entry| entry.col >= 0 && entry.row >= 0).collect();
+        let entries = mesh_for_apply
+            .lock()
+            .ok()
+            .map(|state| state.entries.clone())
+            .unwrap_or_default();
+        let mode = mesh_for_apply
+            .lock()
+            .ok()
+            .map(|state| state.mode.clone())
+            .unwrap_or_else(|| "bidirectional".into());
+        let placed: Vec<MeshEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.col >= 0 && entry.row >= 0)
+            .collect();
         if placed.len() < 2 {
-            set_status(&weak, "Place at least two computers in the grid first".into());
+            set_status(
+                &weak,
+                "Place at least two computers in the grid first".into(),
+            );
             return;
         }
         let weak = weak.clone();
@@ -1920,10 +1958,16 @@ fn main() -> Result<()> {
                     row: entry.row,
                 })
                 .collect::<Vec<_>>();
-            let mesh = kvm_protocol::wire::MeshConfig { mode: mode.clone(), screens };
+            let mesh = kvm_protocol::wire::MeshConfig {
+                mode: mode.clone(),
+                screens,
+            };
             let result = control_request(ControlRequest::PushMesh { mesh });
             let message = match result {
-                Ok(ControlResponse::Applied { .. }) => format!("Grid applied · {} computers · right edge wraps around", placed.len()),
+                Ok(ControlResponse::Applied { .. }) => format!(
+                    "Grid applied · {} computers · right edge wraps around",
+                    placed.len()
+                ),
                 Ok(other) => format!("Mesh push unexpected reply: {other:?}"),
                 Err(error) => format!("Mesh push failed (saved locally): {error}"),
             };
@@ -2082,17 +2126,16 @@ fn main() -> Result<()> {
                 .or_else(|| {
                     // Discovered (unpaired) device: show what the scan saw.
                     roster_discovered_slot().lock().ok().and_then(|found| {
-                        found
-                            .iter()
-                            .find(|(_, _, fp, _)| *fp == fingerprint)
-                            .map(|(label, addr, fp, _)| {
+                        found.iter().find(|(_, _, fp, _)| *fp == fingerprint).map(
+                            |(label, addr, fp, _)| {
                                 (
                                     label.split(" · ").next().unwrap_or(label).trim().to_owned(),
                                     addr.clone(),
                                     fp.clone(),
                                     false,
                                 )
-                            })
+                            },
+                        )
                     })
                 });
             let (name, address, fp, _) = entry.unwrap_or_default();
@@ -2217,7 +2260,9 @@ fn main() -> Result<()> {
                                 .iter()
                                 .find(|p| p.fingerprint_hex == fingerprint)
                                 .and_then(|p| p.address.clone());
-                            if let Err(error) = book.pin_with_address(name.as_str(), fingerprint.clone(), address) {
+                            if let Err(error) =
+                                book.pin_with_address(name.as_str(), fingerprint.clone(), address)
+                            {
                                 ui_log(&format!("rename: user book update failed: {error:#}"));
                             }
                         }
@@ -2229,7 +2274,9 @@ fn main() -> Result<()> {
                         }
                     }
                     Ok(ControlResponse::Error { message }) => set_status(&weak, message),
-                    Ok(other) => set_status(&weak, format!("Unexpected rename response: {other:?}")),
+                    Ok(other) => {
+                        set_status(&weak, format!("Unexpected rename response: {other:?}"))
+                    }
                     Err(error) => set_status(&weak, format!("Rename failed: {error}")),
                 }
             });
@@ -2442,8 +2489,7 @@ fn main() -> Result<()> {
                     set_status(
                         &weak,
                         if wanted {
-                            "Manual control on: type an address and pairing code to connect."
-                                .into()
+                            "Manual control on: type an address and pairing code to connect.".into()
                         } else {
                             "Manual control off: auto-connect is the only way in.".into()
                         },
@@ -2638,7 +2684,7 @@ fn main() -> Result<()> {
 
     let weak = ui.as_weak();
     ui.on_revoke_peer(move |fingerprint| {
-        revoke_peer_now(&weak, &fingerprint.to_string());
+        revoke_peer_now(&weak, fingerprint.as_ref());
     });
 
     let weak = ui.as_weak();
@@ -2947,7 +2993,9 @@ fn main() -> Result<()> {
             })
             .map(|_| ())
             .unwrap_or_else(|error| {
-                ui_log(&format!("tray commands thread failed to spawn ({error}); tray menu is dead"));
+                ui_log(&format!(
+                    "tray commands thread failed to spawn ({error}); tray menu is dead"
+                ));
             });
     }
 
@@ -3185,10 +3233,9 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
                 // and the arrow/edge pulse. A session that has not sent
                 // input yet is not proof (a link we cannot time-stamp
                 // must not pre-empt either side).
-                let inbound = status
-                    .sessions
-                    .iter()
-                    .any(|session| session.driving && session.last_input_age_ms.is_some_and(|age| age < 5000));
+                let inbound = status.sessions.iter().any(|session| {
+                    session.driving && session.last_input_age_ms.is_some_and(|age| age < 5000)
+                });
                 let previous = INBOUND_DRIVING.swap(inbound, std::sync::atomic::Ordering::Relaxed);
                 if inbound != previous {
                     ui.set_crossing_pulse(true);
@@ -3305,7 +3352,11 @@ fn refresh_grid_peers(weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<MeshState
     let own_name = kvm_core::Config::load(&data_dir().join("config.json"))
         .map(|config| config.device_name)
         .unwrap_or_else(|_| "This computer".to_owned());
-    let entries = state.lock().ok().map(|guard| guard.entries.clone()).unwrap_or_default();
+    let entries = state
+        .lock()
+        .ok()
+        .map(|guard| guard.entries.clone())
+        .unwrap_or_default();
     let cell = |fingerprint: &str| -> (i32, i32) {
         entries
             .iter()
@@ -3364,7 +3415,11 @@ fn save_mesh_layout_local(entries: &[MeshEntry]) {
             y: entry.row,
             width: 1920,
             height: 1080,
-            peer_fingerprint: if is_me { None } else { Some(entry.fingerprint.to_ascii_lowercase()) },
+            peer_fingerprint: if is_me {
+                None
+            } else {
+                Some(entry.fingerprint.to_ascii_lowercase())
+            },
         });
         if is_me {
             self_screen = Some(kvm_core::ScreenId(index as u32 + 1));
@@ -3403,9 +3458,7 @@ fn revoke_peer_now(weak: &slint::Weak<AppWindow>, fingerprint: &str) {
                 // Revocation must clear BOTH books: the user book would
                 // otherwise resurrect the trust at the next automatic
                 // setup pass (which mirrors user pins into the daemon).
-                if let Ok(mut book) =
-                    kvm_protocol::pairing::PeerBook::load_or_create(&data_dir())
-                {
+                if let Ok(mut book) = kvm_protocol::pairing::PeerBook::load_or_create(&data_dir()) {
                     match book.unpin(&fingerprint) {
                         Ok(true) => ui_log("revoke: removed peer from user book too"),
                         Ok(false) => {}
@@ -3472,9 +3525,11 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
     let detail_address = first
         .and_then(|peer| peer.address.clone())
         .unwrap_or_default();
-    let detail_fingerprint = first.map(|peer| peer.fingerprint_hex.clone()).unwrap_or_default();
+    let detail_fingerprint = first
+        .map(|peer| peer.fingerprint_hex.clone())
+        .unwrap_or_default();
     let mut structured: Vec<TrustedPeer> = Vec::new();
-    let mut roster_cache: Vec<(String, String, String, bool)> = Vec::new();
+    let mut roster_cache: RosterRows = Vec::new();
     for peer in &peers {
         let name = if peer.name.trim().is_empty() {
             "Unnamed computer".to_owned()
@@ -3561,7 +3616,7 @@ fn remember_peer_for_auto_connect(weak: &slint::Weak<AppWindow>, address: String
             Ok(ControlResponse::Config(config)) => config,
             _ => return,
         };
-        match control_request(ControlRequest::SetConfig {
+        if let Ok(ControlResponse::Applied { .. }) = control_request(ControlRequest::SetConfig {
             device_name: Some(current.device_name.clone()),
             mode: Some(current.mode),
             allow_lock_screen_control: Some(current.allow_lock_screen_control),
@@ -3581,44 +3636,46 @@ fn remember_peer_for_auto_connect(weak: &slint::Weak<AppWindow>, address: String
             manual_control_enabled: None,
             hotkey_switch_enabled: None,
         }) {
-            Ok(ControlResponse::Applied { .. }) => {
-                mirror_user_config(
-                    &current.device_name,
-                    current.mode,
-                    current.allow_lock_screen_control,
-                    current.clipboard_enabled,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                let _ = slint::invoke_from_event_loop({
-                    let weak = weak.clone();
-                    let addr = address.clone();
-                    move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.set_auto_connect_on_start(true);
-                            ui.set_auto_connect_known(true);
-                            ui.set_auto_connect_address(SharedString::from(addr));
-                        }
+            mirror_user_config(
+                &current.device_name,
+                current.mode,
+                current.allow_lock_screen_control,
+                current.clipboard_enabled,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let _ = slint::invoke_from_event_loop({
+                let weak = weak.clone();
+                let addr = address.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_auto_connect_on_start(true);
+                        ui.set_auto_connect_known(true);
+                        ui.set_auto_connect_address(SharedString::from(addr));
                     }
-                });
-                ui_log(&format!("auto-connect: remembered {address}"));
-                set_status(
-                    &weak,
-                    format!("Auto-connect armed: reconnects silently to {address} at startup."),
-                );
-            }
-            _ => {}
+                }
+            });
+            ui_log(&format!("auto-connect: remembered {address}"));
+            set_status(
+                &weak,
+                format!("Auto-connect armed: reconnects silently to {address} at startup."),
+            );
         }
     });
 }
 
-fn decide_incoming_pairing(weak: &slint::Weak<AppWindow>, fingerprint: String, approved: bool, autoconnect: bool) {
+fn decide_incoming_pairing(
+    weak: &slint::Weak<AppWindow>,
+    fingerprint: String,
+    approved: bool,
+    autoconnect: bool,
+) {
     let weak = weak.clone();
     std::thread::spawn(move || {
         // Best-effort address lookup for the auto-connect remember: ask the
@@ -3698,6 +3755,10 @@ fn set_incoming_link(weak: &slint::Weak<AppWindow>, links: Vec<PendingLink>) {
     });
 }
 
+// The arguments are the app's shared session slots plus the one decision;
+// bundling them into a struct would only move the same list into a
+// constructor at both call sites.
+#[allow(clippy::too_many_arguments)]
 fn decide_incoming_link(
     weak: &slint::Weak<AppWindow>,
     pending_links: &Arc<Mutex<Vec<PendingLink>>>,
@@ -3822,8 +3883,7 @@ fn decide_incoming_link(
                 if autoconnect {
                     // One-time approval, silent links from now on: pin the
                     // peer as this machine's auto-connect target.
-                    let address = remember_address
-                        .or_else(|| dialable_host_port(&link_address));
+                    let address = remember_address.or_else(|| dialable_host_port(&link_address));
                     if let Some(address) = address {
                         remember_peer_for_auto_connect(&weak, address);
                     }
@@ -3940,7 +4000,9 @@ fn start_session_flow(
     // this, a manual Connect would be one-way: we could drive out but the
     // peer's dial-back would be refused as "locally disconnected".
     if let Some(fingerprint) = fingerprint_for_address(data_dir, &address) {
-        let _ = control_request(ControlRequest::ClearDisconnect { fingerprint_hex: fingerprint });
+        let _ = control_request(ControlRequest::ClearDisconnect {
+            fingerprint_hex: fingerprint,
+        });
     }
     // Reap a dead previous session first so a stale slot can never wedge
     // reconnect behind a permanent "Already connected".
@@ -5308,10 +5370,7 @@ fn follow_link(
                         current.and_then(|(id, _)| id).or(Some(new_id)),
                     )
                 });
-                let already_logged = match last_epoch_hold
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.clone())
+                let already_logged = match last_epoch_hold.lock().ok().and_then(|slot| slot.clone())
                 {
                     Some((fp, id)) => hold_key
                         .as_ref()
@@ -5795,9 +5854,7 @@ fn relay_session_progress(
                 // have re-paired under a new identity since the screens were
                 // arranged (ghost pins misroute every handoff).
                 adopt_link_fingerprint(&data_dir, effective_addr);
-                format!(
-                    "Shared cursor is live both ways: push past the arranged edge to drive the other screen, push back past the edge to return. Both computers stay usable. Disconnect ends the link."
-                )
+                "Shared cursor is live both ways: push past the arranged edge to drive the other screen, push back past the edge to return. Both computers stay usable. Disconnect ends the link.".to_string()
             }
             "edge-ready" => {
                 set_session_connected(weak, session, verified, address);
@@ -5814,13 +5871,18 @@ fn relay_session_progress(
                 // keeps the same sentence for the log/a11y trail.
                 let (total, limit) = detail
                     .split_once(' ')
-                    .and_then(|(total, limit)| Some((total.parse::<u64>().unwrap_or(0), limit.parse::<u64>().unwrap_or(0))))
+                    .map(|(total, limit)| {
+                        (
+                            total.parse::<u64>().unwrap_or(0),
+                            limit.parse::<u64>().unwrap_or(0),
+                        )
+                    })
                     .unwrap_or((0, 0));
                 let message = if limit > 0 {
                     format!(
                         "The file is too big for copying in TheKVM ({:.1} MB is over the {} MB limit)",
                         total as f64 / 1_048_576.0,
-                        (limit + 1_048_575) / 1_048_576
+                        limit.div_ceil(1_048_576)
                     )
                 } else {
                     "The file is too big for copying in TheKVM".to_owned()
@@ -6336,17 +6398,16 @@ static LINK_CONNECTING_UI: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SESSION_PEER_ADDR: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
-static ROSTER_PEERS: std::sync::OnceLock<
-    std::sync::Mutex<Vec<(String, String, String, bool)>>,
-> = std::sync::OnceLock::new();
-static ROSTER_DISCOVERED: std::sync::OnceLock<
-    std::sync::Mutex<Vec<(String, String, String, bool)>>,
-> = std::sync::OnceLock::new();
+/// One roster row: (display name, address, fingerprint, is-Android).
+type RosterRows = Vec<(String, String, String, bool)>;
+static ROSTER_PEERS: std::sync::OnceLock<std::sync::Mutex<RosterRows>> = std::sync::OnceLock::new();
+static ROSTER_DISCOVERED: std::sync::OnceLock<std::sync::Mutex<RosterRows>> =
+    std::sync::OnceLock::new();
 
-fn roster_peers_slot() -> &'static std::sync::Mutex<Vec<(String, String, String, bool)>> {
+fn roster_peers_slot() -> &'static std::sync::Mutex<RosterRows> {
     ROSTER_PEERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
-fn roster_discovered_slot() -> &'static std::sync::Mutex<Vec<(String, String, String, bool)>> {
+fn roster_discovered_slot() -> &'static std::sync::Mutex<RosterRows> {
     ROSTER_DISCOVERED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 fn set_session_peer_addr(addr: Option<String>) {
@@ -6372,7 +6433,13 @@ fn set_roster_peers(peers: &[(String, String, String, bool)]) {
 }
 
 /// One DEV-10 state label for a roster row.
-fn roster_state(linked: bool, verified: bool, connecting: bool, trusted: bool, android: bool) -> String {
+fn roster_state(
+    linked: bool,
+    verified: bool,
+    connecting: bool,
+    trusted: bool,
+    android: bool,
+) -> String {
     if android {
         if linked && verified {
             return "Android · Live".to_owned();
@@ -6399,7 +6466,10 @@ fn roster_state(linked: bool, verified: bool, connecting: bool, trusted: bool, a
 /// Rebuild the complete roster from the cached books + live link facts and
 /// publish it to both the Connect overlay and the Devices tab.
 fn refresh_roster(weak: &slint::Weak<AppWindow>) {
-    let trusted = roster_peers_slot().lock().map(|g| g.clone()).unwrap_or_default();
+    let trusted = roster_peers_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let discovered = roster_discovered_slot()
         .lock()
         .map(|g| g.clone())
@@ -6560,13 +6630,14 @@ fn quit_full_terminate(session: &Arc<Mutex<Option<Session>>>) {
             );
         }
     }
-    // Full teardown of this machine's service too: the quit button must not
-    // leave a listening port or a system service able to drive this machine
-    // after the user is done with the app.
-    match control_request(ControlRequest::StopService) {
-        Ok(_) => ui_log("tray quit: background service stop requested"),
-        Err(error) => ui_log(&format!("tray quit: background service stop request failed ({error:#}); service may still be running")),
-    }
+    // The installed system service is NOT stopped here: it belongs to the
+    // machine, not the app. It must survive for pre-login (greeter/lock
+    // screen) control at the next boot and so the next UI launch finds it
+    // running. An earlier version stopped *and disabled* it on every tray
+    // Quit, which left the service Disabled, the UI permanently "offline",
+    // and pre-login control dead until a manual repair. Quit ends this
+    // app's links and UI-spawned helpers only.
+    ui_log("tray quit: background service left running (machine service)");
     kill_user_daemon();
     ui_log("tray quit: exit");
     std::process::exit(0);
@@ -7185,7 +7256,7 @@ fn set_session_connecting(weak: &slint::Weak<AppWindow>, address: &str) {
     refresh_roster(weak);
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
-        let address = address.to_owned();
+        let _address = address.to_owned();
         move || {
             if let Some(ui) = weak.upgrade() {
                 SESSION_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -7222,7 +7293,7 @@ fn set_session_connected(
     }
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
-        let address = address.to_owned();
+        let _address = address.to_owned();
         move || {
             if let Some(ui) = weak.upgrade() {
                 SESSION_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -7408,7 +7479,8 @@ static CLIPBOARD_SYNC_ENABLED: std::sync::atomic::AtomicBool =
 
 /// File-copy cap (bytes) for the relay's pre-load check, refreshed from
 /// the take thread's Status echoes. Defaults to the config default.
-static CLIPBOARD_MAX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2 * 1024 * 1024);
+static CLIPBOARD_MAX_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(2 * 1024 * 1024);
 
 fn clipboard_max_bytes_for_relay() -> u64 {
     CLIPBOARD_MAX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
@@ -7564,7 +7636,7 @@ fn spawn_clipboard_relay() {
                     // cap-check BEFORE loading bytes (CB-08), offer the
                     // JSON payload; over-limit raises the CB-13 toast.
                     if let Ok(Some(paths)) = clipboard.poll_user_files(notice) {
-                        let max_bytes = clipboard_max_bytes_for_relay() as u64;
+                        let max_bytes = clipboard_max_bytes_for_relay();
                         let total =
                             kvm_platform::clipboard::file_list_total_bytes(&paths);
                         if total > max_bytes {
@@ -7876,7 +7948,13 @@ fn apply_relay_paste(
                     .unwrap_or("file");
                 let safe: String = name
                     .chars()
-                    .map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c })
+                    .map(|c| {
+                        if c.is_control() || c == '/' || c == '\\' {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
                     .collect();
                 let safe = {
                     let trimmed = safe.trim_matches('.');
@@ -7886,10 +7964,7 @@ fn apply_relay_paste(
                         trimmed.to_owned()
                     }
                 };
-                let b64 = entry
-                    .get("b64")
-                    .and_then(|b64| b64.as_str())
-                    .unwrap_or("");
+                let b64 = entry.get("b64").and_then(|b64| b64.as_str()).unwrap_or("");
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.as_bytes())
                     .map_err(|error| anyhow::anyhow!("decode relay file: {error}"))?;
@@ -8039,12 +8114,10 @@ fn set_discovery(weak: &slint::Weak<AppWindow>, text: String, address: Option<St
 /// This machine itself is filtered out by certificate fingerprint (never
 /// by name — two machines can share a hostname): without this the list
 /// shows "itself" and tapping it dials a loopback link.
-fn scan_lan_devices() -> Vec<(String, String, String, bool)> {
+fn scan_lan_devices() -> RosterRows {
     scan_lan_devices_full()
         .into_iter()
-        .map(|(label, address, fingerprint, _, android)| {
-            (label, address, fingerprint, android)
-        })
+        .map(|(label, address, fingerprint, _, android)| (label, address, fingerprint, android))
         .collect()
 }
 
@@ -8112,16 +8185,13 @@ fn status_peer_fingerprint() -> Option<String> {
 fn store_discovered(
     weak: &slint::Weak<AppWindow>,
     discovered: &Arc<Mutex<Vec<String>>>,
-    found: Vec<(String, String, String, bool)>,
+    found: RosterRows,
     autofill: bool,
 ) {
     // Feed the complete roster (CON-03): trusted peers + discovered.
     set_roster_discovered(&found);
     refresh_roster(weak);
-    let addrs: Vec<String> = found
-        .iter()
-        .map(|(_, addr, _, _)| addr.clone())
-        .collect();
+    let addrs: Vec<String> = found.iter().map(|(_, addr, _, _)| addr.clone()).collect();
     if let Ok(mut slot) = discovered.lock() {
         *slot = addrs.clone();
     }
@@ -8137,10 +8207,7 @@ fn store_discovered(
     set_discovery(weak, text, fill);
     // Progressive reveal: first row now, the rest 120ms apart. Small LANs
     // (1-2 machines) finish in a blink; the animation still reads.
-    let labels: Vec<String> = found
-        .into_iter()
-        .map(|(label, _, _, _)| label)
-        .collect();
+    let labels: Vec<String> = found.into_iter().map(|(label, _, _, _)| label).collect();
     let first_labels: Vec<String> = labels.iter().take(1).cloned().collect();
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
@@ -8520,4 +8587,3 @@ mod tests {
         assert!(mode_mismatch_guidance("link ended by this computer", "x").is_none());
     }
 }
-

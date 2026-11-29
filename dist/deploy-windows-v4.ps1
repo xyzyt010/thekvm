@@ -23,6 +23,13 @@ Get-Process kvm-ui, kvm-daemon -ErrorAction SilentlyContinue | Stop-Process -For
 Start-Sleep -Seconds 2
 Write-Log "kvm processes after wait: $((Get-Process kvm-ui,kvm-daemon -ErrorAction SilentlyContinue | Measure-Object).Count)"
 
+# A disabled service cannot be started; earlier passes left it Disabled
+# after manual troubleshooting, which makes the UI show "Background
+# service is offline" forever. Deployment always restores Automatic.
+Write-Log "service start type before: $((Get-Service TheKVM).StartType)"
+Set-Service -Name TheKVM -StartupType Automatic
+Write-Log "service start type after: $((Get-Service TheKVM).StartType)"
+
 foreach ($name in 'kvm-daemon.exe', 'kvm-ui.exe') {
     $src = Join-Path $root "target\release\$name"
     $dst = Join-Path $installDir $name
@@ -47,6 +54,9 @@ foreach ($name in 'kvm-daemon.exe', 'kvm-ui.exe') {
 
 Write-Log 'relaunching kvm-ui'
 $ui = Start-Process (Join-Path $installDir 'kvm-ui.exe') -PassThru
-Start-Sleep -Seconds 3
-Write-Log "kvm-ui pid $($ui.Id) alive: $(-not $ui.HasExited)"
+Start-Sleep -Seconds 6
+$ui.Refresh()
+Write-Log "kvm-ui pid $($ui.Id) alive: $(-not $ui.HasExited) hwnd: $($ui.MainWindowHandle)"
+if ($ui.HasExited) { throw "kvm-ui exited after launch (code $($ui.ExitCode))" }
+if ($ui.MainWindowHandle -eq 0) { Write-Log 'WARNING: no main window handle yet' }
 Write-Log '=== deploy complete'
