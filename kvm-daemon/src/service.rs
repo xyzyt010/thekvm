@@ -3682,28 +3682,33 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         peer_fingerprint_for_address(book, address),
                         config.layout.screen(id).map(|s| (s.x, s.y)),
                     ) {
-                        let mut right = self_x + 1;
-                        for screen in config.layout.screens.iter_mut() {
-                            if screen.id == id {
-                                continue;
-                            }
-                            if screen
-                                .peer_fingerprint
-                                .as_deref()
-                                .is_some_and(|fp| fp.eq_ignore_ascii_case(&primary))
-                            {
-                                screen.x = self_x - 1;
-                                screen.y = self_y;
-                            } else {
-                                screen.x = right;
-                                screen.y = self_y;
-                                right += 1;
-                            }
+                        // Mirror Double means BOTH horizontal edges lead to
+                        // the linked peer. Stale entries from an old grid
+                        // must not own the other edge: with more than one
+                        // arranged peer `single_peer_screen()` is None and
+                        // the right edge falls through to an offline machine.
+                        // Keep only self + the linked peer in this repaired
+                        // view (the saved file is untouched).
+                        config.layout.screens.retain(|screen| {
+                            screen.id == id
+                                || screen
+                                    .peer_fingerprint
+                                    .as_deref()
+                                    .is_some_and(|fp| fp.eq_ignore_ascii_case(&primary))
+                        });
+                        if let Some(screen) = config
+                            .layout
+                            .screens
+                            .iter_mut()
+                            .find(|screen| screen.id != id)
+                        {
+                            screen.x = self_x - 1;
+                            screen.y = self_y;
                         }
                         tracing::warn!(
                             peer = %primary,
                             x = self_x - 1,
-                            "placed the linked peer on the left facing edge"
+                            "repaired grid: both facing edges lead to the linked peer"
                         );
                     }
                 }
