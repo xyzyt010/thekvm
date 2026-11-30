@@ -543,3 +543,22 @@ still disabled in its Hello advertisement).
   APK `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b`.
   Installed: Windows UI `11951bb5...`, daemon `1711edd8...`;
   Mint UI `0ab7f903...`, daemon `3e398170...`.
+
+### Pass 14 — numbering, caption size, left-edge lock (shipped)
+- Computers lists now use their own 1-based index, so the first connected
+  computer is "1." (it used to inherit the Ctrl+Shift number, which starts
+  at 2 because This computer is 1).
+- "This computer · name · ip" caption raised to 16px, equal to the listed
+  row text.
+- PageScroll pins viewport-x to 0: a horizontal wheel/trackpad delta can no
+  longer shift the page and clip a sliver from the left of the content.
+- Verified with a clean restart: dist/win-v16-main.png ("1."), and
+  dist/win-v17-settings.png (caption, scan icon, numbering, scrollbar
+  gutter). The earlier "left sliver" captures were a stale/overlapping
+  process window; the clean capture has no clipping.
+- Shipped hashes: Windows zip `dfb904abcf4f95ae706d9298d853e885490a183b96df5dda3df0b4fdabaa8a29`,
+  Linux tar `b83275877016e9ac955a6907132cfcf12e88037d972aaca372d55d156bf6c258`,
+  deb `e10f353f6ac328f12e336dc31211667908dc92c1ba615fdfb71740a226c28fa8`,
+  APK `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b`.
+  Installed: Windows UI `cba23e0e...`, daemon `1711edd8...`; Mint UI
+  `3b850b61...`, daemon `3e398170...`.

@@ -18,9 +18,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `a25be93da47675089efc9d5994a8f53ba49bcc41175375f369479a7467d60775` |
-| TheKVM-Linux-x86_64.tar.gz | `71c7fdecb0e13a8c59764b8cac072283eee49e8a2d52eb4338ca566c2e880105` |
-| thekvm_0.9.99_amd64.deb | `5034c2d4c37f5d4b4f2d6bbb7e0caa85b66a51920b2d1d73833fd335ed73457e` |
+| TheKVM-Windows-x86_64.zip | `dfb904abcf4f95ae706d9298d853e885490a183b96df5dda3df0b4fdabaa8a29` |
+| TheKVM-Linux-x86_64.tar.gz | `b83275877016e9ac955a6907132cfcf12e88037d972aaca372d55d156bf6c258` |
+| thekvm_0.9.99_amd64.deb | `e10f353f6ac328f12e336dc31211667908dc92c1ba615fdfb71740a226c28fa8` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
@@ -61,3 +61,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 - "This computer · name · ip" captions are 15px; the duplicate "This
   computer" row is removed from the Computers list; inline detail text is
   raised to match the surrounding rows.
+### Pass 14 (shipped)
+- Computers lists now number from 1 (their own list index, not the
+  Ctrl+Shift index), and the "This computer . name . ip" caption is 16px,
+  the same size as the listed computer rows.
+- PageScroll pins viewport-x to 0 so a horizontal wheel/trackpad delta can
+  never shift the page and clip a sliver off the left of the content.
