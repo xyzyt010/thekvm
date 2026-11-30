@@ -240,6 +240,11 @@ export component App inherits Window {
     in property <[KnownItem]> remembered: [];
     in property <bool> paste-mode: false;
     in-out property <bool> horizontal-mode: false;
+    // Trackpad feel. Persisted by the Rust side on every change.
+    in-out property <float> pointer-speed: 1.4;
+    in-out property <float> scroll-speed: 1.0;
+    in-out property <bool> natural-scroll: true;
+    in-out property <string> rotation-label: "0°";
     in-out property <string> draft: "";
     in-out property <length> text-offset: 0px;
 
@@ -276,6 +281,10 @@ export component App inherits Window {
     // kind: 0=down 1=up 2=move 3=cancel; x/y are trackpad-local; id=finger
     callback trackpad-event(int, length, length, int);
     callback toggle-horizontal();
+    callback adjust-pointer-speed(float);
+    callback adjust-scroll-speed(float);
+    callback toggle-natural-scroll();
+    callback cycle-rotation();
     // Two-finger gesture: centre movement = scroll, scale = pinch zoom.
     callback gesture-start(length, length);
     callback gesture-update(length, length, float);
@@ -738,10 +747,10 @@ export component App inherits Window {
                 }
                 PillButton {
                     scale: root.scale;
-                    label: root.horizontal-mode ? "↻ Side" : "↻ Flat";
-                    width: 78px * root.scale;
+                    label: "↻ " + root.rotation-label;
+                    width: 84px * root.scale;
                     height: 34px * root.scale;
-                    clicked => { root.toggle-horizontal(); }
+                    clicked => { root.cycle-rotation(); }
                 }
                 PillButton {
                     scale: root.scale;
@@ -782,7 +791,7 @@ export component App inherits Window {
             background: Theme.bg;
             Text {
                 text: (root.horizontal-mode ? "TRACKPAD · SIDE\n\n" : "TRACKPAD\n\n")
-                    + "Drag = move · Tap = click\nHold + drag = drag\nTwo-finger tap = right click\nTwo-finger drag = scroll · Pinch = zoom";
+                    + "Drag = move · Tap = click · Double-tap = double click\nHold, then drag = select / drag\nTwo-finger tap = right click\nTwo-finger drag = scroll · Pinch = zoom";
                 color: Theme.border-strong;
                 font-size: 12px * root.scale;
                 horizontal-alignment: center;
@@ -876,7 +885,7 @@ export component App inherits Window {
 
     // ---------- Settings ----------
     if root.phase == "settings" : Flickable {
-        viewport-height: max(root.height, 340px * root.scale + root.remembered.length * 54px * root.scale);
+        viewport-height: max(root.height, 560px * root.scale + root.remembered.length * 54px * root.scale);
         VerticalLayout {
             width: root.width;
             padding-left: 18px * root.scale + root.safe-area-insets.left;
@@ -936,6 +945,171 @@ export component App inherits Window {
                         border-radius: 10px * root.scale;
                         background: #ffffff;
                         animate x { duration: 150ms; easing: ease-in-out; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 200px * root.scale;
+                border-radius: 10px * root.scale;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                Text {
+                    x: 12px * root.scale;
+                    y: 6px * root.scale;
+                    text: "Trackpad";
+                    color: Theme.text-2;
+                    font-size: 13px * root.scale;
+                    font-weight: 600;
+                }
+                // Pointer speed: 40% … 400%, ten-point steps.
+                Text {
+                    x: 12px * root.scale; y: 30px * root.scale;
+                    width: parent.width - 150px * root.scale;
+                    height: 32px * root.scale;
+                    text: "Pointer speed";
+                    color: Theme.muted;
+                    font-size: 12px * root.scale;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    x: parent.width - 128px * root.scale; y: 30px * root.scale;
+                    width: 34px * root.scale; height: 32px * root.scale;
+                    border-radius: 8px * root.scale;
+                    background: Theme.surface-3;
+                    TouchArea { clicked => { root.adjust-pointer-speed(-0.1); } }
+                    Text {
+                        text: "-";
+                        color: Theme.text;
+                        font-size: 18px * root.scale;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    x: parent.width - 90px * root.scale; y: 30px * root.scale;
+                    width: 54px * root.scale; height: 32px * root.scale;
+                    text: "\{Math.round(root.pointer-speed * 100)}%";
+                    color: Theme.text;
+                    font-size: 13px * root.scale;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    x: parent.width - 34px * root.scale; y: 30px * root.scale;
+                    width: 34px * root.scale; height: 32px * root.scale;
+                    border-radius: 8px * root.scale;
+                    background: Theme.accent;
+                    TouchArea { clicked => { root.adjust-pointer-speed(0.1); } }
+                    Text {
+                        text: "+";
+                        color: #ffffff;
+                        font-size: 16px * root.scale;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // Scroll speed.
+                Text {
+                    x: 12px * root.scale; y: 70px * root.scale;
+                    width: parent.width - 150px * root.scale;
+                    height: 32px * root.scale;
+                    text: "Scroll speed";
+                    color: Theme.muted;
+                    font-size: 12px * root.scale;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    x: parent.width - 128px * root.scale; y: 70px * root.scale;
+                    width: 34px * root.scale; height: 32px * root.scale;
+                    border-radius: 8px * root.scale;
+                    background: Theme.surface-3;
+                    TouchArea { clicked => { root.adjust-scroll-speed(-0.1); } }
+                    Text {
+                        text: "-";
+                        color: Theme.text;
+                        font-size: 18px * root.scale;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    x: parent.width - 90px * root.scale; y: 70px * root.scale;
+                    width: 54px * root.scale; height: 32px * root.scale;
+                    text: "\{Math.round(root.scroll-speed * 100)}%";
+                    color: Theme.text;
+                    font-size: 13px * root.scale;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    x: parent.width - 34px * root.scale; y: 70px * root.scale;
+                    width: 34px * root.scale; height: 32px * root.scale;
+                    border-radius: 8px * root.scale;
+                    background: Theme.accent;
+                    TouchArea { clicked => { root.adjust-scroll-speed(0.1); } }
+                    Text {
+                        text: "+";
+                        color: #ffffff;
+                        font-size: 16px * root.scale;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // Natural scrolling.
+                Text {
+                    x: 12px * root.scale; y: 110px * root.scale;
+                    width: parent.width - 76px * root.scale;
+                    height: 32px * root.scale;
+                    text: "Natural scrolling";
+                    color: Theme.muted;
+                    font-size: 12px * root.scale;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    x: parent.width - 56px * root.scale;
+                    y: 112px * root.scale;
+                    width: 44px * root.scale;
+                    height: 25px * root.scale;
+                    border-radius: 13px * root.scale;
+                    background: root.natural-scroll ? Theme.accent-strong : Theme.border-strong;
+                    TouchArea { clicked => { root.toggle-natural-scroll(); } }
+                    Rectangle {
+                        x: root.natural-scroll ? 23px * root.scale : 3px * root.scale;
+                        y: 3px * root.scale;
+                        width: 19px * root.scale;
+                        height: 19px * root.scale;
+                        border-radius: 10px * root.scale;
+                        background: #ffffff;
+                        animate x { duration: 150ms; easing: ease-in-out; }
+                    }
+                }
+                // Rotation: 0° → 90° → 180° → 270°.
+                Text {
+                    x: 12px * root.scale; y: 150px * root.scale;
+                    width: parent.width - 132px * root.scale;
+                    height: 32px * root.scale;
+                    text: "Trackpad rotation";
+                    color: Theme.muted;
+                    font-size: 12px * root.scale;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    x: parent.width - 108px * root.scale; y: 150px * root.scale;
+                    width: 96px * root.scale; height: 32px * root.scale;
+                    border-radius: 8px * root.scale;
+                    background: Theme.surface-3;
+                    TouchArea { clicked => { root.cycle-rotation(); } }
+                    Text {
+                        text: "↻ " + root.rotation-label;
+                        color: Theme.text;
+                        font-size: 12px * root.scale;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }

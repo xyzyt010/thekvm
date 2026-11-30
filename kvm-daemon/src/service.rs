@@ -4693,7 +4693,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                 let mut captured = first;
                 if let InputEvent::MouseMove { mut dx, mut dy } = captured.event {
                     let mut folded = 0u32;
-                    while folded < 4 {
+                    while folded < 2 {
                         match motion_rx.try_recv() {
                             Ok(next) => match next.event {
                                 InputEvent::MouseMove { dx: mx, dy: my } => {
@@ -8990,8 +8990,18 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                         None
                     }
                 };
+                // Establish the CB-01 baseline NOW instead of on the first loop
+                // tick. Otherwise the first user copy after the daemon starts
+                // was treated as "pre-existing clipboard" and swallowed,
+                // forcing a second copy before anything reached the peer.
+                let _ = clipboard.poll_user_text(false);
+                let _ = clipboard.poll_user_files(false);
+                let _ = clipboard.poll_user_image(false);
+                // An empty clipboard must still count as seen, or the first
+                // real copy is treated as the pre-existing baseline.
+                clipboard.mark_baseline();
                 // Image polls copy megabytes per call: gated to ownership
-                // changes or a 2s cadence (see the loop), never per tick.
+                // changes or a short cadence (see the loop), never per tick.
                 let mut last_image_poll: Option<std::time::Instant> = None;
                 let mut last_text_poll = std::time::Instant::now();
                 let mut first_pass = true;
@@ -9048,13 +9058,13 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                         false
                     } else {
                         let notified = match &watcher {
-                            Some(watch) => watch.wait_notice(Duration::from_millis(120)),
+                            Some(watch) => watch.wait_notice(Duration::from_millis(60)),
                             None => {
-                                std::thread::sleep(Duration::from_millis(120));
+                                std::thread::sleep(Duration::from_millis(60));
                                 false
                             }
                         };
-                        let timed = last_text_poll.elapsed() >= Duration::from_millis(200);
+                        let timed = last_text_poll.elapsed() >= Duration::from_millis(100);
                         if !notified && !timed {
                             continue;
                         }
@@ -9079,7 +9089,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     // per-notice, never per tick.
                     if notice
                         || last_image_poll.is_none_or(|when: std::time::Instant| {
-                            when.elapsed() >= Duration::from_secs(2)
+                            when.elapsed() >= Duration::from_millis(600)
                         })
                     {
                         match clipboard.poll_user_files(notice) {
@@ -9096,6 +9106,15 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                     });
                                 } else {
                                     match kvm_platform::clipboard::load_file_list(&paths) {
+                                        Ok(files) if files.len() > 64 => {
+                                            // The wire header rejects >64 files
+                                            // and a send error tears the whole
+                                            // episode down. Drop loudly instead.
+                                            tracing::warn!(
+                                                files = files.len(),
+                                                "file clipboard over 64 entries; not offered"
+                                            );
+                                        }
                                         Ok(files) => {
                                             let _ = change_tx.send(ClipboardChanged::Files(files));
                                         }
@@ -9113,9 +9132,9 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     }
                     // Image polling is gated, not per-tick: reading pixels
                     // copies megabytes per call, so it runs on an ownership
-                    // change or every 2s — never in the hot text path.
+                    // change or a short cadence — never in the hot text path.
                     let image_due = last_image_poll
-                        .is_none_or(|when: std::time::Instant| when.elapsed() >= Duration::from_secs(2));
+                        .is_none_or(|when: std::time::Instant| when.elapsed() >= Duration::from_millis(800));
                     if notice || image_due {
                         last_image_poll = Some(std::time::Instant::now());
                         match clipboard.poll_user_image(notice) {

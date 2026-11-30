@@ -46,6 +46,14 @@ impl SystemClipboard {
         self.last_text.as_deref() == Some(text)
     }
 
+    /// Treat the current clipboard as the baseline even when it is empty.
+    /// Without this, a session that starts with an empty clipboard swallows
+    /// the user's FIRST copy as "pre-existing" (CB-01) and nothing syncs
+    /// until a second copy.
+    pub fn mark_baseline(&mut self) {
+        self.observed_any = true;
+    }
+
     /// True when this handle already remembers these pixels (no OS read).
     pub fn same_image(&self, width: usize, height: usize, rgba: &[u8]) -> bool {
         self.last_image_hash == Some(Self::image_fingerprint(width, height, rgba))
@@ -196,6 +204,10 @@ impl SystemClipboard {
         // The clipboard now holds an image: a re-copied older text must
         // fire again instead of matching stale text.
         self.last_text = None;
+        // This sighting counts as the baseline. Leaving it false here made
+        // a UI relay seeded from an image-only (or empty) clipboard treat
+        // the FIRST later text copy as its baseline and swallow it.
+        self.observed_any = true;
         Ok(Some((image.width, image.height, rgba)))
     }
 
@@ -205,7 +217,7 @@ impl SystemClipboard {
         self.last_text = Some(text.clone());
         self.last_image_hash = None;
         self.observed_any = true;
-        self.ignore_owner_events = 4;
+        self.ignore_owner_events = 1;
         let mut last_err = None;
         for attempt in 0..4 {
             match self.clipboard.set_text(text.clone()) {
@@ -241,7 +253,7 @@ impl SystemClipboard {
         self.last_image_hash = Some(Self::image_fingerprint(width, height, &rgba));
         self.last_text = None;
         self.observed_any = true;
-        self.ignore_owner_events = 4;
+        self.ignore_owner_events = 1;
         let mut last_err = None;
         for attempt in 0..4 {
             match self.clipboard.set_image(arboard::ImageData {
@@ -356,7 +368,7 @@ impl SystemClipboard {
         }
         self.last_files_fingerprint = Some(files_fingerprint(paths));
         self.observed_any = true;
-        self.ignore_owner_events = 4;
+        self.ignore_owner_events = 1;
         set_file_list_os(paths)
     }
 }
@@ -577,7 +589,11 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
         .ok()?
         .check()
         .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // Fail fast. This runs on the same thread that must offer text; a
+    // 2 s stall whenever the owner does not answer a uri-list conversion
+    // made every text copy behind it feel dead. A compliant owner replies
+    // immediately; 400 ms is already generous.
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
     let mut converted = false;
     while std::time::Instant::now() < deadline {
         match connection.poll_for_event() {
@@ -588,18 +604,21 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
                 break;
             }
             Ok(Some(_)) => {}
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(_) => break,
         }
     }
     if !converted {
+        let _ = connection.destroy_window(window);
         return None;
     }
+    // `long_length` counts 32-bit units: 262144 => 1 MiB of URI text.
     let reply = connection
-        .get_property(false, window, property, x11rb::NONE, 0, 65536)
+        .get_property(false, window, property, x11rb::NONE, 0, 262_144)
         .ok()?
         .reply()
         .ok()?;
+    let _ = connection.destroy_window(window);
     if reply.format != 8 {
         return None;
     }

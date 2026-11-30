@@ -7709,21 +7709,39 @@ fn spawn_clipboard_relay() {
             // Seed without offering whatever was already on the clipboard.
             let _ = clipboard.poll_changed();
             let _ = clipboard.poll_changed_image();
+            // An empty clipboard must still count as seen, or the first real
+            // copy is treated as the pre-existing baseline and swallowed.
+            clipboard.mark_baseline();
             let watcher = kvm_platform::clipboard::ClipboardWatcher::create().ok();
             ui_log("clipboard relay: watching local copies and peer pastes");
             // Authoritative gate at startup; the take thread refreshes it
             // as polls answer (and via Status for older daemons).
-            let enabled_at_start = matches!(
-                control_request(ControlRequest::Status),
-                Ok(ControlResponse::Status(status)) if status.clipboard_enabled
-            );
+            let (enabled_at_start, max_at_start) = match control_request(ControlRequest::Status) {
+                Ok(ControlResponse::Status(status)) => (
+                    status.clipboard_enabled,
+                    (status.clipboard_max_mb as u64) * 1024 * 1024,
+                ),
+                _ => (false, 2 * 1024 * 1024),
+            };
             CLIPBOARD_SYNC_ENABLED.store(enabled_at_start, std::sync::atomic::Ordering::Relaxed);
+            // The modern ClipboardUpdate carries no cap, so a configured
+            // clipboard_max_mb above 2 was silently ignored by the relay's
+            // pre-load check. Seed it from the one authoritative Status.
+            CLIPBOARD_MAX_BYTES.store(max_at_start, std::sync::atomic::Ordering::Relaxed);
             let (apply_tx, apply_rx) = std::sync::mpsc::channel::<(ClipboardKind, String)>();
             std::thread::Builder::new()
                 .name("thekvm-clipboard-take".into())
                 .spawn(move || clipboard_take_loop(apply_tx))
                 .ok();
-            let mut generation = 0u64;
+            // Seed from wall-clock time so a restarted UI never reuses a low
+            // generation: the daemon drops any offer whose generation is not
+            // greater than the last one it forwarded, which made every copy
+            // after a UI restart vanish until the counter caught up.
+            let mut generation = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0)
+                << 16;
             let mut last_image_poll = std::time::Instant::now();
             let mut last_text_poll = std::time::Instant::now();
             let mut last_offer_error = String::new();
@@ -7755,13 +7773,13 @@ fn spawn_clipboard_relay() {
                 // (copy on Mint, nothing arrives on Windows). Always fall
                 // back to a short timed poll; the platform handle dedups.
                 let notified = match &watcher {
-                    Some(watch) => watch.wait_notice(std::time::Duration::from_millis(120)),
+                    Some(watch) => watch.wait_notice(std::time::Duration::from_millis(60)),
                     None => {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        std::thread::sleep(std::time::Duration::from_millis(60));
                         false
                     }
                 };
-                let timed = last_text_poll.elapsed() >= std::time::Duration::from_millis(200);
+                let timed = last_text_poll.elapsed() >= std::time::Duration::from_millis(100);
                 if !notified && !timed {
                     continue;
                 }
@@ -7795,6 +7813,13 @@ fn spawn_clipboard_relay() {
                             continue;
                         }
                         if let Ok(files) = kvm_platform::clipboard::load_file_list(&uri_paths) {
+                            if files.len() > 64 {
+                                ui_log(&format!(
+                                    "clipboard relay: file copy has {} entries (max 64); not offered",
+                                    files.len()
+                                ));
+                                continue;
+                            }
                             use base64::Engine as _;
                             let entries: Vec<String> = files
                                 .iter()
@@ -7852,7 +7877,7 @@ fn spawn_clipboard_relay() {
                         }
                     }
                 }
-                let image_due = last_image_poll.elapsed() >= std::time::Duration::from_secs(2);
+                let image_due = last_image_poll.elapsed() >= std::time::Duration::from_millis(800);
                 if notice || image_due {
                     last_image_poll = std::time::Instant::now();
                     if let Ok(Some((width, height, rgba))) = clipboard.poll_user_image(notice) {
@@ -7908,6 +7933,14 @@ fn spawn_clipboard_relay() {
                         }
                         match kvm_platform::clipboard::load_file_list(&paths) {
                             Ok(files) => {
+                                if files.len() > 64 {
+                                    let _ = offered;
+                                    ui_log(&format!(
+                                        "clipboard relay: file copy has {} entries (max 64); not offered",
+                                        files.len()
+                                    ));
+                                    continue;
+                                }
                                 use base64::Engine as _;
                                 let payload = {
                                     let entries: Vec<String> = files
@@ -8167,7 +8200,14 @@ fn offer_local_clipboard(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    let chunks = split_offer_payload(payload, matches!(kind, ClipboardKind::Text));
+    // Files travel as a UTF-8 JSON document; splitting those bytes blindly
+    // corrupts a non-ASCII filename that straddles a chunk boundary, and the
+    // daemon then parses an empty file list. Split Text AND Files on char
+    // boundaries; image payloads are base64 ASCII either way.
+    let chunks = split_offer_payload(
+        payload,
+        matches!(kind, ClipboardKind::Text | ClipboardKind::Files),
+    );
     if chunks.is_empty() {
         return Err("clipboard offer was empty".into());
     }

@@ -40,6 +40,19 @@ const DEFAULT_PORT: u16 = 42110;
 /// Long enough for a human to notice the desktop card and click Allow.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// A tap is a press shorter than this that moved less than `TAP_MAX_MOVE`.
+/// Anything longer or further is a cursor drag, never a click.
+const TAP_MAX_MS: u128 = 320;
+const TAP_MAX_MOVE: f32 = 10.0;
+/// Press-and-hold: after this long with the finger down the left button
+/// latches so the next motion drags or selects text — the trackpad
+/// behaviour of keeping the button down instead of clicking on release.
+const DRAG_HOLD_MS: u64 = 300;
+/// Short guard before a tap's click is emitted. A second finger arriving
+/// (or a two-finger gesture starting) cancels it, so a scroll or pinch
+/// never leaves a stray left click behind.
+const CLICK_GUARD_MS: u64 = 70;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct KnownDevice {
     name: String,
@@ -72,10 +85,41 @@ struct Store {
     mesh_mode: String,
     #[serde(default)]
     mesh_grid: Vec<GridEntry>,
+    /// Trackpad gain applied to finger movement (1.0 = one desktop pixel
+    /// per CSS pixel). Persisted so the feel survives a restart.
+    #[serde(default = "default_pointer_speed")]
+    pointer_speed: f32,
+    /// Two-finger scroll gain.
+    #[serde(default = "default_scroll_speed")]
+    scroll_speed: f32,
+    /// Natural = content follows the fingers (the platform default).
+    #[serde(default = "default_true")]
+    natural_scroll: bool,
+    /// Quarter turns applied to finger deltas: 0/1/2/3 => 0/90/180/270°.
+    /// Needed when the phone is held sideways but the UI stays upright.
+    #[serde(default)]
+    rotation: i32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_pointer_speed() -> f32 {
+    1.4
+}
+
+fn default_scroll_speed() -> f32 {
+    1.0
+}
+
+fn rotation_label(quarter_turns: i32) -> &'static str {
+    match quarter_turns & 3 {
+        1 => "90°",
+        2 => "180°",
+        3 => "270°",
+        _ => "0°",
+    }
 }
 
 fn default_mesh_mode() -> String {
@@ -149,10 +193,10 @@ struct TouchState {
     down_at: Option<Instant>,
     moved: f32,
     multi: bool,
-    /// True once a long press has turned the gesture into a button drag.
+    /// True once a press-and-hold has turned the gesture into a button drag.
     dragging: bool,
     /// Sub-pixel motion carried between touch reports. Without this,
-    /// `(delta * 2.0) as i32` truncates slow drags to zero on every event,
+    /// `(delta * gain) as i32` truncates slow drags to zero on every event,
     /// so the cursor moves once and then appears dead.
     frac_dx: f32,
     frac_dy: f32,
@@ -164,6 +208,8 @@ struct GestureState {
     last_scale: f32,
     started_at: Instant,
     moved: f32,
+    frac_x: f32,
+    frac_y: f32,
 }
 
 impl Default for GestureState {
@@ -174,6 +220,8 @@ impl Default for GestureState {
             last_scale: 1.0,
             started_at: Instant::now(),
             moved: 0.0,
+            frac_x: 0.0,
+            frac_y: 0.0,
         }
     }
 }
@@ -183,11 +231,23 @@ struct Controller {
     data_dir: std::path::PathBuf,
     sessions: Mutex<HashMap<String, ConnectedDevice>>,
     active: Mutex<Option<String>>,
-    touch: Mutex<TouchState>,
+    touch: Arc<Mutex<TouchState>>,
     gesture: Mutex<GestureState>,
     events: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     paste_mode: Mutex<bool>,
     horizontal_mode: Mutex<bool>,
+    /// Trackpad gain (desktop pixels per CSS pixel).
+    pointer_speed: Mutex<f32>,
+    /// Two-finger scroll gain.
+    scroll_speed: Mutex<f32>,
+    natural_scroll: Mutex<bool>,
+    /// Quarter turns applied to finger deltas (0..3).
+    rotation: Mutex<i32>,
+    /// Invalidates a deferred click when a second finger arrives, so a
+    /// two-finger gesture never leaves a stray left click behind.
+    click_gen: Arc<AtomicU64>,
+    /// Invalidates the press-and-hold timer of a stale gesture.
+    hold_gen: Arc<AtomicU64>,
     /// True while a multi-finger gesture is in progress; suppresses the
     /// stray left click Slint synthesizes when a second finger arrives.
     multi_finger: Arc<AtomicBool>,
@@ -333,30 +393,39 @@ impl Controller {
         ));
     }
 
-    /// Slint TouchArea events -> trackpad input for the ACTIVE desktop.
-    ///
-    /// These come from Slint's own input pipeline, so they always arrive.
-    /// (An android-activity event listener never sees motion events: the
-    /// backend's `process_event` drains `input_events_iter()` first.)
-    /// Coordinates are already local to the trackpad rectangle.
-    /// Rotate a delta 90° when the phone is in "side" (landscape) mode.
+    /// Rotate a delta by the configured quarter turns. 0 = as drawn;
+    /// 1/2/3 = 90°/180°/270°. When the activity itself rotates, the UI
+    /// coordinates already follow the screen, so 0 is the correct default;
+    /// the setting exists for grips where the UI stays upright.
     fn rotate(&self, dx: f32, dy: f32) -> (f32, f32) {
-        if *self.horizontal_mode.lock().unwrap() {
-            (dy, -dx)
-        } else {
-            (dx, dy)
+        match *self.rotation.lock().unwrap() & 3 {
+            1 => (dy, -dx),
+            2 => (-dx, -dy),
+            3 => (-dy, dx),
+            _ => (dx, dy),
         }
     }
 
-    /// Emit a click unless a second finger arrived in the meantime. Slint
-    /// synthesizes a release for the primary finger when finger 2 lands,
-    /// so a short delay is the only reliable way to avoid a stray left click.
-    fn click_unless_multi(&self, button: MouseButton) {
+    fn pointer_gain(&self) -> f32 {
+        *self.pointer_speed.lock().unwrap()
+    }
+
+    fn scroll_gain(&self) -> f32 {
+        *self.scroll_speed.lock().unwrap()
+    }
+
+    /// Emit one click after a short guard. The guard exists because Slint
+    /// synthesises a release for the primary finger when a second finger
+    /// lands; cancelling on the second finger keeps two-finger gestures
+    /// click-free. `click_gen` makes the cancellation deterministic
+    /// instead of racing an arbitrary sleep.
+    fn deferred_click(&self, button: MouseButton) {
+        let generation = self.click_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let events = self.events.clone();
-        let multi = self.multi_finger.clone();
+        let guard = self.click_gen.clone();
         self.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            if !multi.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(CLICK_GUARD_MS)).await;
+            if guard.load(Ordering::SeqCst) == generation {
                 let _ = events.send(InputEvent::MouseButton {
                     button,
                     pressed: true,
@@ -366,6 +435,97 @@ impl Controller {
                     pressed: false,
                 });
             }
+        });
+    }
+
+    /// Start the press-and-hold timer for a fresh single-finger touch.
+    /// If the finger is still down, still alone, and has not travelled
+    /// like a cursor drag when the timer fires, latch the left button so
+    /// the next motion selects/drags. Releasing then produces a normal
+    /// click at the resting position.
+    fn arm_hold(&self) {
+        let generation = self.hold_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let touch = self.touch.clone();
+        let events = self.events.clone();
+        let hold = self.hold_gen.clone();
+        let multi = self.multi_finger.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(DRAG_HOLD_MS)).await;
+            if hold.load(Ordering::SeqCst) != generation || multi.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut state = touch.lock().unwrap();
+            if state.points.len() == 1 && !state.dragging && state.moved < TAP_MAX_MOVE {
+                state.dragging = true;
+                let _ = events.send(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                });
+            }
+        });
+    }
+
+    fn cancel_pending(&self) {
+        self.click_gen.fetch_add(1, Ordering::SeqCst);
+        self.hold_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn release_drag(&self, touch: &mut TouchState) {
+        if touch.dragging {
+            touch.dragging = false;
+            let _ = self.events.send(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            });
+        }
+    }
+
+    // ---- Persistent feel settings ----
+    fn set_pointer_gain(&self, value: f32) {
+        let value = value.clamp(0.4, 4.0);
+        *self.pointer_speed.lock().unwrap() = value;
+        let mut store = self.store();
+        store.pointer_speed = value;
+        store.save(&self.data_dir);
+        self.notify_ui(move |ui| ui.set_pointer_speed(value));
+    }
+
+    fn set_scroll_gain(&self, value: f32) {
+        let value = value.clamp(0.4, 4.0);
+        *self.scroll_speed.lock().unwrap() = value;
+        let mut store = self.store();
+        store.scroll_speed = value;
+        store.save(&self.data_dir);
+        self.notify_ui(move |ui| ui.set_scroll_speed(value));
+    }
+
+    fn set_natural_scroll(&self, value: bool) {
+        *self.natural_scroll.lock().unwrap() = value;
+        let mut store = self.store();
+        store.natural_scroll = value;
+        store.save(&self.data_dir);
+        self.notify_ui(move |ui| ui.set_natural_scroll(value));
+    }
+
+    fn cycle_rotation(&self) {
+        let next = {
+            let mut r = self.rotation.lock().unwrap();
+            *r = (*r + 1) & 3;
+            *r
+        };
+        // Odd quarter turns are the "side" grip: the typing bar goes
+        // single-line as before, but the delta transform now follows the
+        // same setting so it cannot disagree with the layout.
+        let side = next % 2 == 1;
+        *self.horizontal_mode.lock().unwrap() = side;
+        let mut store = self.store();
+        store.rotation = next;
+        store.horizontal_mode = side;
+        store.save(&self.data_dir);
+        let label = SharedString::from(rotation_label(next));
+        self.notify_ui(move |ui| {
+            ui.set_rotation_label(label);
+            ui.set_horizontal_mode(side);
         });
     }
 
@@ -388,6 +548,7 @@ impl Controller {
                     // a stale multi flag from a two-finger gesture whose
                     // end was swallowed must never mute this one.
                     self.multi_finger.store(false, Ordering::Relaxed);
+                    self.arm_hold();
                 } else if touch.points.contains_key(&finger) {
                     // Duplicate down with no matching up (the pointer was
                     // taken by the two-finger gesture handler): start over
@@ -401,11 +562,15 @@ impl Controller {
                     touch.multi = false;
                     touch.dragging = false;
                     self.multi_finger.store(false, Ordering::Relaxed);
+                    self.arm_hold();
                 } else {
-                    // Second finger: mark multi so the synthesized release
-                    // of finger 1 does not produce a left click.
+                    // Second finger: this is a scroll/pinch, never a click.
                     touch.multi = true;
                     self.multi_finger.store(true, Ordering::Relaxed);
+                    self.cancel_pending();
+                    // A hold may already have latched the left button; do
+                    // not leave the desktop stuck mid-drag.
+                    self.release_drag(&mut touch);
                 }
                 touch.points.insert(finger, (x, y));
             }
@@ -423,25 +588,14 @@ impl Controller {
                 touch.moved += dx.abs() + dy.abs();
                 touch.points.insert(finger, (x, y));
 
-                // One finger only: move the pointer, with optional drag.
+                // Exactly one finger and no second finger seen: move the
+                // pointer. Rotation, gain and the sub-pixel carry all live
+                // here so slow drags stay smooth instead of truncating.
                 if touch.points.len() == 1 && !self.multi_finger.load(Ordering::Relaxed) {
-                    let held = touch
-                        .down_at
-                        .map(|at| at.elapsed() > Duration::from_millis(260))
-                        .unwrap_or(false);
-                    if held && !touch.dragging {
-                        // Long press + move: hold the left button and drag.
-                        touch.dragging = true;
-                        let _ = self.events.send(InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            pressed: true,
-                        });
-                    }
                     let (rx, ry) = self.rotate(dx, dy);
-                    // Accumulate fractional motion; only whole pixels are
-                    // sent, and the remainder rides into the next report.
-                    let want_x = rx * 2.0 + touch.frac_dx;
-                    let want_y = ry * 2.0 + touch.frac_dy;
+                    let gain = self.pointer_gain();
+                    let want_x = rx * gain + touch.frac_dx;
+                    let want_y = ry * gain + touch.frac_dy;
                     let out_dx = want_x.trunc() as i32;
                     let out_dy = want_y.trunc() as i32;
                     touch.frac_dx = want_x - out_dx as f32;
@@ -457,46 +611,40 @@ impl Controller {
             }
             1 => {
                 if touch.dragging {
-                    let _ = self.events.send(InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed: false,
-                    });
-                    touch.dragging = false;
+                    // The press-and-hold already pressed the button;
+                    // lifting finishes the drag (and is a click if the
+                    // finger never moved).
+                    self.release_drag(&mut touch);
                 } else {
                     let tap = touch
                         .down_at
-                        .map(|at| at.elapsed() < Duration::from_millis(300) && touch.moved < 20.0)
+                        .map(|at| {
+                            at.elapsed().as_millis() < TAP_MAX_MS && touch.moved < TAP_MAX_MOVE
+                        })
                         .unwrap_or(false);
-                    // Right-click is produced by the two-finger gesture end;
-                    // here we only handle the single-finger click.
-                    if tap && !touch.multi {
-                        self.click_unless_multi(MouseButton::Left);
+                    // A tap is one click; two quick taps become a double
+                    // click at the OS, exactly like a mouse. Two-finger
+                    // right-click is produced by gesture_end.
+                    if tap && !touch.multi && !self.multi_finger.load(Ordering::Relaxed) {
+                        self.deferred_click(MouseButton::Left);
                     }
                 }
                 touch.points.remove(&finger);
                 if touch.points.is_empty() {
                     touch.down_at = None;
                     touch.multi = false;
-                    // Let the delayed click check run before clearing the flag.
-                    let multi = self.multi_finger.clone();
-                    self.runtime.spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        multi.store(false, Ordering::Relaxed);
-                    });
+                    // Invalidate the hold timer for the gesture that just
+                    // ended so it cannot press a button after the lift.
+                    self.hold_gen.fetch_add(1, Ordering::SeqCst);
                 }
             }
             _ => {
-                if touch.dragging {
-                    let _ = self.events.send(InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed: false,
-                    });
-                }
+                self.release_drag(&mut touch);
                 touch.points.clear();
                 touch.down_at = None;
                 touch.multi = false;
-                touch.dragging = false;
                 self.multi_finger.store(false, Ordering::Relaxed);
+                self.cancel_pending();
             }
         }
         if count.is_multiple_of(8) {
@@ -512,7 +660,11 @@ impl Controller {
         g.last_scale = 1.0;
         g.started_at = Instant::now();
         g.moved = 0.0;
+        g.frac_x = 0.0;
+        g.frac_y = 0.0;
         self.multi_finger.store(true, Ordering::Relaxed);
+        // A scroll/pinch is not a click: cancel the tap click and the hold.
+        self.cancel_pending();
     }
 
     fn gesture_update(&self, x: f32, y: f32, scale: f32) {
@@ -535,8 +687,23 @@ impl Controller {
             (dx, dy, zoom)
         };
         let (rx, ry) = self.rotate(dx, dy);
-        let sx = (-rx * 2.0) as i32;
-        let sy = (-ry * 2.0) as i32;
+        let gain = self.scroll_gain();
+        let natural = *self.natural_scroll.lock().unwrap();
+        // Natural scrolling: content follows the fingers (wheel deltas are
+        // the opposite sign). The sub-pixel carry keeps slow two-finger
+        // scrolls from truncating to zero.
+        let want_x = if natural { -rx } else { rx } * gain;
+        let want_y = if natural { -ry } else { ry } * gain;
+        let (sx, sy) = {
+            let mut g = self.gesture.lock().unwrap();
+            let wx = want_x + g.frac_x;
+            let wy = want_y + g.frac_y;
+            let sx = wx.trunc() as i32;
+            let sy = wy.trunc() as i32;
+            g.frac_x = wx - sx as f32;
+            g.frac_y = wy - sy as f32;
+            (sx, sy)
+        };
         if sx != 0 || sy != 0 {
             let _ = self.events.send(InputEvent::SmoothWheel { x: sx, y: sy });
         }
@@ -546,7 +713,7 @@ impl Controller {
     }
 
     fn gesture_end(&self) {
-        let (short, moved) = {
+        let (quick, still) = {
             let mut g = self.gesture.lock().unwrap();
             if !g.active {
                 return;
@@ -558,7 +725,7 @@ impl Controller {
             )
         };
         // A quick two-finger tap is a right click.
-        if short && moved {
+        if quick && still {
             let _ = self.events.send(InputEvent::MouseButton {
                 button: MouseButton::Right,
                 pressed: true,
@@ -585,6 +752,7 @@ impl Controller {
             touch.frac_dx = 0.0;
             touch.frac_dy = 0.0;
         }
+        self.cancel_pending();
         self.multi_finger.store(false, Ordering::Relaxed);
     }
 
@@ -1292,11 +1460,17 @@ fn android_main(app: AndroidApp) {
         data_dir: data_dir.clone(),
         sessions: Mutex::new(HashMap::new()),
         active: Mutex::new(None),
-        touch: Mutex::new(TouchState::default()),
+        touch: Arc::new(Mutex::new(TouchState::default())),
         gesture: Mutex::new(GestureState::default()),
         events: event_tx,
         paste_mode: Mutex::new(store.paste_mode),
         horizontal_mode: Mutex::new(store.horizontal_mode),
+        pointer_speed: Mutex::new(store.pointer_speed.clamp(0.4, 4.0)),
+        scroll_speed: Mutex::new(store.scroll_speed.clamp(0.4, 4.0)),
+        natural_scroll: Mutex::new(store.natural_scroll),
+        rotation: Mutex::new(store.rotation.rem_euclid(4)),
+        click_gen: Arc::new(AtomicU64::new(0)),
+        hold_gen: Arc::new(AtomicU64::new(0)),
         multi_finger: Arc::new(AtomicBool::new(false)),
         retry_now: Mutex::new(Vec::new()),
         connecting: Mutex::new(std::collections::HashSet::new()),
@@ -1515,6 +1689,31 @@ fn android_main(app: AndroidApp) {
             c.notify_ui(move |ui| ui.set_horizontal_mode(value));
         }
     });
+    ui.on_adjust_pointer_speed({
+        let c = controller.clone();
+        move |delta| {
+            let value = c.pointer_gain() + delta;
+            c.set_pointer_gain(value);
+        }
+    });
+    ui.on_adjust_scroll_speed({
+        let c = controller.clone();
+        move |delta| {
+            let value = c.scroll_gain() + delta;
+            c.set_scroll_gain(value);
+        }
+    });
+    ui.on_toggle_natural_scroll({
+        let c = controller.clone();
+        move || {
+            let value = !*c.natural_scroll.lock().unwrap();
+            c.set_natural_scroll(value);
+        }
+    });
+    ui.on_cycle_rotation({
+        let c = controller.clone();
+        move || c.cycle_rotation()
+    });
 
     Theme::get(&ui).set_dark(store.dark_mode);
     ui.set_dark_mode(store.dark_mode);
@@ -1523,6 +1722,10 @@ fn android_main(app: AndroidApp) {
     controller.refresh_grid();
     ui.set_paste_mode(store.paste_mode);
     ui.set_horizontal_mode(store.horizontal_mode);
+    ui.set_pointer_speed(store.pointer_speed.clamp(0.4, 4.0));
+    ui.set_scroll_speed(store.scroll_speed.clamp(0.4, 4.0));
+    ui.set_natural_scroll(store.natural_scroll);
+    ui.set_rotation_label(SharedString::from(rotation_label(store.rotation)));
     ui.set_phase(SharedString::from("devices"));
     ui.set_status("Discovered · scanning for computers…".into());
     controller.refresh_remembered();
