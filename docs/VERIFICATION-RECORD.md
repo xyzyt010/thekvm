@@ -478,3 +478,44 @@ still disabled in its Hello advertisement).
   `cargo test -p kvm-core -p kvm-daemon`: 75 + 99 passed.
 - The user still needs to perform the physical edge push; the routing
   blocker is removed and mirrored on both sides in the live daemons.
+
+### Pass 11 — clipboard latency, Android trackpad, smoother motion (shipped)
+- Clipboard: root causes found in the live Windows log. The relay was
+  re-offering identical text every ~120 ms (a stream of ownership notices),
+  flooding the control pipe so real copies queued behind it. Identical
+  content is now re-offered only for a genuine ownership change and never
+  faster than 600 ms. The CB-01 baseline is seeded at startup (and an empty
+  clipboard counts as seen), so the first copy is no longer swallowed.
+  `poll_changed_image` now sets `observed_any`; one owner echo is absorbed
+  per self-write instead of four; polls run at 60/100 ms with 600-800 ms
+  file/image cadence; the X11 uri-list read fails in 400 ms (not 2 s) so it
+  cannot stall the text offer thread. Relay generation is seeded from
+  wall-clock time so a restarted UI is never dropped as stale; >64-file
+  copies are refused instead of tearing the episode down; Files JSON splits
+  on char boundaries; the relay's file cap comes from the startup Status.
+- PROVED on the installed builds:
+  - Windows→Mint text `THEKVM-V11-WIN-TO-MINT-7721` read back on Mint.
+  - Mint→Windows text `THEKVM-V11-MINT-TO-WIN-4410` read back with
+    `Get-Clipboard`.
+  - Mint→Windows FILES: copied `report.txt`, `key.key`, `key.pub`,
+    `doc.pdf`; Windows `Get-Clipboard -Format FileDropList` listed all four
+    staged under `clipboard-files\<rev>\`; Mint logged
+    `offered local files (uri-list)` once and there was no echo loop.
+  - The relay offered the text exactly **once** per copy (spam gone).
+- Android: tap = one click (70 ms guard), press-and-hold latches the left
+  button for drag/select, a second finger cancels the pending click,
+  two-finger tap = right click, two-finger scroll has sub-pixel carry.
+  Persistent pointer speed, scroll speed, natural scrolling and a real
+  0/90/180/270 trackpad rotation setting in a minimal Slint card.
+- Smoothness: captured moves fold at most 2 per packet instead of 4, so the
+  remote cursor glides in 1-2 px steps.
+- Shipped hashes (installed binaries and GitHub v0.9.99 assets match):
+  Windows zip `47a18c97b1ad1abd87e3ef1ff6bb67419e217ed216ca2564e18277845a8d33ce`,
+  Linux tar `acf342db5ac8a149e4a75aeeb3a84d3f82c5ae9e5dad5eb41338fb47a9d85809`,
+  deb `348797f5e3247929e3d108fc7cc7a793030aa42e359deffce9e3584ff4337d39`,
+  APK `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b`.
+  Installed: Windows UI `b8455346...`, daemon `a1707773...`;
+  Mint `/usr/bin/kvm-ui` `805a834b...`, `/usr/bin/kvm-daemon` `d3bdec43...`.
+- Remaining user-side checks: Android gestures on a physical device and
+  phone→PC file transfer (needs the Android file picker / SAF, which is not
+  implemented yet).

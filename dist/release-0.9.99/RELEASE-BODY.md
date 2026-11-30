@@ -18,11 +18,23 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `eaeed3a640ae8d96918db384569cded0d95db96a6809385137cd9731fbc3788e` |
-| TheKVM-Linux-x86_64.tar.gz | `5be6c3f8ec1b2027e22431f568f0fed9c2c7d5de5e306dd426f99de82a3431af` |
-| thekvm_0.9.99_amd64.deb | `d257f4fceb170893e9510929eb1499370d5798b27e16d28f0bd4290b64fbd760` |
-| TheKVM-Android.apk | `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097` |
+| TheKVM-Windows-x86_64.zip | `47a18c97b1ad1abd87e3ef1ff6bb67419e217ed216ca2564e18277845a8d33ce` |
+| TheKVM-Linux-x86_64.tar.gz | `acf342db5ac8a149e4a75aeeb3a84d3f82c5ae9e5dad5eb41338fb47a9d85809` |
+| thekvm_0.9.99_amd64.deb | `348797f5e3247929e3d108fc7cc7a793030aa42e359deffce9e3584ff4337d39` |
+| TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
 - Only this release and the previous Android-controller release remain. Older releases and stale assets were removed.
 - Android clipboard is intentionally not advertised until file/text paste is verified on physical hardware.
+
+### Pass 11 (shipped)
+- Clipboard delivery no longer floods the control pipe: identical bytes are
+  re-offered only on a real ownership change and at most every 600 ms. The
+  first copy after launch is offered (seeded baseline), text and file polls
+  are faster, and the X11 file read can no longer stall text.
+- Android trackpad reworked: tap = click, press-and-hold = drag/select,
+  two-finger tap = right click, two-finger drag = scroll with sub-pixel
+  carry. New persistent pointer speed, scroll speed, natural scrolling and
+  0/90/180/270 rotation.
+- Motion between machines folds 2 events per packet instead of 4, so the
+  remote cursor glides instead of stepping.
