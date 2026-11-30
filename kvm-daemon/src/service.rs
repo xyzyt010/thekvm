@@ -3620,7 +3620,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
         if let Ok(me) =
             Identity::load_or_create(&dir).map(|id| id.fingerprint_hex().to_ascii_lowercase())
         {
-            let names: std::collections::HashMap<String, String> = PeerBook::load_or_create(&dir)
+            let book = PeerBook::load_or_create(&dir).ok();
+            let names: std::collections::HashMap<String, String> = book
+                .as_ref()
                 .map(|book| {
                     book.peers
                         .iter()
@@ -3628,6 +3630,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut repaired = false;
             if let Some(id) = config.layout.self_screen {
                 let own_name = config.device_name.clone();
                 if let Some(screen) = config.layout.screens.iter_mut().find(|s| s.id == id) {
@@ -3642,6 +3645,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     if fp_wrong || name_wrong {
                         screen.peer_fingerprint = None;
                         screen.name = own_name;
+                        repaired = true;
                         tracing::warn!(
                             screen = ?id,
                             fingerprint = %me,
@@ -3658,6 +3662,49 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         if !name.trim().is_empty() && screen.name != *name {
                             screen.name = name.clone();
                         }
+                    }
+                }
+            }
+            // The linked desktop peer is the one crossing must reach. Stale
+            // grid columns can place it on the far right while an old,
+            // offline peer sits where the wrap-around lands, so pushing the
+            // LEFT edge never reaches the real peer. In a repaired grid put
+            // the auto-connect peer immediately LEFT of self (the other
+            // machine arranges us on its right, so the two views mirror),
+            // and line any other peers up to the right.
+            if repaired {
+                if let (Some(book), Some(id), Some(address)) = (
+                    book.as_ref(),
+                    config.layout.self_screen,
+                    config.auto_connect_address.as_deref(),
+                ) {
+                    if let (Some(primary), Some((self_x, self_y))) = (
+                        peer_fingerprint_for_address(book, address),
+                        config.layout.screen(id).map(|s| (s.x, s.y)),
+                    ) {
+                        let mut right = self_x + 1;
+                        for screen in config.layout.screens.iter_mut() {
+                            if screen.id == id {
+                                continue;
+                            }
+                            if screen
+                                .peer_fingerprint
+                                .as_deref()
+                                .is_some_and(|fp| fp.eq_ignore_ascii_case(&primary))
+                            {
+                                screen.x = self_x - 1;
+                                screen.y = self_y;
+                            } else {
+                                screen.x = right;
+                                screen.y = self_y;
+                                right += 1;
+                            }
+                        }
+                        tracing::warn!(
+                            peer = %primary,
+                            x = self_x - 1,
+                            "placed the linked peer on the left facing edge"
+                        );
                     }
                 }
             }
