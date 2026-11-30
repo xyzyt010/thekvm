@@ -344,6 +344,10 @@ component PageScroll inherits Rectangle {
             min-width: 50px;
             interactive: false;
             viewport-width: self.width;
+            // Never let a stray horizontal wheel/trackpad delta shift the
+            // page sideways: a non-zero viewport-x clips the LEFT sliver
+            // of every card. Vertical scrolling is the only axis.
+            viewport-x: 0px;
             viewport-height: content-box.height;
             content-box := Rectangle {
                 width: flick.width;
@@ -2608,7 +2612,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
                         color: Theme.text-2;
-                        font-size: 15px;
+                        font-size: 16px;
                         overflow: elide;
                     }
                     Text {
@@ -2625,7 +2629,7 @@ export component AppWindow inherits Window {
                     // sees them (trusted order, This computer = 1).
                     // Saved/remembered computers live in Settings;
                     // connecting or idle ones never appear here.
-                    for peer in root.connected-peers : HorizontalLayout {
+                    for peer[i] in root.connected-peers : HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
                         spacing: 4px;
@@ -2645,7 +2649,7 @@ export component AppWindow inherits Window {
                         Text {
                             width: 28px;
                             height: parent.height;
-                            text: peer.number + ".";
+                            text: (i + 1) + ".";
                             color: Theme.muted;
                             font-size: 18px;
                             font-weight: 700;
@@ -2693,7 +2697,7 @@ export component AppWindow inherits Window {
                         Text {
                             width: 28px;
                             height: parent.height;
-                            text: "2.";
+                            text: "1.";
                             color: Theme.muted;
                             font-size: 18px;
                             font-weight: 700;
@@ -3091,7 +3095,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
                         color: Theme.text-2;
-                        font-size: 15px;
+                        font-size: 16px;
                         overflow: elide;
                     }
                     HorizontalLayout {
@@ -3116,7 +3120,7 @@ export component AppWindow inherits Window {
                             clicked => { open-discovery(); }
                         }
                     }
-                    for peer in root.connected-peers : HorizontalLayout {
+                    for peer[i] in root.connected-peers : HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
                         spacing: 4px;
@@ -3136,7 +3140,7 @@ export component AppWindow inherits Window {
                         Text {
                             width: 28px;
                             height: parent.height;
-                            text: peer.number + ".";
+                            text: (i + 1) + ".";
                             color: Theme.muted;
                             font-size: 20px;
                             font-weight: 700;
