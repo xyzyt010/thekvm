@@ -332,54 +332,64 @@ component PageScroll inherits Rectangle {
     min-width: 50px;
     min-height: 50px;
     property <length> max-scroll: max(0px, flick.viewport-height - flick.height);
-    flick := Flickable {
-        // Keep a clear right-hand gutter for the scrollbar: content no
-        // longer runs underneath it, and the track hugs the window edge.
-        width: parent.width - 28px;
-        height: parent.height;
-        interactive: false;
-        viewport-width: self.width;
-        viewport-height: content-box.height;
-        content-box := Rectangle {
-            width: flick.width;
-            height: page.preferred-height;
-            page := VerticalLayout {
-                width: parent.width;
-                @children
+
+    // Two real columns: the content viewport gets its own width, and the
+    // scrollbar lives in a dedicated gutter BESIDE it. Nothing inside the
+    // page can extend under the track or be clipped by it.
+    HorizontalLayout {
+        spacing: 0px;
+        flick := Flickable {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            min-width: 50px;
+            interactive: false;
+            viewport-width: self.width;
+            viewport-height: content-box.height;
+            content-box := Rectangle {
+                width: flick.width;
+                height: page.preferred-height;
+                page := VerticalLayout {
+                    width: parent.width;
+                    @children
+                }
             }
         }
-    }
-    if root.max-scroll > 0px : track := Rectangle {
-        // 8px lane with a 6px thumb, pinned flush to the right window edge
-        // with an 18px gutter from the content. Always visible while the
-        // page overflows, so it never overlaps a row or a card.
-        x: parent.width - 10px;
-        y: 2px;
-        width: 8px;
-        height: parent.height - 4px;
-        border-radius: 4px;
-        background: Theme.dark ? #ffffff14 : #00000014;
-        thumb := Rectangle {
-            x: 1px;
-            width: 6px;
-            height: max(28px, track.height * flick.height / max(1px, flick.viewport-height));
-            y: (track.height - self.height) * (-flick.viewport-y / root.max-scroll);
-            border-radius: 4px;
-            background: drag.has-hover || drag.pressed ? Theme.faint : Theme.border-strong;
-            drag := TouchArea {
-                property <length> press-abs-y: 0px;
-                property <length> press-view-y: 0px;
-                mouse-cursor: pointer;
-                pointer-event(event) => {
-                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                        self.press-abs-y = self.absolute-position.y + self.mouse-y;
-                        self.press-view-y = flick.viewport-y;
-                    }
-                }
-                moved => {
-                    if (self.pressed && track.height > thumb.height) {
-                        let dy = (self.absolute-position.y + self.mouse-y) - self.press-abs-y;
-                        flick.viewport-y = max(-root.max-scroll, min(0px, self.press-view-y - dy * root.max-scroll / (track.height - thumb.height)));
+        // 16px gutter column, track 10px wide with a 8px thumb at the very
+        // right edge of the window.
+        Rectangle {
+            width: 16px;
+            vertical-stretch: 1;
+            background: transparent;
+            if root.max-scroll > 0px : track := Rectangle {
+                x: 3px;
+                y: 2px;
+                width: 10px;
+                height: parent.height - 4px;
+                border-radius: 5px;
+                background: Theme.dark ? #ffffff14 : #00000014;
+                thumb := Rectangle {
+                    x: 1px;
+                    width: 8px;
+                    height: max(28px, track.height * flick.height / max(1px, flick.viewport-height));
+                    y: (track.height - self.height) * (-flick.viewport-y / root.max-scroll);
+                    border-radius: 4px;
+                    background: drag.has-hover || drag.pressed ? Theme.faint : Theme.border-strong;
+                    drag := TouchArea {
+                        property <length> press-abs-y: 0px;
+                        property <length> press-view-y: 0px;
+                        mouse-cursor: pointer;
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                self.press-abs-y = self.absolute-position.y + self.mouse-y;
+                                self.press-view-y = flick.viewport-y;
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && track.height > thumb.height) {
+                                let dy = (self.absolute-position.y + self.mouse-y) - self.press-abs-y;
+                                flick.viewport-y = max(-root.max-scroll, min(0px, self.press-view-y - dy * root.max-scroll / (track.height - thumb.height)));
+                            }
+                        }
                     }
                 }
             }
@@ -713,15 +723,17 @@ component ScanButton inherits Rectangle {
     }
     if !scanning : HorizontalLayout {
         alignment: center;
-        spacing: 6px;
+        spacing: 7px;
+        // Fixed-height children top-align in a layout, which made the arrow
+        // sit high. Fill the row and centre the 18px glyph explicitly.
         Rectangle {
-            width: 15px;
-            height: 15px;
+            width: 18px;
+            height: parent.height;
             Path {
                 x: 0px;
-                y: 0px;
-                width: 15px;
-                height: 15px;
+                y: (parent.height - 18px) / 2;
+                width: 18px;
+                height: 18px;
                 viewbox-width: 24;
                 viewbox-height: 24;
                 fill: Theme.text-2;
@@ -2595,8 +2607,8 @@ export component AppWindow inherits Window {
                     Text {
                         vertical-stretch: 0;
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
-                        color: Theme.faint;
-                        font-size: 13px;
+                        color: Theme.text-2;
+                        font-size: 15px;
                         overflow: elide;
                     }
                     Text {
@@ -2607,58 +2619,6 @@ export component AppWindow inherits Window {
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-alignment: left;
-                    }
-                    HorizontalLayout {
-                        vertical-stretch: 0;
-                        height: 40px;
-                        spacing: 4px;
-                        // CON-02 + user request: dot flush left at the
-                        // gutter, then the one-based computer index in a
-                        // fixed column, then the label. Both rows share
-                        // every column start, so "Computers", the dots,
-                        // the indices and the names align as one grid.
-                        // No duplicated grey name/value filler (CON-04).
-                        alignment: start;
-                        Rectangle {
-                            width: 20px;
-                            height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                background: #22c55e;
-                            }
-                        }
-                        Text {
-                            width: 28px;
-                            height: parent.height;
-                            text: "1.";
-                            color: Theme.muted;
-                            font-size: 18px;
-                            font-weight: 700;
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            height: parent.height;
-                            text: "This computer";
-                            color: Theme.text;
-                            font-size: 16px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                        Text {
-                            height: parent.height;
-                            text: root.local-address == "" ? "—" : root.local-address;
-                            color: Theme.text-2;
-                            font-size: 16px;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        // No "Live" text here: the green dot IS the state.
                     }
                     // Only CONNECTED desktop computers are listed
                     // here, numbered exactly as Ctrl+Shift+<number>
@@ -2827,8 +2787,8 @@ export component AppWindow inherits Window {
                     Text {
                         vertical-stretch: 0;
                         text: session-text;
-                        color: Theme.faint;
-                        font-size: 13px;
+                        color: Theme.text-2;
+                        font-size: 15px;
                         overflow: elide;
                         wrap: word-wrap;
                     }
@@ -3130,8 +3090,8 @@ export component AppWindow inherits Window {
                     Text {
                         vertical-stretch: 0;
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
-                        color: Theme.faint;
-                        font-size: 13px;
+                        color: Theme.text-2;
+                        font-size: 15px;
                         overflow: elide;
                     }
                     HorizontalLayout {
@@ -3482,20 +3442,20 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
                                         color: Theme.text-2;
-                                        font-size: 14px;
+                                        font-size: 15px;
                                         wrap: word-wrap;
                                     }
                                     Text {
                                         text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
                                         color: Theme.muted;
-                                        font-size: 12px;
+                                        font-size: 13px;
                                         wrap: word-wrap;
                                         letter-spacing: 0.5px;
                                     }
                                     Text {
                                         text: "Trust · Allowed";
                                         color: Theme.faint;
-                                        font-size: 13px;
+                                        font-size: 15px;
                                     }
                                 }
                             }
@@ -4362,20 +4322,20 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
                                         color: Theme.text-2;
-                                        font-size: 14px;
+                                        font-size: 15px;
                                         wrap: word-wrap;
                                     }
                                     Text {
                                         text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
                                         color: Theme.muted;
-                                        font-size: 12px;
+                                        font-size: 13px;
                                         wrap: word-wrap;
                                         letter-spacing: 0.5px;
                                     }
                                     Text {
                                         text: "Trust · Allowed";
                                         color: Theme.faint;
-                                        font-size: 13px;
+                                        font-size: 15px;
                                     }
                                 }
                             }
