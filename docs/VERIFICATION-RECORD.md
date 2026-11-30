@@ -394,3 +394,50 @@ still disabled in its Hello advertisement).
   Android device attached (`adb devices` empty). Horizontal pan and
   browser pinch are covered by unit tests at capture/wire/inject but
   need a physical gesture census on the final build.
+
+## Fix pass 10, 2026-11-30 (user: Mint cannot enter Windows, clipboard slow/unreliable, UI type/icons/scrollbars, Android gesture)
+- ROOT CAUSE "Mint cannot enter Windows": the saved Windows arrangement
+  named its self slot by fingerprint prefix (`de90d091`) while every
+  handoff carries the real device name (`LAPTOP-A1JUOKI0`). The receiver
+  looked up that name, found no screen, and kept the cursor local. The
+  same grid stored columns 0/2/4, which `neighbor_for_edge` (strict x±1)
+  treated as no neighbours at all. Fixed both: nearest neighbour across a
+  gap, and startup repair of a self slot whose name or peer fingerprint
+  is wrong (also renames peer slots from the peer book). Live log proves
+  `repaired self screen identity in saved arrangement` on this Windows
+  service (fingerprint de90d091). Physical edge push still needs the
+  user's confirmation, but the named-handoff blocker is gone.
+- ROOT CAUSE clipboard "copy once, then nothing / Mint to Windows fails":
+  both the daemon agent and the UI relay trusted the OS change feed and
+  `continue`d forever when no notice arrived (XFixes/WM_CLIPBOARDUPDATE
+  silent on this session). Added a 120ms/200ms timed fallback in both.
+  Additionally a genuine ownership change now re-emits identical text and
+  file lists, and empty selections are never offered. `load_file_list`
+  has no extension filter: pdf, images, `.key`, `.pub`, `.txt` and any
+  other regular file are transferred byte-exact under the MB cap.
+  PROVED with final installed builds:
+  - Windows -> Mint: `THEKVM-V10-FINAL-WIN-TO-MINT-3329` set on Windows,
+    read back with `xclip` on Mint.
+  - Mint -> Windows: `THEKVM-V10-FINAL-MINT-TO-WIN-7712` set on Mint with
+    `xclip`, read back with `Get-Clipboard` on Windows.
+- Android: sub-pixel touch deltas were truncated by `(rx*2.0) as i32`,
+  so slow or repeated drags sent zero motion. Now accumulated across
+  reports; state is reset on down and after two-finger gestures.
+  APK rebuilt, single artifact, SHA-256
+  `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097`.
+- UI: every `font-size` raised by exactly 1px (uniform scale), 3-dot glyph
+  18px -> 21px with 5px dots, scrollbar track moved to `parent.width-10px`
+  with an 8px lane and the Flickable inset 20px so there is a clear
+  gutter on all three pages. Proven in `dist/win-v10-settings.png`,
+  `dist/win-final-v10-main.png`, `dist/linux-final-v10.png` (installed
+  apps, not build folders).
+- Shipped: Windows installed binaries hash-verified by deploy script;
+  Mint `/usr/bin/kvm-ui` SHA-256
+  `296e244739e290774cd976ce60b8976b66cd4f9742b01fafa2e34bb71385f7e0`,
+  daemon `8cabec6ae6e7d2972c2ea24e4734eea26f645cc6205a233f642ed649db84e045`;
+  `thekvmd.service` active. GitHub v0.9.99 again has exactly four assets
+  with matching SHA-256 in the body; two releases total.
+  `cargo test --workspace`: 290 passed.
+- Still pending physical/user evidence: actual screen-edge crossing gesture
+  Mint -> Windows, 3-node sequence, file paste in a file manager, and an
+  attached Android device (`adb devices` empty).
