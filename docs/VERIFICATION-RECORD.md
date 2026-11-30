@@ -441,3 +441,20 @@ still disabled in its Hello advertisement).
 - Still pending physical/user evidence: actual screen-edge crossing gesture
   Mint -> Windows, 3-node sequence, file paste in a file manager, and an
   attached Android device (`adb devices` empty).
+
+### Pass 10 final addendum (same day, shipped)
+- URI-list fallback added to the UI relay: if the OS file-list target is
+  silent but the clipboard text is `file://` URIs, the bytes are read and
+  offered as a Files paste (all extensions, cap-checked). Empty selections
+  are ignored so a transient X11 owner death cannot blank the peer.
+- PROVED file transfer with the installed apps: copied `doc.pdf`, `pic.png`,
+  `key.key`, `key.pub`, `report.txt` on Windows → Mint log
+  `applied peer files paste (303 bytes)` and all five files staged under
+  `~/.config/thekvm/clipboard-files/<rev>/` with their original names.
+- Final shipped hashes (installed paths and GitHub assets match):
+  Windows zip `cd1ca2dc323e3a016ba02edb621b8f84020fc489077df89fc12b26c4c51d1ec7`,
+  Linux tar `718841a458c5e261f358eb007608ddbb0b53e0f2546683c5dcb28a01d50f114f`,
+  deb `d457dcfcd6e21c51df2b92921d7fbf2cab8b56c983c9e1f7cce46be22a4fd5e7`,
+  APK `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097`.
+  Mint `/usr/bin/kvm-ui` = `0e22674b824d6648b5950ddd6db6b442e7e92c06d7069a000d149cc0d91bf79c`.
+- `cargo test --workspace`: 290 passed after the final edit.
