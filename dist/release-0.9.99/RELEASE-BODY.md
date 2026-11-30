@@ -8,7 +8,7 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 - **Android** — `TheKVM-Android.apk`. The only Android artifact; no `.aab`, no duplicates.
 
 ## What's in this build
-- **Cross-device control**: gapped grid columns now resolve to the nearest neighbour, and a saved arrangement whose self slot is named by fingerprint is repaired at startup. A handoff that names the real device (e.g. Mint → Windows) lands instead of being rejected as an unknown screen.
+- **Cross-device control**: gapped grid columns now resolve to the nearest neighbour, and a saved arrangement whose self slot is named by fingerprint is repaired at startup so both Mirror facing edges lead to the linked peer instead of a stale offline machine. A handoff that names the real device (e.g. Mint → Windows) lands instead of being rejected as an unknown screen.
 - **Clipboard**: bidirectional text, images and file lists. The OS change feed is no longer trusted alone — a short timed fallback keeps copies flowing on sessions where XFixes/WM_CLIPBOARDUPDATE is silent. Re-copying identical text or files is forwarded again; empty selections are ignored. Text and arbitrary file types (pdf, images, `.key`, `.pub`, `.txt`, …) are supported; files over the configured MB cap are refused with a toast on the copying machine.
 - **Android controller**: sub-pixel touch deltas are accumulated instead of truncated, so slow and repeated drags keep moving the cursor; two-finger gesture state is cleared cleanly between gestures.
 - **GUI**: uniform +1px type scale, larger outline-only home gear, aligned Settings back arrow, larger 3-dot glyph in allowed-connection rows, and the scrollbar pinned to the right window edge with a clear content gutter on every page.
@@ -18,9 +18,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `cd1ca2dc323e3a016ba02edb621b8f84020fc489077df89fc12b26c4c51d1ec7` |
-| TheKVM-Linux-x86_64.tar.gz | `718841a458c5e261f358eb007608ddbb0b53e0f2546683c5dcb28a01d50f114f` |
-| thekvm_0.9.99_amd64.deb | `d457dcfcd6e21c51df2b92921d7fbf2cab8b56c983c9e1f7cce46be22a4fd5e7` |
+| TheKVM-Windows-x86_64.zip | `eaeed3a640ae8d96918db384569cded0d95db96a6809385137cd9731fbc3788e` |
+| TheKVM-Linux-x86_64.tar.gz | `5be6c3f8ec1b2027e22431f568f0fed9c2c7d5de5e306dd426f99de82a3431af` |
+| thekvm_0.9.99_amd64.deb | `d257f4fceb170893e9510929eb1499370d5798b27e16d28f0bd4290b64fbd760` |
 | TheKVM-Android.apk | `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097` |
 
 ## Notes

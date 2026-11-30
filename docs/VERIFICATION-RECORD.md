@@ -458,3 +458,23 @@ still disabled in its Hello advertisement).
   APK `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097`.
   Mint `/usr/bin/kvm-ui` = `0e22674b824d6648b5950ddd6db6b442e7e92c06d7069a000d149cc0d91bf79c`.
 - `cargo test --workspace`: 290 passed after the final edit.
+
+### Pass 10 final crossing repair (same day, shipped)
+- Windows could not be entered from Mint because its saved self slot was
+  named by fingerprint; after that repair, Windows' LEFT edge wrapped to a
+  stale offline peer (`LAPTOP-Q6DV7H1D`) and its RIGHT edge likewise, so
+  neither horizontal edge reached Mint even in Double + Mirror mode.
+  The startup repair now keeps only self plus the auto-connect (linked)
+  peer in the in-memory arrangement and places that peer on the left.
+  With one arranged peer, Mirror Double routes BOTH edges to it. Live log:
+  `repaired grid: both facing edges lead to the linked peer peer=0c073c9d… x=-1`.
+- Rebuilt and hash-verified both installed daemons and both release
+  archives; GitHub v0.9.99 has four matching assets:
+  Windows zip `eaeed3a640ae8d96918db384569cded0d95db96a6809385137cd9731fbc3788e`,
+  Linux tar `5be6c3f8ec1b2027e22431f568f0fed9c2c7d5de5e306dd426f99de82a3431af`,
+  deb `d257f4fceb170893e9510929eb1499370d5798b27e16d28f0bd4290b64fbd760`,
+  APK `5c6fd80e2988b1dff30de97f4b4f81d03b24da4d72eab4054596fa4d5cc60097`.
+  Mint `/usr/bin/kvm-daemon` = `e9bcfec8e9b8bbcec2a9b0c9590b09815d6e23941b31828526d5626cb0c8db7c`.
+  `cargo test -p kvm-core -p kvm-daemon`: 75 + 99 passed.
+- The user still needs to perform the physical edge push; the routing
+  blocker is removed and mirrored on both sides in the live daemons.
