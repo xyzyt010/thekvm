@@ -151,6 +151,11 @@ struct TouchState {
     multi: bool,
     /// True once a long press has turned the gesture into a button drag.
     dragging: bool,
+    /// Sub-pixel motion carried between touch reports. Without this,
+    /// `(delta * 2.0) as i32` truncates slow drags to zero on every event,
+    /// so the cursor moves once and then appears dead.
+    frac_dx: f32,
+    frac_dy: f32,
 }
 
 struct GestureState {
@@ -375,6 +380,8 @@ impl Controller {
                 if touch.points.is_empty() {
                     touch.down_at = Some(Instant::now());
                     touch.moved = 0.0;
+                    touch.frac_dx = 0.0;
+                    touch.frac_dy = 0.0;
                     touch.multi = false;
                     touch.dragging = false;
                     // A fresh primary down always starts a clean gesture:
@@ -389,6 +396,8 @@ impl Controller {
                     touch.points.clear();
                     touch.down_at = Some(Instant::now());
                     touch.moved = 0.0;
+                    touch.frac_dx = 0.0;
+                    touch.frac_dy = 0.0;
                     touch.multi = false;
                     touch.dragging = false;
                     self.multi_finger.store(false, Ordering::Relaxed);
@@ -429,8 +438,14 @@ impl Controller {
                         });
                     }
                     let (rx, ry) = self.rotate(dx, dy);
-                    let out_dx = (rx * 2.0) as i32;
-                    let out_dy = (ry * 2.0) as i32;
+                    // Accumulate fractional motion; only whole pixels are
+                    // sent, and the remainder rides into the next report.
+                    let want_x = rx * 2.0 + touch.frac_dx;
+                    let want_y = ry * 2.0 + touch.frac_dy;
+                    let out_dx = want_x.trunc() as i32;
+                    let out_dy = want_y.trunc() as i32;
+                    touch.frac_dx = want_x - out_dx as f32;
+                    touch.frac_dy = want_y - out_dy as f32;
                     *self.last_delta.lock().unwrap() = (out_dx, out_dy);
                     if out_dx != 0 || out_dy != 0 {
                         let _ = self.events.send(InputEvent::MouseMove {
@@ -567,6 +582,8 @@ impl Controller {
             touch.down_at = None;
             touch.multi = false;
             touch.dragging = false;
+            touch.frac_dx = 0.0;
+            touch.frac_dy = 0.0;
         }
         self.multi_finger.store(false, Ordering::Relaxed);
     }

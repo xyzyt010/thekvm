@@ -96,7 +96,12 @@ impl SystemClipboard {
             return Ok(None);
         }
         let same = self.last_text.as_deref() == Some(text.as_str());
-        if same {
+        // A genuine OS ownership change is a fresh user copy even when the
+        // bytes equal the previous paste. Suppressing it made re-copies of
+        // the same text/files silently vanish on the peer (the "copy works
+        // once, then not again" class). Our own applied paste is already
+        // swallowed by absorb_own_owner_event above, so this cannot echo.
+        if same && !ownership_changed {
             return Ok(None);
         }
         self.last_text = Some(text.clone());

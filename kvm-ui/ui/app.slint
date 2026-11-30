@@ -202,12 +202,14 @@ component IconButton inherits Rectangle {
 // Vertical 3-dot overflow glyph (SET-06): 18px in a 36px box, dots
 // centred on the box centre, same family/weight as the trash.
 component OverflowIcon inherits Rectangle {
-    width: 18px;
-    height: 18px;
+    // Slightly larger glyph in the same 32px row button: dots stay crisp
+    // and evenly spaced, centred on the button's centre.
+    width: 21px;
+    height: 21px;
     background: transparent;
-    Rectangle { x: 7px; y: 2px; width: 4px; height: 4px; border-radius: 2px; background: Theme.text-2; }
-    Rectangle { x: 7px; y: 7px; width: 4px; height: 4px; border-radius: 2px; background: Theme.text-2; }
-    Rectangle { x: 7px; y: 12px; width: 4px; height: 4px; border-radius: 2px; background: Theme.text-2; }
+    Rectangle { x: 8px; y: 1px; width: 5px; height: 5px; border-radius: 2.5px; background: Theme.text-2; }
+    Rectangle { x: 8px; y: 8px; width: 5px; height: 5px; border-radius: 2.5px; background: Theme.text-2; }
+    Rectangle { x: 8px; y: 15px; width: 5px; height: 5px; border-radius: 2.5px; background: Theme.text-2; }
 }
 
 // Delete: Google Fonts Material Symbols "delete" (24dp, outlined,
@@ -331,7 +333,9 @@ component PageScroll inherits Rectangle {
     min-height: 50px;
     property <length> max-scroll: max(0px, flick.viewport-height - flick.height);
     flick := Flickable {
-        width: parent.width;
+        // Keep a clear right-hand gutter for the scrollbar: content no
+        // longer runs underneath it, and the track hugs the window edge.
+        width: parent.width - 20px;
         height: parent.height;
         interactive: false;
         viewport-width: self.width;
@@ -346,17 +350,18 @@ component PageScroll inherits Rectangle {
         }
     }
     if root.max-scroll > 0px : track := Rectangle {
-        // 12px lane with an 8px thumb: comfortable to grab, still out of
-        // the content's way. Always visible while the page overflows.
-        x: parent.width - 14px;
+        // 8px lane with a 6px thumb, pinned to the right window edge with
+        // a clear 10px gutter from the content. Always visible while the
+        // page overflows.
+        x: parent.width - 10px;
         y: 2px;
-        width: 12px;
+        width: 8px;
         height: parent.height - 4px;
-        border-radius: 6px;
+        border-radius: 4px;
         background: Theme.dark ? #ffffff14 : #00000014;
         thumb := Rectangle {
-            x: 2px;
-            width: 8px;
+            x: 1px;
+            width: 6px;
             height: max(28px, track.height * flick.height / max(1px, flick.viewport-height));
             y: (track.height - self.height) * (-flick.viewport-y / root.max-scroll);
             border-radius: 4px;
@@ -453,7 +458,7 @@ component KvmButton inherits Rectangle {
                 Text {
                     text: root.tooltip;
                     color: Theme.text;
-                    font-size: 12px;
+                    font-size: 13px;
                     wrap: word-wrap;
                 }
             }
@@ -466,7 +471,7 @@ component KvmButton inherits Rectangle {
         width: parent.width;
         text: root.text;
         color: (root.primary || root.danger) && root.enabled ? #ffffff : Theme.text;
-        font-size: 14px;
+        font-size: 15px;
         font-weight: 600;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -511,7 +516,7 @@ component RowMenuAction inherits Rectangle {
         width: parent.width - 24px;
         text: label;
         color: root.fg;
-        font-size: 14px;
+        font-size: 15px;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -547,7 +552,7 @@ component DeviceDropdown inherits Rectangle {
         text: root.labels.length > 0 && root.current-index >= 0 && root.current-index < root.labels.length
             ? root.labels[root.current-index] : "No nearby computers";
         color: root.labels.length > 0 ? Theme.text : Theme.faint;
-        font-size: 14px;
+        font-size: 15px;
         font-weight: 600;
         vertical-alignment: center;
         overflow: elide;
@@ -581,7 +586,7 @@ component DeviceDropdown inherits Rectangle {
                 if root.labels.length == 0 : Text {
                     text: "No nearby computers — press Scan";
                     color: Theme.faint;
-                    font-size: 14px;
+                    font-size: 15px;
                     vertical-alignment: center;
                 }
                 for label[i] in root.labels : Rectangle {
@@ -597,7 +602,7 @@ component DeviceDropdown inherits Rectangle {
                         width: parent.width - 20px;
                         text: label;
                         color: Theme.text-2;
-                        font-size: 14px;
+                        font-size: 15px;
                         font-weight: i == root.current-index ? 700 : 500;
                         vertical-alignment: center;
                         overflow: elide;
@@ -750,7 +755,7 @@ component MonitorCard inherits Rectangle {
                 width: 126px;
                 text: root.title;
                 color: root.local ? #6ee7b7 : #78716c;
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 800;
                 letter-spacing: 1.2px;
                 horizontal-alignment: center;
@@ -764,7 +769,7 @@ component MonitorCard inherits Rectangle {
                 width: 126px;
                 text: root.name == "" ? "…" : root.name;
                 color: white;
-                font-size: 14px;
+                font-size: 15px;
                 font-weight: 700;
                 horizontal-alignment: center;
                 overflow: elide;
@@ -1442,7 +1447,7 @@ component EdgeModeTile inherits Rectangle {
         Text {
             text: root.label;
             color: root.selected ? #e5e7eb : Theme.faint;
-            font-size: 14px;
+            font-size: 15px;
             font-weight: 700;
             horizontal-alignment: center;
         }
@@ -1590,7 +1595,7 @@ component RoleRow inherits Rectangle {
                 color: Theme.text;
                 // Same 13px size as every other label: the role name is
                 // the same size closed and expanded.
-                font-size: 14px;
+                font-size: 15px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1598,7 +1603,7 @@ component RoleRow inherits Rectangle {
             Text {
                 text: root.caption;
                 color: Theme.faint;
-                font-size: 12px;
+                font-size: 13px;
                 font-weight: 400;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1723,7 +1728,7 @@ component RoleDropdown inherits Rectangle {
                 color: Theme.text;
                 // Same 13px size as the closed pill: the role name never
                 // changes size between closed and open.
-                font-size: 14px;
+                font-size: 15px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1824,7 +1829,7 @@ component Disclosure inherits Rectangle {
         Text {
             text: root.label;
             color: Theme.text-2;
-            font-size: 14px;
+            font-size: 15px;
             font-weight: 700;
             vertical-alignment: center;
         }
@@ -2202,7 +2207,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: root.service-starting ? "Starting background service…" : "⚠ Background service is offline";
                     color: #fbbf24;
-                    font-size: 14px;
+                    font-size: 15px;
                     font-weight: 700;
                     vertical-alignment: center;
                     overflow: elide;
@@ -2210,7 +2215,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: root.service-starting ? "waiting for the daemon" : "the link cannot work until it is running";
                     color: #fcd34d;
-                    font-size: 14px;
+                    font-size: 15px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -2225,7 +2230,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         text: root.service-starting ? "" : "Start service";
                         color: #1c1503;
-                        font-size: 13px;
+                        font-size: 14px;
                         font-weight: 700;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -2272,7 +2277,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         text: "TheKVM";
                         color: Theme.text;
-                        font-size: 20px;
+                        font-size: 21px;
                         font-weight: 800;
                         vertical-alignment: center;
                     }
@@ -2333,7 +2338,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: "Settings";
                                 color: Theme.text;
-                                font-size: 15px;
+                                font-size: 16px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
@@ -2385,7 +2390,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Nearby devices";
                                     color: Theme.text;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
@@ -2432,7 +2437,7 @@ export component AppWindow inherits Window {
                             Text {
                                 text: root.discovery-scanning ? "" : root.discovery-text;
                                 color: Theme.faint;
-                                font-size: 14px;
+                                font-size: 15px;
                                 wrap: word-wrap;
                             }
                             // The ONE button, two faces: Connect when idle
@@ -2533,7 +2538,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "Computers";
                         color: Theme.text;
-                        font-size: 16px;
+                        font-size: 17px;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-alignment: left;
@@ -2566,7 +2571,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "1.";
                             color: Theme.muted;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -2575,7 +2580,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "This computer";
                             color: Theme.text;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -2584,7 +2589,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: root.local-address == "" ? "—" : root.local-address;
                             color: Theme.text-2;
-                            font-size: 15px;
+                            font-size: 16px;
                             overflow: elide;
                             vertical-alignment: center;
                         }
@@ -2617,7 +2622,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: peer.number + ".";
                             color: Theme.muted;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -2626,7 +2631,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: peer.name == "" ? "Unnamed computer" : peer.name;
                             color: Theme.text;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             overflow: elide;
                             vertical-alignment: center;
@@ -2635,7 +2640,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: peer.address;
                             color: Theme.faint;
-                            font-size: 15px;
+                            font-size: 16px;
                             overflow: elide;
                             horizontal-stretch: 1;
                             vertical-alignment: center;
@@ -2665,7 +2670,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "2.";
                             color: Theme.muted;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -2674,7 +2679,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: root.linked-peer-name == "" ? "Connected computer" : root.linked-peer-name;
                             color: Theme.text;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -2682,7 +2687,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: root.details-peer-address;
                             color: Theme.faint;
-                            font-size: 15px;
+                            font-size: 16px;
                             overflow: elide;
                             horizontal-stretch: 1;
                             vertical-alignment: center;
@@ -2702,7 +2707,7 @@ export component AppWindow inherits Window {
                             vertical-stretch: 0;
                             text: "Android controllers";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                             horizontal-alignment: left;
@@ -2729,7 +2734,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: name;
                                 color: Theme.text;
-                                font-size: 13px;
+                                font-size: 14px;
                                 font-weight: 600;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -2738,7 +2743,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: "Android controller";
                                 color: Theme.faint;
-                                font-size: 12px;
+                                font-size: 13px;
                                 overflow: elide;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
@@ -2750,7 +2755,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: driving-text;
                         color: #34d399;
-                        font-size: 14px;
+                        font-size: 15px;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
@@ -2758,7 +2763,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: session-text;
                         color: Theme.faint;
-                        font-size: 12px;
+                        font-size: 13px;
                         overflow: elide;
                         wrap: word-wrap;
                     }
@@ -2778,7 +2783,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Pairing code";
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -2786,7 +2791,7 @@ export component AppWindow inherits Window {
                             width: 150px;
                             text: root.pairing-code == "" ? "…" : root.pairing-code;
                             color: #22c55e;
-                            font-size: 21px;
+                            font-size: 22px;
                             font-weight: 800;
                             letter-spacing: 3px;
                             vertical-alignment: center;
@@ -2802,14 +2807,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Does " + (pending-peer-name == "" ? "the other computer" : pending-peer-name) + " show this code?";
                             color: #f59e0b;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             wrap: word-wrap;
                         }
                         Text {
                             text: pending-verification-code;
                             color: #22c55e;
-                            font-size: 28px;
+                            font-size: 29px;
                             font-weight: 800;
                             letter-spacing: 6px;
                             horizontal-alignment: center;
@@ -2843,14 +2848,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Incoming pairing · " + incoming-pairing;
                             color: #f59e0b;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             wrap: word-wrap;
                         }
                         if incoming-verification-code != "" : Text {
                             text: incoming-verification-code;
                             color: #22c55e;
-                            font-size: 28px;
+                            font-size: 29px;
                             font-weight: 800;
                             letter-spacing: 6px;
                             horizontal-alignment: center;
@@ -2885,7 +2890,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Link request · " + incoming-link;
                             color: #6ee7b7;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             wrap: word-wrap;
                         }
@@ -2974,7 +2979,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         text: "Settings";
                         color: Theme.text;
-                        font-size: 20px;
+                        font-size: 21px;
                         font-weight: 800;
                         vertical-alignment: center;
                     }
@@ -3007,7 +3012,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Devices";
                                     color: root.settings-section == "devices" ? Theme.text : Theme.faint;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -3026,7 +3031,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "General";
                                     color: root.settings-section == "general" ? Theme.text : Theme.faint;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -3068,14 +3073,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Computers";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Text {
                             text: root.trusted-peers.length == 0 ? "" : root.trusted-peers.length + " allowed";
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             vertical-alignment: center;
                         }
                         Rectangle {
@@ -3144,7 +3149,7 @@ export component AppWindow inherits Window {
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 15px;
+                                font-size: 16px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3158,7 +3163,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 15px;
+                                font-size: 16px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -3184,7 +3189,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
-                                font-size: 15px;
+                                font-size: 16px;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3231,7 +3236,7 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: "More actions for " + peer.name + ", row " + (i + 1) + " of " + root.trusted-peers.length;
                                 accessible-action-default => { over-popup.show(); }
-                                OverflowIcon { x: 7px; y: 7px; }
+                                OverflowIcon { x: 5.5px; y: 5.5px; }
                                 over-popup := PopupWindow {
                                     x: parent.width - 220px;
                                     y: 40px;
@@ -3331,14 +3336,14 @@ export component AppWindow inherits Window {
                                         Text {
                                             text: "Are you sure you want to remove " + (peer.name == "" ? "Unnamed computer" : peer.name) + "?";
                                             color: Theme.text;
-                                            font-size: 14px;
+                                            font-size: 15px;
                                             font-weight: 700;
                                             wrap: word-wrap;
                                         }
                                         Text {
                                             text: "This computer will no longer be allowed to connect automatically.";
                                             color: Theme.faint;
-                                            font-size: 14px;
+                                            font-size: 15px;
                                             wrap: word-wrap;
                                         }
                                         HorizontalLayout {
@@ -3383,7 +3388,7 @@ export component AppWindow inherits Window {
                             Text {
                                 text: "Rename computer";
                                 color: Theme.text;
-                                font-size: 14px;
+                                font-size: 15px;
                                 font-weight: 700;
                                 vertical-alignment: center;
                             }
@@ -3416,7 +3421,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "No computers yet. Press + to add one, or Scan to find some.";
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
 
@@ -3450,7 +3455,7 @@ export component AppWindow inherits Window {
                                         ? (root.discovery-scanning ? "" : "No devices found yet")
                                         : root.discovered-labels.length == 1 ? "1 device found" : root.discovered-labels.length + " devices found";
                                     color: Theme.text-2;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 600;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -3468,12 +3473,12 @@ export component AppWindow inherits Window {
                             Text {
                                 text: "Tap a device to connect it";
                                 color: Theme.faint;
-                                font-size: 14px;
+                                font-size: 15px;
                             }
                             if !root.discovery-scanning && root.discovered-labels.length == 0 : Text {
                                 text: "Press the refresh icon to search again";
                                 color: Theme.faint;
-                                font-size: 14px;
+                                font-size: 15px;
                             }
                             for label[i] in root.discovered-labels : Rectangle {
                                 vertical-stretch: 0;
@@ -3494,7 +3499,7 @@ export component AppWindow inherits Window {
                                     width: parent.width - 20px;
                                     text: label;
                                     color: Theme.text-2;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -3518,7 +3523,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Computer details";
                                     color: Theme.text;
-                                    font-size: 16px;
+                                    font-size: 17px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
@@ -3531,22 +3536,22 @@ export component AppWindow inherits Window {
                                 spacing: 14px;
                                 VerticalLayout {
                                     spacing: 3px;
-                                    Text { text: "THIS COMPUTER"; color: #6ee7b7; font-size: 12px; font-weight: 800; letter-spacing: 1.3px; }
-                                    Text { text: root.device-name == "" ? "Unknown" : root.device-name; color: Theme.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
-                                    Text { text: "LAN · " + (root.local-address == "" ? "…" : root.local-address); color: Theme.text-2; font-size: 14px; wrap: word-wrap; }
-                                    Text { text: "Fingerprint · " + root.fingerprint; color: Theme.muted; font-size: 12px; wrap: word-wrap; letter-spacing: 0.5px; }
-                                    Text { text: "Role · " + root.role-text; color: Theme.faint; font-size: 14px; }
+                                    Text { text: "THIS COMPUTER"; color: #6ee7b7; font-size: 13px; font-weight: 800; letter-spacing: 1.3px; }
+                                    Text { text: root.device-name == "" ? "Unknown" : root.device-name; color: Theme.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: "LAN · " + (root.local-address == "" ? "…" : root.local-address); color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Fingerprint · " + root.fingerprint; color: Theme.muted; font-size: 13px; wrap: word-wrap; letter-spacing: 0.5px; }
+                                    Text { text: "Role · " + root.role-text; color: Theme.faint; font-size: 15px; }
                                 }
                                 Rectangle { width: 1px; background: Theme.border; vertical-stretch: 1; }
                                 VerticalLayout {
                                     spacing: 3px;
-                                    Text { text: "LINKED COMPUTER"; color: #5eead4; font-size: 12px; font-weight: 800; letter-spacing: 1.3px; }
-                                    Text { text: root.linked-peer-name == "" ? "Not paired yet" : root.linked-peer-name; color: Theme.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
-                                    Text { text: "Address · " + (root.details-peer-address == "" ? "unknown" : root.details-peer-address); color: Theme.text-2; font-size: 14px; wrap: word-wrap; }
-                                    Text { text: "Fingerprint · " + (root.details-peer-fingerprint == "" ? "unknown" : root.details-peer-fingerprint); color: Theme.muted; font-size: 12px; wrap: word-wrap; letter-spacing: 0.5px; }
-                                    Text { text: "Link · " + (session-verified ? "Live" : (link-connecting || session-active ? "Connecting" : "Idle")); color: Theme.faint; font-size: 14px; }
-                                    Text { text: "Trust · Allowed"; color: Theme.faint; font-size: 14px; }
-                                    Text { text: "Capabilities · Control, Clipboard"; color: Theme.faint; font-size: 14px; }
+                                    Text { text: "LINKED COMPUTER"; color: #5eead4; font-size: 13px; font-weight: 800; letter-spacing: 1.3px; }
+                                    Text { text: root.linked-peer-name == "" ? "Not paired yet" : root.linked-peer-name; color: Theme.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: "Address · " + (root.details-peer-address == "" ? "unknown" : root.details-peer-address); color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Fingerprint · " + (root.details-peer-fingerprint == "" ? "unknown" : root.details-peer-fingerprint); color: Theme.muted; font-size: 13px; wrap: word-wrap; letter-spacing: 0.5px; }
+                                    Text { text: "Link · " + (session-verified ? "Live" : (link-connecting || session-active ? "Connecting" : "Idle")); color: Theme.faint; font-size: 15px; }
+                                    Text { text: "Trust · Allowed"; color: Theme.faint; font-size: 15px; }
+                                    Text { text: "Capabilities · Control, Clipboard"; color: Theme.faint; font-size: 15px; }
                                 }
                             }
                         }
@@ -3569,14 +3574,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Screen arrangement";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Text {
                             text: root.edge-mode-index == 0 ? "Single" : "Mirror";
                             color: #22c55e;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -3601,12 +3606,12 @@ export component AppWindow inherits Window {
                     if root.outbound-driving : Text {
                         vertical-stretch: 0;
                         text: "You are driving " + root.linked-peer-name;
-                        color: #22c55e; font-size: 14px; font-weight: 700;
+                        color: #22c55e; font-size: 15px; font-weight: 700;
                     }
                     if !root.outbound-driving && root.inbound-driving : Text {
                         vertical-stretch: 0;
                         text: root.linked-peer-name + " is driving this computer";
-                        color: #5eead4; font-size: 14px; font-weight: 700;
+                        color: #5eead4; font-size: 15px; font-weight: 700;
                     }
 
                     Rectangle {
@@ -3619,14 +3624,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Crossing edges";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Text {
                             text: root.edge-mode-index == 0 ? "Single" : "Mirror";
                             color: #22c55e;
-                            font-size: 14px;
+                            font-size: 15px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -3660,7 +3665,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: driving-text;
                         color: #22c55e;
-                        font-size: 14px;
+                        font-size: 15px;
                         font-weight: 700;
                     }
 
@@ -3678,14 +3683,14 @@ export component AppWindow inherits Window {
                             x: 12px; y: 5px;
                             text: "Multi-node grid";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 600;
                         }
                         Text {
                             x: 12px; y: 25px;
                             text: root.multi-node ? "Up to 15 computers on a 5 x 3 grid" : "Two-device mode";
                             color: Theme.faint;
-                            font-size: 10px;
+                            font-size: 11px;
                         }
                         ToggleSwitch {
                             x: parent.width - 58px; y: 11px;
@@ -3701,21 +3706,21 @@ export component AppWindow inherits Window {
                             border-radius: 8px;
                             background: root.mesh-mode == "bidirectional" ? Theme.accent-panel : Theme.hover;
                             TouchArea { mouse-cursor: pointer; clicked => { root.set-mesh-mode("bidirectional"); } }
-                            Text { text: "Both ways"; color: root.mesh-mode == "bidirectional" ? Theme.accent-text : Theme.faint; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: "Both ways"; color: root.mesh-mode == "bidirectional" ? Theme.accent-text : Theme.faint; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         Rectangle {
                             x: (parent.width - 16px) / 3 + 8px; width: (parent.width - 16px) / 3; height: 32px;
                             border-radius: 8px;
                             background: root.mesh-mode == "server_client" ? Theme.accent-panel : Theme.hover;
                             TouchArea { mouse-cursor: pointer; clicked => { root.set-mesh-mode("server_client"); } }
-                            Text { text: "One server"; color: root.mesh-mode == "server_client" ? Theme.accent-text : Theme.faint; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: "One server"; color: root.mesh-mode == "server_client" ? Theme.accent-text : Theme.faint; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         Rectangle {
                             x: (parent.width - 16px) / 3 * 2 + 16px; width: (parent.width - 16px) / 3; height: 32px;
                             border-radius: 8px;
                             background: root.mesh-mode == "client_only" ? Theme.accent-panel : Theme.hover;
                             TouchArea { mouse-cursor: pointer; clicked => { root.set-mesh-mode("client_only"); } }
-                            Text { text: "Clients"; color: root.mesh-mode == "client_only" ? Theme.accent-text : Theme.faint; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: "Clients"; color: root.mesh-mode == "client_only" ? Theme.accent-text : Theme.faint; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                         }
                     }
                     if root.multi-node : KvmButton {
@@ -3757,7 +3762,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Computer name";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         name := LineEdit {
@@ -3780,7 +3785,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Control login, lock and startup screens";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3796,7 +3801,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Switch computers with Ctrl+Shift+number";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3812,7 +3817,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Sync text clipboard";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3828,7 +3833,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Reverse scroll on the other computer";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3844,7 +3849,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Find nearby computers";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3862,7 +3867,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Manual control";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3875,7 +3880,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "Typed address and pairing code for this computer; the auto-connect path never uses it.";
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
@@ -3885,7 +3890,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Start when I log in";
                             color: root.autostart-supported && !root.autostart-busy ? Theme.text-2 : Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3899,7 +3904,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: autostart-note;
                         color: #fbbf24;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
@@ -3909,7 +3914,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Reconnect at startup";
                             color: root.auto-connect-known && !root.auto-connect-busy ? Theme.text-2 : Theme.faint;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3923,14 +3928,14 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "Reconnects to last connected device";
                         color: #fbbf24;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
                     if auto-connect-note != "" : Text {
                         vertical-stretch: 0;
                         text: auto-connect-note;
                         color: #fbbf24;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
@@ -3940,7 +3945,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: root.dark-mode ? "Dark theme (#121212)" : "Light theme (white / blue)";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -3956,7 +3961,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Clipboard limit (MB)";
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             vertical-alignment: center;
                         }
                         clipboard-max := LineEdit {
@@ -3987,14 +3992,14 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Allowed connections";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Text {
                             text: root.trusted-peers.length == 0 ? "" : root.trusted-peers.length + " allowed";
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                             vertical-alignment: center;
                         }
                         Rectangle {
@@ -4063,7 +4068,7 @@ export component AppWindow inherits Window {
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 15px;
+                                font-size: 16px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -4077,7 +4082,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 15px;
+                                font-size: 16px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -4103,7 +4108,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
-                                font-size: 15px;
+                                font-size: 16px;
                                 overflow: elide;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -4150,7 +4155,7 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: "More actions for " + peer.name + ", row " + (i + 1) + " of " + root.trusted-peers.length;
                                 accessible-action-default => { over-popup-g.show(); }
-                                OverflowIcon { x: 7px; y: 7px; }
+                                OverflowIcon { x: 5.5px; y: 5.5px; }
                                 over-popup-g := PopupWindow {
                                     x: parent.width - 220px;
                                     y: 40px;
@@ -4250,14 +4255,14 @@ export component AppWindow inherits Window {
                                         Text {
                                             text: "Are you sure you want to remove " + (peer.name == "" ? "Unnamed computer" : peer.name) + "?";
                                             color: Theme.text;
-                                            font-size: 14px;
+                                            font-size: 15px;
                                             font-weight: 700;
                                             wrap: word-wrap;
                                         }
                                         Text {
                                             text: "This computer will no longer be allowed to connect automatically.";
                                             color: Theme.faint;
-                                            font-size: 14px;
+                                            font-size: 15px;
                                             wrap: word-wrap;
                                         }
                                         HorizontalLayout {
@@ -4302,7 +4307,7 @@ export component AppWindow inherits Window {
                             Text {
                                 text: "Rename computer";
                                 color: Theme.text;
-                                font-size: 14px;
+                                font-size: 15px;
                                 font-weight: 700;
                                 vertical-alignment: center;
                             }
@@ -4335,7 +4340,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "No computers yet. Press + to add one, or Scan to find some.";
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
 
@@ -4369,7 +4374,7 @@ export component AppWindow inherits Window {
                                         ? (root.discovery-scanning ? "" : "No devices found yet")
                                         : root.discovered-labels.length == 1 ? "1 device found" : root.discovered-labels.length + " devices found";
                                     color: Theme.text-2;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 600;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4387,12 +4392,12 @@ export component AppWindow inherits Window {
                             Text {
                                 text: "Tap a device to connect it";
                                 color: Theme.faint;
-                                font-size: 14px;
+                                font-size: 15px;
                             }
                             if !root.discovery-scanning && root.discovered-labels.length == 0 : Text {
                                 text: "Press the refresh icon to search again";
                                 color: Theme.faint;
-                                font-size: 14px;
+                                font-size: 15px;
                             }
                             for label[i] in root.discovered-labels : Rectangle {
                                 vertical-stretch: 0;
@@ -4413,7 +4418,7 @@ export component AppWindow inherits Window {
                                     width: parent.width - 20px;
                                     text: label;
                                     color: Theme.text-2;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -4435,23 +4440,23 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Fingerprint";
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                         }
                         Text {
                             text: fingerprint;
                             color: #f87171;
-                            font-size: 14px;
+                            font-size: 15px;
                             wrap: word-wrap;
                         }
                         if trusted-peers-advanced != "" : Text {
                             text: "Trusted computers";
                             color: Theme.faint;
-                            font-size: 14px;
+                            font-size: 15px;
                         }
                         if trusted-peers-advanced != "" : Text {
                             text: trusted-peers-advanced;
                             color: Theme.faint;
-                            font-size: 10px;
+                            font-size: 11px;
                             wrap: word-wrap;
                         }
                         HorizontalLayout {
@@ -4507,7 +4512,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "TheKVM " + app-version;
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                     }
                 
                     // Absorbs all spare vertical space so every row above
@@ -4549,7 +4554,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Pairing request · " + incoming-pairing + (incoming-verification-code == "" ? "" : " · code " + incoming-verification-code);
                                     color: #fde68a;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4587,7 +4592,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Link request · " + incoming-link;
                                     color: #a7f3d0;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     font-weight: 700;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4639,7 +4644,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: root.clipboard-toast;
                                     color: #fcd34d;
-                                    font-size: 14px;
+                                    font-size: 15px;
                                     wrap: word-wrap;
                                     horizontal-stretch: 1;
                                     vertical-alignment: center;
@@ -4658,7 +4663,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "x";
                                         color: Theme.text-2;
-                                        font-size: 14px;
+                                        font-size: 15px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
@@ -4691,7 +4696,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "Arrange computers  ·  5 x 3 grid  ·  right edge wraps to the left";
                             color: Theme.text;
-                            font-size: 15px;
+                            font-size: 16px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -4701,7 +4706,7 @@ export component AppWindow inherits Window {
                             border-radius: 8px;
                             background: Theme.surface-2;
                             TouchArea { mouse-cursor: pointer; clicked => { root.close-mesh-grid(); } }
-                            Text { text: "x"; color: Theme.text-2; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: "x"; color: Theme.text-2; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         if root.mesh-applying : SpinnerArc {
                             x: parent.width - 68px; y: 2px;
@@ -4712,7 +4717,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: "Drag a screen into a cell, or select one below then click a cell. Adjacent cells cross into each other.";
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                         wrap: word-wrap;
                     }
                     Rectangle {
@@ -4735,7 +4740,7 @@ export component AppWindow inherits Window {
                             x: parent.width - 30px; y: parent.height / 2 - 10px;
                             text: "wrap";
                             color: Theme.accent;
-                            font-size: 10px;
+                            font-size: 11px;
                             font-weight: 700;
                         }
                         if root.grid-drag != "" || root.grid-pending != "" : Rectangle {
@@ -4767,7 +4772,7 @@ export component AppWindow inherits Window {
                                             y: 18px; width: 100%;
                                             text: "▰ ▰ ▱";
                                             color: #dbeafe;
-                                            font-size: 10px;
+                                            font-size: 11px;
                                             horizontal-alignment: center;
                                         }
                                     }
@@ -4778,7 +4783,7 @@ export component AppWindow inherits Window {
                                     y: 79px; width: 112px;
                                     text: node.name;
                                     color: Theme.text-2;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                     overflow: elide;
@@ -4802,7 +4807,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: root.grid-pending != "" ? "Now click a cell to place the selected computer" : "Computers (tap to select, or drag from the grid)";
                         color: Theme.faint;
-                        font-size: 14px;
+                        font-size: 15px;
                     }
                     Flickable {
                         height: 46px;
@@ -4817,7 +4822,7 @@ export component AppWindow inherits Window {
                                     border-width: 1px;
                                     border-color: root.grid-pending == node.fingerprint ? Theme.accent-strong : Theme.border;
                                     TouchArea { mouse-cursor: pointer; clicked => { root.grid-peer-tap(node.fingerprint); } }
-                                    Text { text: node.name; color: Theme.text-2; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    Text { text: node.name; color: Theme.text-2; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                 }
                             }
                             if root.grid-drag != "" : Rectangle {
@@ -4827,7 +4832,7 @@ export component AppWindow inherits Window {
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 TouchArea { mouse-cursor: pointer; clicked => { root.grid-remove(root.grid-drag); } }
-                                Text { text: "Unplace"; color: Theme.text-2; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: "Unplace"; color: Theme.text-2; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                     }
@@ -4850,7 +4855,7 @@ export component AppWindow inherits Window {
                     width: parent.width - 28px;
                     text: root.status-notice;
                     color: Theme.faint;
-                    font-size: 14px;
+                    font-size: 15px;
                     vertical-alignment: center;
                     overflow: elide;
                 }

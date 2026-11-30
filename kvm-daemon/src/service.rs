@@ -3611,6 +3611,53 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     let (mut config, mut router) = loop {
         let mut config = Config::load(&dir.join("config.json"))
             .with_context(|| format!("loading topology config from {}", dir.display()))?;
+        // Self-screen repair. A saved multi-node grid can outlive an
+        // identity change (or be copied from another machine): the slot
+        // marked `self_screen` then carries a PEER fingerprint and no slot
+        // represents this computer, so the local daemon has no left/right
+        // neighbour and every incoming crossing is refused. Make the self
+        // slot local again before the router is built.
+        if let Ok(me) =
+            Identity::load_or_create(&dir).map(|id| id.fingerprint_hex().to_ascii_lowercase())
+        {
+            let names: std::collections::HashMap<String, String> = PeerBook::load_or_create(&dir)
+                .map(|book| {
+                    book.peers
+                        .iter()
+                        .map(|peer| (peer.fingerprint_hex.to_ascii_lowercase(), peer.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(id) = config.layout.self_screen {
+                let own_name = config.device_name.clone();
+                if let Some(screen) = config.layout.screens.iter_mut().find(|s| s.id == id) {
+                    let stale = screen
+                        .peer_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| !fp.eq_ignore_ascii_case(&me));
+                    if stale {
+                        screen.peer_fingerprint = None;
+                        // Named handoffs are authoritative: a saved grid
+                        // naming screens by fingerprint prefix makes every
+                        // incoming handoff "unknown name" and keeps the
+                        // cursor local. Restore the real device name.
+                        screen.name = own_name;
+                        tracing::warn!(screen = ?id, "repaired stale self screen in saved arrangement");
+                    }
+                }
+            }
+            // Peer slots likewise: use the peer book's real name, never a
+            // fingerprint prefix, so a handoff addressed to that name lands.
+            for screen in config.layout.screens.iter_mut() {
+                if let Some(fp) = screen.peer_fingerprint.as_deref() {
+                    if let Some(name) = names.get(&fp.to_ascii_lowercase()) {
+                        if !name.trim().is_empty() && screen.name != *name {
+                            screen.name = name.clone();
+                        }
+                    }
+                }
+            }
+        }
         // Adopt the dims the last verified link heard from this peer (see
         // remember_peer_geometry) BEFORE the first crossing exists: config
         // fallback dims land entry insets, edge thresholds, and return
@@ -8890,6 +8937,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                 // Image polls copy megabytes per call: gated to ownership
                 // changes or a 2s cadence (see the loop), never per tick.
                 let mut last_image_poll: Option<std::time::Instant> = None;
+                let mut last_text_poll = std::time::Instant::now();
                 let mut first_pass = true;
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
                     while let Ok(change) = command_rx.try_recv() {
@@ -8935,23 +8983,29 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     // quantum. When the OS event watcher is active, skip
                     // polling X11/Win32 clipboard contents on timeouts so
                     // idle CPU and X11 selection traffic stay at zero.
+                    // The OS change feed is opportunistic. Sessions where
+                    // it never fires used to leave this loop parked forever
+                    // and no local copy ever reached a peer. Always keep a
+                    // short timed fallback; the platform handle dedups.
                     let notice = if first_pass {
                         first_pass = false;
                         false
                     } else {
-                        match &watcher {
-                            Some(watch) => {
-                                let notified = watch.wait_notice(Duration::from_millis(1000));
-                                if !notified {
-                                    continue;
-                                }
-                                true
-                            }
+                        let notified = match &watcher {
+                            Some(watch) => watch.wait_notice(Duration::from_millis(120)),
                             None => {
-                                std::thread::sleep(Duration::from_millis(500));
+                                std::thread::sleep(Duration::from_millis(120));
                                 false
                             }
+                        };
+                        let timed = last_text_poll.elapsed() >= Duration::from_millis(200);
+                        if !notified && !timed {
+                            continue;
                         }
+                        if timed {
+                            last_text_poll = std::time::Instant::now();
+                        }
+                        notified
                     };
                     match clipboard.poll_user_text(notice) {
                         Ok(Some(text)) => {

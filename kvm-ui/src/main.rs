@@ -7725,6 +7725,7 @@ fn spawn_clipboard_relay() {
                 .ok();
             let mut generation = 0u64;
             let mut last_image_poll = std::time::Instant::now();
+            let mut last_text_poll = std::time::Instant::now();
             let mut last_offer_error = String::new();
             loop {
                 // Apply peer pastes the take thread fetched, through THIS
@@ -7748,19 +7749,26 @@ fn spawn_clipboard_relay() {
                         )),
                     }
                 }
-                let notice = match &watcher {
-                    Some(watch) => {
-                        let notified = watch.wait_notice(std::time::Duration::from_millis(500));
-                        if !notified {
-                            continue;
-                        }
-                        true
-                    }
+                // X11/Win32 change notices are best effort: on some sessions
+                // the OS feed never fires, which used to make this loop
+                // `continue` forever and silently stop offering local copies
+                // (copy on Mint, nothing arrives on Windows). Always fall
+                // back to a short timed poll; the platform handle dedups.
+                let notified = match &watcher {
+                    Some(watch) => watch.wait_notice(std::time::Duration::from_millis(120)),
                     None => {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        std::thread::sleep(std::time::Duration::from_millis(120));
                         false
                     }
                 };
+                let timed = last_text_poll.elapsed() >= std::time::Duration::from_millis(200);
+                if !notified && !timed {
+                    continue;
+                }
+                if timed {
+                    last_text_poll = std::time::Instant::now();
+                }
+                let notice = notified;
                 if !CLIPBOARD_SYNC_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
                     continue;
                 }

@@ -106,6 +106,34 @@ impl Layout {
         {
             return Some(id);
         }
+        // Real arrangements often keep a visual gap between cells (the
+        // saved grid used columns 0/2/4). A strict x±1 lookup then finds
+        // no neighbour at all and EVERY crossing is refused — the user
+        // sees "Mint cannot enter Windows". Treat the nearest screen in
+        // that direction on the same row/column as the neighbour. Exact
+        // adjacency still wins above; this only heals gaps.
+        let along_x = |s: &Screen| match edge {
+            Edge::Left => s.x < mine.x,
+            Edge::Right => s.x > mine.x,
+            _ => false,
+        };
+        let along_y = |s: &Screen| match edge {
+            Edge::Top => s.y < mine.y,
+            Edge::Bottom => s.y > mine.y,
+            _ => false,
+        };
+        let nearest = self
+            .screens
+            .iter()
+            .filter(|s| match edge {
+                Edge::Left | Edge::Right => s.y == mine.y && along_x(s),
+                Edge::Top | Edge::Bottom => s.x == mine.x && along_y(s),
+            })
+            .min_by_key(|s| (s.x - mine.x).unsigned_abs() + (s.y - mine.y).unsigned_abs())
+            .map(|s| s.id);
+        if nearest.is_some() {
+            return nearest;
+        }
         // Multi-node wrap-around: with three or more machines the last
         // computer on a row re-enters the first computer's left edge (and
         // vice versa). Two-device links deliberately keep strict clamping —
