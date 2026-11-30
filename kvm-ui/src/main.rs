@@ -7774,6 +7774,12 @@ fn spawn_clipboard_relay() {
                 }
                 let mut offered = false;
                 if let Ok(Some(text)) = clipboard.poll_user_text(notice) {
+                    // An empty selection (clipboard owner died / X11
+                    // transient) is not a copy: offering it would blank the
+                    // peer's clipboard and look like a random paste failure.
+                    if text.is_empty() {
+                        continue;
+                    }
                     generation = generation.wrapping_add(1);
                     match offer_local_clipboard(ClipboardKind::Text, generation, &text, 0, 0) {
                         Ok(()) => {

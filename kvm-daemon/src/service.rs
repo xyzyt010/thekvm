@@ -9013,7 +9013,9 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     };
                     match clipboard.poll_user_text(notice) {
                         Ok(Some(text)) => {
-                            let _ = change_tx.send(ClipboardChanged::Text(text));
+                            if !text.is_empty() {
+                                let _ = change_tx.send(ClipboardChanged::Text(text));
+                            }
                         }
                         Ok(None) => {}
                         Err(error) => {

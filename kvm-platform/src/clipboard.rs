@@ -337,7 +337,10 @@ impl SystemClipboard {
             self.last_files_fingerprint = Some(fingerprint);
             return Ok(None);
         }
-        if self.last_files_fingerprint.as_ref() == Some(&fingerprint) {
+        // A genuine ownership change is a fresh copy even when the same
+        // paths were copied before (re-copy of the same file must reach the
+        // peer). Our own applied paste is swallowed above.
+        if self.last_files_fingerprint.as_ref() == Some(&fingerprint) && !ownership_changed {
             return Ok(None);
         }
         self.last_files_fingerprint = Some(fingerprint);
