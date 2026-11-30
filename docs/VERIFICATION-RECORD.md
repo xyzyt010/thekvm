@@ -519,3 +519,27 @@ still disabled in its Hello advertisement).
 - Remaining user-side checks: Android gestures on a physical device and
   phone→PC file transfer (needs the Android file picker / SAF, which is not
   implemented yet).
+
+### Pass 12-13 — UI refinement and final clipboard reversion fix (shipped)
+- Clipboard reversion root cause: the initial packet carried the last text
+  AND the last file list, and the file list was sent last. Every mouse
+  crossing after a text copy therefore re-applied a stale file list over
+  the newer text. The topology driver now tracks the current clipboard
+  flavor and sends only that one; the packet is skipped entirely when its
+  content is unchanged. Identical content is never re-offered (Windows
+  owner notices are unreliable), so no more 120 ms offer storms.
+  PROVED live: Windows text -> Mint, Mint text -> Windows, Windows files
+  -> Mint, then a text copy correctly replaced the files on Mint.
+- UI: PageScroll is a two-column layout (content viewport + dedicated
+  16px scrollbar gutter), so the track can never overlap or clip a card on
+  any screen. Scan button glyph is 18px and vertically centred. "This
+  computer · name · ip" captions are 15px; the duplicate "This computer"
+  row is removed from Computers; inline details text is 15/13/15px.
+- Screenshots: dist/win-v14-main.png, dist/win-v14-settings.png.
+- Shipped hashes (installed binaries and GitHub v0.9.99 match):
+  Windows zip `a25be93da47675089efc9d5994a8f53ba49bcc41175375f369479a7467d60775`,
+  Linux tar `71c7fdecb0e13a8c59764b8cac072283eee49e8a2d52eb4338ca566c2e880105`,
+  deb `5034c2d4c37f5d4b4f2d6bbb7e0caa85b66a51920b2d1d73833fd335ed73457e`,
+  APK `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b`.
+  Installed: Windows UI `11951bb5...`, daemon `1711edd8...`;
+  Mint UI `0ab7f903...`, daemon `3e398170...`.

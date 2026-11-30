@@ -18,9 +18,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `47a18c97b1ad1abd87e3ef1ff6bb67419e217ed216ca2564e18277845a8d33ce` |
-| TheKVM-Linux-x86_64.tar.gz | `acf342db5ac8a149e4a75aeeb3a84d3f82c5ae9e5dad5eb41338fb47a9d85809` |
-| thekvm_0.9.99_amd64.deb | `348797f5e3247929e3d108fc7cc7a793030aa42e359deffce9e3584ff4337d39` |
+| TheKVM-Windows-x86_64.zip | `a25be93da47675089efc9d5994a8f53ba49bcc41175375f369479a7467d60775` |
+| TheKVM-Linux-x86_64.tar.gz | `71c7fdecb0e13a8c59764b8cac072283eee49e8a2d52eb4338ca566c2e880105` |
+| thekvm_0.9.99_amd64.deb | `5034c2d4c37f5d4b4f2d6bbb7e0caa85b66a51920b2d1d73833fd335ed73457e` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
@@ -38,3 +38,26 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
   0/90/180/270 rotation.
 - Motion between machines folds 2 events per packet instead of 4, so the
   remote cursor glides instead of stepping.
+
+### Pass 12 (shipped)
+- Desktop UI: scrollbar pinned to the right window edge with a clear
+  gutter; one Scan control (arrow + text) that turns into the donut in
+  place while scanning; no grey "N allowed" count or stray spinner.
+- Computed details open per row (only the clicked computer expands).
+- Settings > Devices: "This computer · name · ip" caption, Computers shows
+  only live desktops, Android controllers appear below, and the saved book
+  is retitled "Allowed connections". Larger index numbers and a tighter
+  index/name gap on both lists.
+- Clipboard: fixed the remaining reversion. The initial packet used to
+  carry the last text AND the last file list (files sent last), so crossing
+  re-applied stale files over newer text. It now sends only the current
+  flavor, and skips entirely when unchanged. Identical content is never
+  re-offered.
+### Pass 13 (shipped)
+- Scrollbar now lives in its own 16px column BESIDE the content, so it
+  can never overlap or clip the right edge of any card, row or control on
+  any screen.
+- Scan button: 18px refresh glyph, vertically centred with the label.
+- "This computer · name · ip" captions are 15px; the duplicate "This
+  computer" row is removed from the Computers list; inline detail text is
+  raised to match the surrounding rows.
