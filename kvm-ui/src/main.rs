@@ -7780,20 +7780,74 @@ fn spawn_clipboard_relay() {
                     if text.is_empty() {
                         continue;
                     }
-                    generation = generation.wrapping_add(1);
-                    match offer_local_clipboard(ClipboardKind::Text, generation, &text, 0, 0) {
-                        Ok(()) => {
-                            offered = true;
-                            last_offer_error.clear();
+                    let uri_paths = uri_list_paths(&text);
+                    if !uri_paths.is_empty() {
+                        // File list published only as URI text: send the
+                        // actual bytes as files, not the URI string.
+                        let max_bytes = clipboard_max_bytes_for_relay();
+                        let total =
+                            kvm_platform::clipboard::file_list_total_bytes(&uri_paths);
+                        if total > max_bytes {
                             ui_log(&format!(
-                                "clipboard relay: offered local text ({} bytes)",
-                                text.len()
+                                "clipboard relay: file copy over limit ({} > {} bytes); notification raised",
+                                total, max_bytes
                             ));
+                            continue;
                         }
-                        Err(error) => {
-                            if error != last_offer_error {
-                                ui_log(&format!("clipboard relay: offer failed: {error}"));
-                                last_offer_error = error;
+                        if let Ok(files) = kvm_platform::clipboard::load_file_list(&uri_paths) {
+                            use base64::Engine as _;
+                            let entries: Vec<String> = files
+                                .iter()
+                                .map(|(name, bytes)| {
+                                    format!(
+                                        "{{\"name\":{},\"b64\":{}}}",
+                                        serde_json::to_string(name)
+                                            .unwrap_or_else(|_| "\"file\"".into()),
+                                        serde_json::to_string(
+                                            &base64::engine::general_purpose::STANDARD.encode(bytes)
+                                        )
+                                        .unwrap_or_else(|_| "\"\"".into())
+                                    )
+                                })
+                                .collect();
+                            let payload = format!("{{\"files\":[{}]}}", entries.join(","));
+                            generation = generation.wrapping_add(1);
+                            match offer_local_clipboard(
+                                ClipboardKind::Files,
+                                generation,
+                                &payload,
+                                0,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    offered = true;
+                                    last_offer_error.clear();
+                                    ui_log("clipboard relay: offered local files (uri-list)");
+                                }
+                                Err(error) => {
+                                    if error != last_offer_error {
+                                        ui_log(&format!("clipboard relay: offer failed: {error}"));
+                                        last_offer_error = error;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        generation = generation.wrapping_add(1);
+                        match offer_local_clipboard(ClipboardKind::Text, generation, &text, 0, 0) {
+                            Ok(()) => {
+                                offered = true;
+                                last_offer_error.clear();
+                                ui_log(&format!(
+                                    "clipboard relay: offered local text ({} bytes)",
+                                    text.len()
+                                ));
+                            }
+                            Err(error) => {
+                                if error != last_offer_error {
+                                    ui_log(&format!("clipboard relay: offer failed: {error}"));
+                                    last_offer_error = error;
+                                }
                             }
                         }
                     }
@@ -8039,6 +8093,40 @@ fn refresh_clipboard_enabled(reported: Option<bool>, last_check: &mut std::time:
             }
         }
     }
+}
+
+/// Some X11 clipboard owners (and synthetic copies) expose a file list
+/// only as `text/uri-list` and never answer a `text/uri-list` selection
+/// conversion. The text poll then sees the URI text but the file poll sees
+/// nothing, so no file ever reaches the peer. Decode it here as a fallback.
+fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
+    fn decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("file://")?;
+            let path = decode(rest);
+            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+        })
+        .collect()
 }
 
 /// Control-frame chunk size. Matches the daemon's clipboard chunks so an
