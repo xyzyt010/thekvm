@@ -25,17 +25,7 @@ pub struct SystemClipboard {
     /// CB-01: false until the first successful observation of either
     /// flavor. The first sighting is a baseline only, never emitted.
     observed_any: bool,
-    /// When identical bytes were last offered. A genuine re-copy is
-    /// allowed, but some shells/apps re-set the clipboard in a tight loop;
-    /// without this floor the relay re-offered the same text every poll and
-    /// flooded the control pipe, making real copies wait behind it.
-    last_text_emit: Option<std::time::Instant>,
-    last_files_emit: Option<std::time::Instant>,
 }
-
-/// Identical content may be re-offered after this long (a human re-copy),
-/// but not faster (a misbehaving clipboard writer).
-const SAME_CONTENT_COOLDOWN: Duration = Duration::from_millis(600);
 
 impl SystemClipboard {
     pub fn create() -> Result<Self, PlatformError> {
@@ -48,8 +38,6 @@ impl SystemClipboard {
             last_files_fingerprint: None,
             ignore_owner_events: 0,
             observed_any: false,
-            last_text_emit: None,
-            last_files_emit: None,
         })
     }
 
@@ -116,27 +104,18 @@ impl SystemClipboard {
             return Ok(None);
         }
         let same = self.last_text.as_deref() == Some(text.as_str());
-        // A genuine OS ownership change is a fresh user copy even when the
-        // bytes equal the previous paste. Suppressing it made re-copies of
-        // the same text/files silently vanish on the peer (the "copy works
-        // once, then not again" class). Our own applied paste is already
-        // swallowed by absorb_own_owner_event above, so this cannot echo.
+        // A genuine OS ownership change used to re-emit identical bytes so
+        // the same text could be re-copied. On Windows that signal is not
+        // reliable (apps and clipboard managers re-stamp unchanged content),
+        // and each re-offer overwrote newer remote content and flooded the
+        // control pipe. Different content always goes through; identical
+        // bytes never do.
+        let _ = ownership_changed;
         if same {
-            // Identical bytes are re-offered only for a genuine ownership
-            // change, and never faster than the cooldown. Some writers
-            // re-set the clipboard in a tight loop; without the floor this
-            // emitted the same text every poll and flooded the control pipe.
-            if !ownership_changed
-                || self
-                    .last_text_emit
-                    .is_some_and(|at| at.elapsed() < SAME_CONTENT_COOLDOWN)
-            {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         self.last_text = Some(text.clone());
         self.last_image_hash = None;
-        self.last_text_emit = Some(std::time::Instant::now());
         Ok(Some(text))
     }
 
@@ -242,7 +221,6 @@ impl SystemClipboard {
         self.observed_any = true;
         // Start the identical-content cooldown: a stray owner notice right
         // after our own write must not re-offer the peer's own paste.
-        self.last_text_emit = Some(std::time::Instant::now());
         self.ignore_owner_events = 1;
         let mut last_err = None;
         for attempt in 0..4 {
@@ -375,21 +353,13 @@ impl SystemClipboard {
             self.last_files_fingerprint = Some(fingerprint);
             return Ok(None);
         }
-        // A genuine ownership change is a fresh copy even when the same
-        // paths were copied before (re-copy of the same file must reach the
-        // peer). Our own applied paste is swallowed above. Collapse a writer
-        // that re-sets the same list in a loop.
+        // Identical file lists are never re-offered (same owner-notice
+        // unreliability as text). A changed list always goes through.
+        let _ = ownership_changed;
         if self.last_files_fingerprint.as_ref() == Some(&fingerprint) {
-            if !ownership_changed
-                || self
-                    .last_files_emit
-                    .is_some_and(|at| at.elapsed() < SAME_CONTENT_COOLDOWN)
-            {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         self.last_files_fingerprint = Some(fingerprint);
-        self.last_files_emit = Some(std::time::Instant::now());
         Ok(Some(paths))
     }
 
@@ -402,7 +372,6 @@ impl SystemClipboard {
         }
         self.last_files_fingerprint = Some(files_fingerprint(paths));
         self.observed_any = true;
-        self.last_files_emit = Some(std::time::Instant::now());
         self.ignore_owner_events = 1;
         set_file_list_os(paths)
     }

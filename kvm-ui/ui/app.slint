@@ -335,7 +335,7 @@ component PageScroll inherits Rectangle {
     flick := Flickable {
         // Keep a clear right-hand gutter for the scrollbar: content no
         // longer runs underneath it, and the track hugs the window edge.
-        width: parent.width - 20px;
+        width: parent.width - 28px;
         height: parent.height;
         interactive: false;
         viewport-width: self.width;
@@ -350,9 +350,9 @@ component PageScroll inherits Rectangle {
         }
     }
     if root.max-scroll > 0px : track := Rectangle {
-        // 8px lane with a 6px thumb, pinned to the right window edge with
-        // a clear 10px gutter from the content. Always visible while the
-        // page overflows.
+        // 8px lane with a 6px thumb, pinned flush to the right window edge
+        // with an 18px gutter from the content. Always visible while the
+        // page overflows, so it never overlaps a row or a card.
         x: parent.width - 10px;
         y: 2px;
         width: 8px;
@@ -680,6 +680,61 @@ component RescanButton inherits Rectangle {
         y: 4px;
         diameter: 18px;
         tick: root.tick;
+    }
+}
+
+// One scan control for every page: the refresh arrow plus the word
+// "Scan". While a scan runs the whole glyph is replaced IN PLACE by the
+// donut, then the arrow returns — there is no second spinner elsewhere.
+component ScanButton inherits Rectangle {
+    in property <bool> scanning: false;
+    in property <bool> enabled: true;
+    in property <int> tick: 0;
+    callback clicked();
+    width: 86px;
+    height: 32px;
+    border-radius: 8px;
+    background: hit.has-hover && enabled && !scanning ? Theme.hover : Theme.bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    opacity: enabled ? 1 : 0.6;
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled && !root.scanning) { root.clicked(); } }
+    }
+    accessible-role: button;
+    accessible-label: scanning ? "Scanning for nearby devices" : "Scan for nearby devices";
+    accessible-action-default => { if (root.enabled && !root.scanning) { root.clicked(); } }
+    if scanning : SpinnerArc {
+        x: (parent.width - 18px) / 2;
+        y: 7px;
+        diameter: 18px;
+        tick: root.tick;
+    }
+    if !scanning : HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            Path {
+                x: 0px;
+                y: 0px;
+                width: 15px;
+                height: 15px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: Theme.text-2;
+                commands: "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-8 8s3.57 8 8 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z";
+            }
+        }
+        Text {
+            text: "Scan";
+            color: Theme.text-2;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -2092,6 +2147,9 @@ export component AppWindow inherits Window {
     // Expanded per-computer detail card on the Devices tab; peers only
     // fill in their address/fingerprint once the daemon reports them.
     in-out property <bool> details-expanded: false;
+    // Which row's inline details panel is open ("" = none). Keying by
+    // fingerprint makes the panel per-computer instead of one global card.
+    in-out property <string> details-open: "";
     // Two-view navigation: "main" (Connect) and "settings", which
     // itself holds the Devices and General sections. One Settings
     // entry on the main view; one straight back arrow returns.
@@ -2395,7 +2453,7 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle { horizontal-stretch: 1; }
-                                RescanButton {
+                                ScanButton {
                                     scanning: root.discovery-scanning;
                                     tick: root.spinner-tick;
                                     clicked => { discover-lan(); }
@@ -2536,6 +2594,13 @@ export component AppWindow inherits Window {
                     // only until the link is verified.
                     Text {
                         vertical-stretch: 0;
+                        text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
+                        color: Theme.faint;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                    Text {
+                        vertical-stretch: 0;
                         text: "Computers";
                         color: Theme.text;
                         font-size: 17px;
@@ -2546,7 +2611,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
-                        spacing: 8px;
+                        spacing: 4px;
                         // CON-02 + user request: dot flush left at the
                         // gutter, then the one-based computer index in a
                         // fixed column, then the label. Both rows share
@@ -2555,7 +2620,7 @@ export component AppWindow inherits Window {
                         // No duplicated grey name/value filler (CON-04).
                         alignment: start;
                         Rectangle {
-                            width: 24px;
+                            width: 20px;
                             height: 40px;
                             Rectangle {
                                 x: 0px;
@@ -2567,11 +2632,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            width: 22px;
+                            width: 28px;
                             height: parent.height;
                             text: "1.";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 18px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -2603,10 +2668,10 @@ export component AppWindow inherits Window {
                     for peer in root.connected-peers : HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
-                        spacing: 8px;
+                        spacing: 4px;
                         alignment: start;
                         Rectangle {
-                            width: 24px;
+                            width: 20px;
                             height: 40px;
                             Rectangle {
                                 x: 0px;
@@ -2618,11 +2683,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            width: 22px;
+                            width: 28px;
                             height: parent.height;
                             text: peer.number + ".";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 18px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -2651,10 +2716,10 @@ export component AppWindow inherits Window {
                     if session-verified && root.trusted-peers.length == 0 : HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
-                        spacing: 8px;
+                        spacing: 4px;
                         alignment: start;
                         Rectangle {
-                            width: 24px;
+                            width: 20px;
                             height: 40px;
                             Rectangle {
                                 x: 0px;
@@ -2666,11 +2731,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            width: 22px;
+                            width: 28px;
                             height: parent.height;
                             text: "2.";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 18px;
                             font-weight: 700;
                             horizontal-alignment: left;
                             vertical-alignment: center;
@@ -3059,17 +3124,20 @@ export component AppWindow inherits Window {
                     padding: 12px;
                     spacing: 12px;
 
-                    // Computers header: one 36px line — title, count, a
-                    // FIXED spinner slot (reserved whether or not a scan
-                    // is running, so nothing floats or shifts), then the
-                    // actions. Everything shares the title's centre line.
+                    // This computer line, then live computers only. Saved pairings
+                    // stay below under "Allowed connections" so rename /
+                    // inspect / remove still have a home.
+                    Text {
+                        vertical-stretch: 0;
+                        text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
+                        color: Theme.faint;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
                     HorizontalLayout {
                         vertical-stretch: 0;
                         height: 36px;
                         spacing: 8px;
-                        // No alignment: start here — it packs the row
-                        // left and defeats the stretch spacer, stranding
-                        // Scan/+ mid-row instead of at the right edge.
                         Text {
                             text: "Computers";
                             color: Theme.text;
@@ -3077,32 +3145,130 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: root.trusted-peers.length == 0 ? "" : root.trusted-peers.length + " allowed";
-                            color: Theme.faint;
-                            font-size: 15px;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            width: 18px;
-                            height: 36px;
-                            if root.discovery-scanning : SpinnerArc {
-                                x: 0px;
-                                y: 9px;
-                                diameter: 18px;
-                                tick: root.spinner-tick;
-                            }
-                        }
                         Rectangle { horizontal-stretch: 1; }
-                        KvmButton {
-                            text: "Scan";
-                            enabled: !root.discovery-scanning;
+                        ScanButton {
+                            scanning: root.discovery-scanning;
+                            tick: root.spinner-tick;
                             clicked => { discover-lan(); }
                         }
                         IconButton {
                             glyph: "+";
                             clicked => { open-discovery(); }
                         }
+                    }
+                    for peer in root.connected-peers : HorizontalLayout {
+                        vertical-stretch: 0;
+                        height: 40px;
+                        spacing: 4px;
+                        alignment: start;
+                        Rectangle {
+                            width: 20px;
+                            height: 40px;
+                            Rectangle {
+                                x: 0px;
+                                y: 15px;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: #22c55e;
+                            }
+                        }
+                        Text {
+                            width: 28px;
+                            height: parent.height;
+                            text: peer.number + ".";
+                            color: Theme.muted;
+                            font-size: 20px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            height: parent.height;
+                            text: peer.name == "" ? "Unnamed computer" : peer.name;
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            height: parent.height;
+                            text: peer.address;
+                            color: Theme.faint;
+                            font-size: 14px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.connected-peers.length == 0 : Text {
+                        vertical-stretch: 0;
+                        text: "No computers connected.";
+                        color: Theme.faint;
+                        font-size: 13px;
+                    }
+                    if root.android-live-count > 0 : VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 4px;
+                        Text {
+                            vertical-stretch: 0;
+                            text: "Android controllers";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: left;
+                        }
+                        for name in root.connected-androids : HorizontalLayout {
+                            vertical-stretch: 0;
+                            height: 30px;
+                            spacing: 4px;
+                            alignment: start;
+                            Rectangle {
+                                width: 20px;
+                                height: 30px;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 10px;
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: #facc15;
+                                }
+                            }
+                            Text {
+                                height: parent.height;
+                                text: name;
+                                color: Theme.text-2;
+                                font-size: 14px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                height: parent.height;
+                                text: "Android controller";
+                                color: Theme.faint;
+                                font-size: 13px;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        height: 30px;
+                        spacing: 8px;
+                        Text {
+                            text: "Allowed connections";
+                            color: Theme.text-2;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     // SET-02/03/04/06: fixed anatomy, left to right —
                     // index; name; 1px VERTICAL separator; IP; flexible
@@ -3131,7 +3297,7 @@ export component AppWindow inherits Window {
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
                             padding-right: 2px;
-                            spacing: 6px;
+                            spacing: 4px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
                             // to the right edge. No alignment: start — it
@@ -3141,15 +3307,15 @@ export component AppWindow inherits Window {
                             // starts at the box edge; numbers renumber
                             // automatically after a delete.
                             Text {
-                                width: 32px;
+                                width: 28px;
                                 height: parent.height;
                                 text: (i + 1) + ".";
-                                // SET-03: same 15px type level as the
+                                // SET-03: same type level as the
                                 // name/IP, bold, left-aligned in its own
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 16px;
+                                font-size: 20px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3258,7 +3424,7 @@ export component AppWindow inherits Window {
                                             RowMenuAction {
                                                 label: "View details";
                                                 fg: Theme.text;
-                                                acted => { over-popup.close(); root.peer-view-details(peer.fingerprint); }
+                                                acted => { over-popup.close(); root.details-open = root.details-open == peer.fingerprint ? "" : peer.fingerprint; }
                                                 escape-closed => { over-popup.close(); }
                                             }
                                             RowMenuAction {
@@ -3300,6 +3466,39 @@ export component AppWindow inherits Window {
                             // Shift-Tab cycle between Cancel and Delete
                             // only (focus trap); Escape cancels; closing
                             // returns focus to this row's 3-dot button.
+                            // Per-row details: only the computer whose
+                            // fingerprint is open expands; every other row
+                            // stays closed.
+                            if root.details-open == peer.fingerprint : Rectangle {
+                                vertical-stretch: 0;
+                                background: Theme.surface-2;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Text {
+                                        text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
+                                        color: Theme.text-2;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: "Trust · Allowed";
+                                        color: Theme.faint;
+                                        font-size: 13px;
+                                    }
+                                }
+                            }
                             if root.pending-delete == peer.fingerprint : trap := FocusScope {
                                 focus_on_tab_navigation: false;
                                 capture_key_pressed(event) => {
@@ -3506,56 +3705,8 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    // Expanded per-computer detail, collapsible inline.
-                    if root.details-expanded : Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.surface;
-                        border-radius: 10px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
-                            HorizontalLayout {
-                                height: 36px;
-                                spacing: 8px;
-                                alignment: start;
-                                Text {
-                                    text: "Computer details";
-                                    color: Theme.text;
-                                    font-size: 17px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                CloseButton {
-                                    clicked => { root.details-expanded = false; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 14px;
-                                VerticalLayout {
-                                    spacing: 3px;
-                                    Text { text: "THIS COMPUTER"; color: #6ee7b7; font-size: 13px; font-weight: 800; letter-spacing: 1.3px; }
-                                    Text { text: root.device-name == "" ? "Unknown" : root.device-name; color: Theme.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
-                                    Text { text: "LAN · " + (root.local-address == "" ? "…" : root.local-address); color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                    Text { text: "Fingerprint · " + root.fingerprint; color: Theme.muted; font-size: 13px; wrap: word-wrap; letter-spacing: 0.5px; }
-                                    Text { text: "Role · " + root.role-text; color: Theme.faint; font-size: 15px; }
-                                }
-                                Rectangle { width: 1px; background: Theme.border; vertical-stretch: 1; }
-                                VerticalLayout {
-                                    spacing: 3px;
-                                    Text { text: "LINKED COMPUTER"; color: #5eead4; font-size: 13px; font-weight: 800; letter-spacing: 1.3px; }
-                                    Text { text: root.linked-peer-name == "" ? "Not paired yet" : root.linked-peer-name; color: Theme.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
-                                    Text { text: "Address · " + (root.details-peer-address == "" ? "unknown" : root.details-peer-address); color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                    Text { text: "Fingerprint · " + (root.details-peer-fingerprint == "" ? "unknown" : root.details-peer-fingerprint); color: Theme.muted; font-size: 13px; wrap: word-wrap; letter-spacing: 0.5px; }
-                                    Text { text: "Link · " + (session-verified ? "Live" : (link-connecting || session-active ? "Connecting" : "Idle")); color: Theme.faint; font-size: 15px; }
-                                    Text { text: "Trust · Allowed"; color: Theme.faint; font-size: 15px; }
-                                    Text { text: "Capabilities · Control, Clipboard"; color: Theme.faint; font-size: 15px; }
-                                }
-                            }
-                        }
-                    }
+                    // Per-computer details are inline in each row now (keyed
+                    // by fingerprint), so no global card opens for every device.
                     // Nearby devices + the single Connect/Disconnect button
                     // live on the Connect tab. This tab stays arrangement
                     // only, so there is exactly one action button in
@@ -3977,18 +4128,13 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
 
-                    // Allowed connections (same block as Settings > Devices >
-                    // Computers, second home so it is reachable from
-                    // General too): one 36px line — title, count, a
-                    // FIXED spinner slot (reserved whether or not a scan
-                    // is running, so nothing floats or shifts), then the
-                    // actions. Everything shares the title's centre line.
+                    // Allowed connections (also reachable from General): one
+                    // 36px line — title, scan, add. The scan control turns
+                    // into the donut in place while a scan runs.
                     HorizontalLayout {
                         vertical-stretch: 0;
                         height: 36px;
                         spacing: 8px;
-                        // No alignment: start (see Devices header): the
-                        // spacer must push Scan/+ to the right edge.
                         Text {
                             text: "Allowed connections";
                             color: Theme.text;
@@ -3996,26 +4142,10 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: root.trusted-peers.length == 0 ? "" : root.trusted-peers.length + " allowed";
-                            color: Theme.faint;
-                            font-size: 15px;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            width: 18px;
-                            height: 36px;
-                            if root.discovery-scanning : SpinnerArc {
-                                x: 0px;
-                                y: 9px;
-                                diameter: 18px;
-                                tick: root.spinner-tick;
-                            }
-                        }
                         Rectangle { horizontal-stretch: 1; }
-                        KvmButton {
-                            text: "Scan";
-                            enabled: !root.discovery-scanning;
+                        ScanButton {
+                            scanning: root.discovery-scanning;
+                            tick: root.spinner-tick;
                             clicked => { discover-lan(); }
                         }
                         IconButton {
@@ -4050,7 +4180,7 @@ export component AppWindow inherits Window {
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
                             padding-right: 2px;
-                            spacing: 6px;
+                            spacing: 4px;
                             // Content hugs the left gutter (index starts
                             // at the box edge); the spacer pushes the 3-dot
                             // to the right edge. No alignment: start — it
@@ -4060,15 +4190,15 @@ export component AppWindow inherits Window {
                             // starts at the box edge; numbers renumber
                             // automatically after a delete.
                             Text {
-                                width: 32px;
+                                width: 28px;
                                 height: parent.height;
                                 text: (i + 1) + ".";
-                                // SET-03: same 15px type level as the
+                                // SET-03: same type level as the
                                 // name/IP, bold, left-aligned in its own
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 16px;
+                                font-size: 20px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -4177,7 +4307,7 @@ export component AppWindow inherits Window {
                                             RowMenuAction {
                                                 label: "View details";
                                                 fg: Theme.text;
-                                                acted => { over-popup-g.close(); root.peer-view-details(peer.fingerprint); }
+                                                acted => { over-popup-g.close(); root.details-open = root.details-open == peer.fingerprint ? "" : peer.fingerprint; }
                                                 escape-closed => { over-popup-g.close(); }
                                             }
                                             RowMenuAction {
@@ -4219,6 +4349,36 @@ export component AppWindow inherits Window {
                             // Shift-Tab cycle between Cancel and Delete
                             // only (focus trap); Escape cancels; closing
                             // returns focus to this row's 3-dot button.
+                            if root.details-open == peer.fingerprint : Rectangle {
+                                vertical-stretch: 0;
+                                background: Theme.surface-2;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    Text {
+                                        text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
+                                        color: Theme.text-2;
+                                        font-size: 14px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        letter-spacing: 0.5px;
+                                    }
+                                    Text {
+                                        text: "Trust · Allowed";
+                                        color: Theme.faint;
+                                        font-size: 13px;
+                                    }
+                                }
+                            }
                             if root.pending-delete == peer.fingerprint : trap-g := FocusScope {
                                 focus_on_tab_navigation: false;
                                 capture_key_pressed(event) => {

@@ -9577,12 +9577,44 @@ fn split_base64_chunks(encoded: &str) -> Vec<&str> {
 /// (copy-then-cross: the copy happened while nobody was driven).
 /// Text first, then image, so the final OS state on the peer matches
 /// the final local state. Over-cap pastes stay local, never half-sent.
+/// Signature of the last `ClipboardInitial` actually sent. Every handoff
+/// used to re-send the current clipboard with a fresh revision, so the
+/// peer re-applied stale text/files every time the mouse crossed (and
+/// overwrote anything newer it had). Send only when the content changed.
+static LAST_INITIAL_CLIPBOARD_SIG: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn clipboard_initial_signature(initial: &ClipboardInitial) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    initial.text.hash(&mut hasher);
+    if let Some(image) = initial.image.as_ref() {
+        image.png_base64.hash(&mut hasher);
+        image.width.hash(&mut hasher);
+        image.height.hash(&mut hasher);
+    }
+    if let Some(files) = initial.files.as_ref() {
+        for (name, bytes) in files {
+            name.hash(&mut hasher);
+            bytes.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 async fn send_initial_clipboard(
     send: &mut quinn::SendStream,
     initial: &ClipboardInitial,
     clipboard_revision: &mut u64,
     clipboard_max_bytes: u64,
 ) -> Result<()> {
+    let signature = clipboard_initial_signature(initial);
+    if signature == LAST_INITIAL_CLIPBOARD_SIG.load(std::sync::atomic::Ordering::Relaxed) {
+        // Copy-then-cross with unchanged content: the peer already has
+        // this exact state. Re-stamping it overwrote newer remote
+        // clipboard content on every mouse crossing.
+        return Ok(());
+    }
     if let Some(text) = initial.text.as_ref() {
         if (text.len() as u64) <= clipboard_max_bytes {
             *clipboard_revision = next_clipboard_version(*clipboard_revision);
@@ -9614,6 +9646,7 @@ async fn send_initial_clipboard(
             tracing::debug!(bytes = total, "skipping oversized initial clipboard files");
         }
     }
+    LAST_INITIAL_CLIPBOARD_SIG.store(signature, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
