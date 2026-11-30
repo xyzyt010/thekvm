@@ -3631,18 +3631,22 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
             if let Some(id) = config.layout.self_screen {
                 let own_name = config.device_name.clone();
                 if let Some(screen) = config.layout.screens.iter_mut().find(|s| s.id == id) {
-                    let stale = screen
-                        .peer_fingerprint
-                        .as_deref()
-                        .is_some_and(|fp| !fp.eq_ignore_ascii_case(&me));
-                    if stale {
+                    // The self slot must have NO peer fingerprint and the
+                    // real device name. A saved multi-node grid often has
+                    // both wrong (name = fingerprint prefix of the local
+                    // identity): a handoff naming this computer by its
+                    // device name is then "unknown screen" and the cursor
+                    // stays on Mint. Repair on either symptom.
+                    let fp_wrong = screen.peer_fingerprint.is_some();
+                    let name_wrong = screen.name != own_name;
+                    if fp_wrong || name_wrong {
                         screen.peer_fingerprint = None;
-                        // Named handoffs are authoritative: a saved grid
-                        // naming screens by fingerprint prefix makes every
-                        // incoming handoff "unknown name" and keeps the
-                        // cursor local. Restore the real device name.
                         screen.name = own_name;
-                        tracing::warn!(screen = ?id, "repaired stale self screen in saved arrangement");
+                        tracing::warn!(
+                            screen = ?id,
+                            fingerprint = %me,
+                            "repaired self screen identity in saved arrangement"
+                        );
                     }
                 }
             }
