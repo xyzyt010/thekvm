@@ -3905,6 +3905,17 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     // Last observed local file copy (CB-04): sent as the initial file
     // paste when the next episode opens (copy-then-cross).
     let mut latest_files: Option<Vec<(String, Vec<u8>)>> = queued_files;
+    // Which clipboard flavor is CURRENT (0 text, 1 image, 2 files). Only
+    // this one rides the initial paste; sending text plus a stale file list
+    // made the peer apply the files last and lose the newer text on every
+    // crossing.
+    let mut latest_flavor: u8 = if latest_clipboard.is_some() {
+        0
+    } else if latest_files.is_some() {
+        2
+    } else {
+        0
+    };
     let clipboard_max_bytes = config.clipboard_max_bytes() as u64;
     // Open chunked-paste assembly for this link (see ClipboardAssembly):
     // at most one transfer buffers at a time, bounded by the cap above.
@@ -4161,9 +4172,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                     snapshot.state.clone(),
                                     first_event,
                                     ClipboardInitial {
-                                        text: latest_clipboard.clone(),
-                                        image: latest_image.clone(),
-                                        files: latest_files.clone(),
+                                        text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
+                                        image: if latest_flavor == 1 { latest_image.clone() } else { None },
+                                        files: if latest_flavor == 2 { latest_files.clone() } else { None },
                                     },
                                     &mut clipboard_revision,
                                     config.clipboard_max_bytes() as u64,
@@ -4198,9 +4209,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 local_geometry,
                                 clipboard_enabled,
                                 initial_clipboard: ClipboardInitial {
-                                    text: latest_clipboard.clone(),
-                                    image: latest_image.clone(),
-                                    files: latest_files.clone(),
+                                    text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
+                                    image: if latest_flavor == 1 { latest_image.clone() } else { None },
+                                    files: if latest_flavor == 2 { latest_files.clone() } else { None },
                                 },
                                 sequence: &mut sequence,
                                 clipboard_revision: &mut clipboard_revision,
@@ -4643,9 +4654,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     local_geometry,
                     clipboard_enabled,
                     initial_clipboard: ClipboardInitial {
-                        text: latest_clipboard.clone(),
-                        image: latest_image.clone(),
-                        files: latest_files.clone(),
+                        text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
+                        image: if latest_flavor == 1 { latest_image.clone() } else { None },
+                        files: if latest_flavor == 2 { latest_files.clone() } else { None },
                     },
                     clipboard_revision: &mut clipboard_revision,
                     clipboard_max_bytes: config.clipboard_max_bytes() as u64,
@@ -4801,9 +4812,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     local_geometry,
                     clipboard_enabled,
                     initial_clipboard: ClipboardInitial {
-                        text: latest_clipboard.clone(),
-                        image: latest_image.clone(),
-                        files: latest_files.clone(),
+                        text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
+                        image: if latest_flavor == 1 { latest_image.clone() } else { None },
+                        files: if latest_flavor == 2 { latest_files.clone() } else { None },
                     },
                     clipboard_revision: &mut clipboard_revision,
                     clipboard_max_bytes: config.clipboard_max_bytes() as u64,
@@ -4836,13 +4847,22 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     // sends text first, then image, then files.
                     match &change {
                         ClipboardChanged::Text(text) => {
+                            latest_flavor = 0;
                             latest_clipboard = Some(text.clone());
+                            latest_image = None;
+                            latest_files = None;
                         }
                         ClipboardChanged::Image(paste) => {
+                            latest_flavor = 1;
                             latest_image = Some(paste.clone());
+                            latest_clipboard = None;
+                            latest_files = None;
                         }
                         ClipboardChanged::Files(files) => {
+                            latest_flavor = 2;
                             latest_files = Some(files.clone());
+                            latest_clipboard = None;
+                            latest_image = None;
                         }
                         ClipboardChanged::FilesOverLimit {
                             total_bytes,
