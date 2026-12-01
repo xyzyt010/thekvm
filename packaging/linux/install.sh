@@ -166,7 +166,16 @@ install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0770 "$DATA_DIR"
 # existing operator-managed configuration on reinstall; an explicit
 # configure command can still select receiver-only or controller-only.
 if [ ! -e "$DATA_DIR/config.json" ]; then
-    THEKVM_DATA_DIR="$DATA_DIR" "$PREFIX/bin/kvm-daemon" configure --mode bidirectional
+    # Both lock-screen opt-ins together. A receiver should be drivable from
+    # the peer while its own screen is locked, and should be able to drive
+    # the peer from its own lock screen: the daemon's inbound admission
+    # requires allow_prelogin_auto_connect AND allow_lock_screen_control
+    # (see prelogin_inbound_allowed), so setting only one of them yields
+    # the one-way trap this product exists to avoid.
+    THEKVM_DATA_DIR="$DATA_DIR" "$PREFIX/bin/kvm-daemon" configure \
+        --mode bidirectional \
+        --allow-lock-screen-control \
+        --allow-prelogin-auto-connect
     chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR/config.json"
 fi
 

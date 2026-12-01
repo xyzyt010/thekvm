@@ -69,10 +69,17 @@ $configureArguments = @("configure", "--mode", $effectiveMode)
 if (-not [string]::IsNullOrWhiteSpace($DeviceName)) {
     $configureArguments += @("--device-name", $DeviceName)
 }
+# Both lock-screen opt-ins move together. Selecting only one of them creates
+# the one-way trap this product exists to avoid: `allow_prelogin_auto_connect`
+# alone lets the service dial out at the boot greeter, but the daemon's inbound
+# admission ALSO requires `allow_lock_screen_control`, so the peer's dial is
+# refused and control can never come back to this machine.
 if ($EnableLockScreenControl) {
     $configureArguments += "--allow-lock-screen-control"
+    $configureArguments += "--allow-prelogin-auto-connect"
 } else {
     $configureArguments += "--disable-lock-screen-control"
+    $configureArguments += "--disable-prelogin-auto-connect"
 }
 if (-not [string]::IsNullOrWhiteSpace($PeerAddress)) {
     $configureArguments += @("--auto-connect", $PeerAddress)
