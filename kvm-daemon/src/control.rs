@@ -593,6 +593,7 @@ async fn handle_connection<S>(
     started: Arc<Instant>,
     revoked_peers: tokio::sync::broadcast::Sender<String>,
     pairing_approvals: PairingApprovals,
+    instance_lease: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -612,6 +613,16 @@ where
     let Some(request) = request else {
         return Ok(());
     };
+    // Presence and link leases legitimately hold their pipe instance for
+    // the whole life of the app or of a supervised link child, so the
+    // instance watchdog (see `watch_control_handler`) never reaps them.
+    // Everything else must answer inside the hard limit below.
+    if matches!(
+        request,
+        ControlRequest::PresenceLease | ControlRequest::LinkLease { .. }
+    ) {
+        instance_lease.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Presence fallback for apps that predate the presence lease: they
     // poll the device lists every second, and that poll is valid evidence
     // an app is running on this machine (see service::note_ui_contact).
@@ -1632,6 +1643,7 @@ mod tests {
         let peers = Arc::new(RwLock::new(peer_book));
         let (revoked_tx, mut revoked_rx) = tokio::sync::broadcast::channel(4);
         let (mut client, server) = tokio::io::duplex(4096);
+        let instance_lease = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_task = tokio::spawn(handle_connection(
             server,
             data_dir.clone(),
@@ -1642,6 +1654,7 @@ mod tests {
             Arc::new(Instant::now()),
             revoked_tx,
             PairingApprovals::default(),
+            instance_lease.clone(),
         ));
 
         write_request(
@@ -1872,11 +1885,22 @@ async fn run_unix_server(
                 let revoked_peers = revoked_peers.clone();
                 let pairing_approvals = pairing_approvals.clone();
                 let data_dir = data_dir.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, data_dir, config, peers, active_sessions, fingerprint, started, revoked_peers, pairing_approvals).await {
-                        tracing::debug!(%error, "local control connection closed");
-                    }
-                });
+                let instance_lease = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                tokio::spawn(watch_control_handler(
+                    tokio::spawn(handle_connection(
+                        stream,
+                        data_dir,
+                        config,
+                        peers,
+                        active_sessions,
+                        fingerprint,
+                        started,
+                        revoked_peers,
+                        pairing_approvals,
+                        instance_lease.clone(),
+                    )),
+                    instance_lease,
+                ));
             }
         }
     }
@@ -1898,12 +1922,14 @@ async fn run_windows_server(
 ) -> Result<()> {
     let pipe = kvm_protocol::control::windows_control_pipe();
     tracing::info!(pipe = %pipe, "local daemon control ready");
-    // Four independent waiting instances. A single instance leaves the
-    // client with ERROR_PIPE_BUSY (os error 231) whenever a clipboard
-    // long-poll holds it — and a dropped Disconnect request is a link that
-    // will not hang up. The OS cap stays 64; four workers are enough to
-    // absorb poll bursts without idle waste.
-    const WORKERS: usize = 4;
+    // Waiting instances. A single instance leaves the client with
+    // ERROR_PIPE_BUSY (os error 231) whenever a clipboard long-poll holds
+    // it — and a dropped Disconnect request is a link that will not hang
+    // up. The OS cap is 64; the concurrent clients are the app's presence
+    // lease, one lease per supervised link child, the clipboard long-poll,
+    // the poll thread and ad-hoc CLI queries. Eight leaves real headroom
+    // so no single wedged handler can starve the endpoint.
+    const WORKERS: usize = 8;
     // Supervisor: every worker is immortal (it retries its own failures),
     // and a worker that somehow still exits is respawned here. A control
     // endpoint that quietly disappears makes the UI spawn a second daemon
@@ -1936,6 +1962,40 @@ async fn run_windows_server(
         tokio::select! {
             _ = crate::service::shutdown_notifier().notified() => return Ok(()),
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+    }
+}
+
+/// Hard ceiling for one non-lease control exchange. A handler that exceeds
+/// it is aborted so its named-pipe instance is released instead of being
+/// pinned for the daemon's whole life: with only four instances a single
+/// wedged handler eventually silenced the entire control endpoint, and the
+/// UI could only recover it by restarting the service.
+const CONTROL_HANDLER_LIMIT: Duration = Duration::from_secs(60);
+
+/// Keep the control instance pool from draining. Leases (`instance_lease`)
+/// live as long as the app or the supervised link child does and are never
+/// reaped; every other handler must finish inside
+/// [`CONTROL_HANDLER_LIMIT`], and a straggler is aborted so its instance
+/// goes back to the pool.
+async fn watch_control_handler(
+    mut task: tokio::task::JoinHandle<Result<()>>,
+    instance_lease: Arc<std::sync::atomic::AtomicBool>,
+) {
+    tokio::select! {
+        result = &mut task => {
+            let _ = result;
+        }
+        _ = tokio::time::sleep(CONTROL_HANDLER_LIMIT) => {
+            if instance_lease.load(std::sync::atomic::Ordering::Relaxed) {
+                // A presence or link lease: legitimately long-lived.
+                return;
+            }
+            task.abort();
+            tracing::warn!(
+                limit_secs = CONTROL_HANDLER_LIMIT.as_secs(),
+                "aborted a wedged control handler; its pipe instance is released"
+            );
         }
     }
 }
@@ -2003,11 +2063,22 @@ async fn windows_accept_worker(
                 let started = started.clone();
                 let revoked_peers = revoked_peers.clone();
                 let pairing_approvals = pairing_approvals.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_connection(server, data_dir, config, peers, active_sessions, fingerprint, started, revoked_peers, pairing_approvals).await {
-                        tracing::debug!(%error, "local control connection closed");
-                    }
-                });
+                let instance_lease = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                tokio::spawn(watch_control_handler(
+                    tokio::spawn(handle_connection(
+                        server,
+                        data_dir,
+                        config,
+                        peers,
+                        active_sessions,
+                        fingerprint,
+                        started,
+                        revoked_peers,
+                        pairing_approvals,
+                        instance_lease.clone(),
+                    )),
+                    instance_lease,
+                ));
             }
         }
     }

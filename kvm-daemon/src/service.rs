@@ -1368,15 +1368,7 @@ pub(crate) fn resume_all_controllers() {
     }
 }
 
-pub(crate) fn peer_controller_paused(fingerprint_hex: &str) -> bool {
-    let Some(fingerprint) = normalize_fingerprint(fingerprint_hex) else {
-        return false;
-    };
-    paused_peers()
-        .lock()
-        .map(|set| set.contains(&fingerprint))
-        .unwrap_or(false)
-}
+
 
 /// Snapshot for the status frame (the UI shows it in the auto-connect note).
 pub(crate) fn paused_peer_list() -> Vec<String> {
@@ -1496,11 +1488,7 @@ fn peer_fingerprint_for_address(peers: &PeerBook, address: &str) -> Option<Strin
         .map(|peer| peer.fingerprint_hex.clone())
 }
 
-/// True when the dial address names a peer this daemon must not auto-dial.
-fn address_controller_paused(peers: &PeerBook, address: &str) -> bool {
-    peer_fingerprint_for_address(peers, address)
-        .is_some_and(|fingerprint| peer_controller_paused(&fingerprint))
-}
+
 
 /// True when an interactive desktop user is logged in on this machine.
 /// The pre-login controller must only drive while NOBODY is logged in:
@@ -11636,6 +11624,15 @@ pub async fn run() -> Result<()> {
                 }
                 let cfg = controller_config_lock.read().await.clone();
                 let book = controller_peers.read().await.clone();
+                // A controller pause is an app-run latch: it records a
+                // deliberate Disconnect while a user was at the keyboard.
+                // It is persisted, so a pause left over from a previous
+                // logged-in session used to strand a station at the
+                // greeter: nobody is there to press Connect, while the
+                // pre-login opt-in below IS the user's standing instruction
+                // to drive this machine at boot. This loop already only
+                // runs while the machine is unattended or locked, so the
+                // pause never gates the boot-time dial.
                 let target_addr = if cfg.auto_connect_enabled
                     && cfg.allow_prelogin_auto_connect
                     && mode_allows_outgoing(cfg.mode)
@@ -11652,7 +11649,6 @@ pub async fn run() -> Result<()> {
                         .or_else(|| {
                             (!book.peers.is_empty()).then(|| format!("0.0.0.0:{DEFAULT_PORT}"))
                         })
-                        .filter(|address| !address_controller_paused(&book, address))
                 } else {
                     None
                 };
@@ -11726,15 +11722,17 @@ pub async fn run() -> Result<()> {
                             .find_map(|p| p.address.clone())
                             .filter(|a| !a.trim().is_empty())
                     });
-                let target_paused = target_address
-                    .as_deref()
-                    .is_some_and(|address| address_controller_paused(&book, address));
+                // A persisted controller pause never gates this dial. It is an app-run
+                // latch for a deliberate Disconnect while a user was at the
+                // keyboard; at the greeter nobody is there to press Connect
+                // again, and the pre-login opt-in below is the standing
+                // instruction to drive this machine at boot. Honouring it
+                // here is what stranded the machine one-way.
                 let should_run = unattended
                     && cfg.auto_connect_enabled
                     && cfg.allow_prelogin_auto_connect
                     && cfg.allow_lock_screen_control
                     && mode_allows_outgoing(cfg.mode)
-                    && !target_paused
                     && (cfg.auto_connect_address.is_some() || !book.peers.is_empty());
                 if !should_run {
                     if let Some(mut c) = child_proc.take() {
