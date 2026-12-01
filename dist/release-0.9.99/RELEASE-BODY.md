@@ -18,9 +18,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `dfb904abcf4f95ae706d9298d853e885490a183b96df5dda3df0b4fdabaa8a29` |
-| TheKVM-Linux-x86_64.tar.gz | `b83275877016e9ac955a6907132cfcf12e88037d972aaca372d55d156bf6c258` |
-| thekvm_0.9.99_amd64.deb | `e10f353f6ac328f12e336dc31211667908dc92c1ba615fdfb71740a226c28fa8` |
+| TheKVM-Windows-x86_64.zip | `c4bc10950e85116a614f0f35fd5e0394b89db8c4d4e133d5d8633df4f99bb4d6` |
+| TheKVM-Linux-x86_64.tar.gz | `6d8d0ae384b91b648b91f2ca86099f1c1279947a469d2c64e445d8eb9d416dde` |
+| thekvm_0.9.99_amd64.deb | `08c8127f8f9fa40603d735ae9776f357a553b71489ab3f1c42cda4e3cff4e679` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
