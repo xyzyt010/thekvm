@@ -4582,7 +4582,26 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 session.remote_clipboard_revision = revision;
                                 tracing::info!(files = staged.len(), "peer file clipboard ready");
                                 match apply_inbound_clipboard_files(&clipboard, &mut latest_files, revision, &staged) {
-                                    Ok(()) => {}
+                                    Ok(()) => {
+                                        // Headless daemons hold no session
+                                        // clipboard agent, so the bytes must
+                                        // also reach the UI relay (text and
+                                        // image already do; files were dropped
+                                        // here, making file paste work only on
+                                        // the serve path).
+                                        if let Some(files) = latest_files.as_ref() {
+                                            if !files.is_empty() {
+                                                let json = relay_files_json(files);
+                                                stash_inbound_clipboard(
+                                                    revision,
+                                                    kvm_protocol::control::ClipboardKind::Files,
+                                                    &json,
+                                                    0,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    }
                                     Err(error) => {
                                         tracing::warn!(%error, "cannot apply peer file clipboard");
                                     }
@@ -9408,6 +9427,11 @@ async fn send_clipboard_change(
             Ok(Some((revision, ClipboardChanged::Image(paste))))
         }
         ClipboardChanged::Files(files) => {
+            if files.is_empty() {
+                // Never put a `files: 0` header on the wire: validation
+                // rejects it and the caller would tear the episode down.
+                return Ok(None);
+            }
             send_clipboard_files(send, revision, &files).await?;
             Ok(Some((revision, ClipboardChanged::Files(files))))
         }
@@ -9475,18 +9499,22 @@ async fn send_clipboard_text_inner(
 
 /// Send one file-list paste: FilesStart, then one FileStart/Chunk/End
 /// per file (base64 chunks like the image path), then FilesEnd with the
-/// count the receiver recompares. Same 2s freeze-proof bound.
+/// count the receiver recompares. A file list is one multi-frame message
+/// on the shared control stream, so the bound must scale with the bytes:
+/// a flat 2s abort turned a legitimate multi-MB copy into a torn-down
+/// episode. Budget ~1 MB/s plus a fixed margin, capped at three minutes.
 async fn send_clipboard_files(
     send: &mut quinn::SendStream,
     revision: u64,
     files: &[(String, Vec<u8>)],
 ) -> Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        send_clipboard_files_inner(send, revision, files),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("clipboard files send stalled"))??;
+    let total_bytes: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    let budget = Duration::from_secs(10)
+        .saturating_add(Duration::from_millis(total_bytes / 1_000))
+        .min(Duration::from_secs(180));
+    tokio::time::timeout(budget, send_clipboard_files_inner(send, revision, files))
+        .await
+        .map_err(|_| anyhow::anyhow!("clipboard files send stalled"))??;
     Ok(())
 }
 
@@ -10059,7 +10087,6 @@ impl FilesAssembly {
     ) -> FilesFeed {
         if !self.active
             || revision != self.revision
-            || total_bytes == 0
             || chunks == 0
             || name.trim().is_empty()
         {
@@ -10117,11 +10144,16 @@ impl FilesAssembly {
             _ => return FilesFeed::Dropped,
         };
         let root = stage_files_root(dir).join(format!("{revision}"));
-        if std::fs::create_dir_all(&root).is_err() {
+        // Each file gets its OWN numbered directory, not a numbered
+        // filename prefix: the staged basename must stay the user's real
+        // name because it becomes the pasted filename, while the directory
+        // keeps same-named files from different folders apart.
+        let file_dir = root.join(format!("{:08}", self.done_files));
+        if std::fs::create_dir_all(&file_dir).is_err() {
             return FilesFeed::Dropped;
         }
         let safe = sanitize_file_name(&self.name);
-        let path = root.join(format!("{:08}-{}", self.done_files, safe));
+        let path = file_dir.join(&safe);
         if std::fs::write(&path, &bytes).is_err() {
             return FilesFeed::Dropped;
         }
@@ -10201,11 +10233,18 @@ fn load_clipboard_queue(dir: &std::path::Path) -> ClipboardQueue {
 fn cleanup_staged_dir(staged: &[std::path::PathBuf]) {
     for path in staged {
         let _ = std::fs::remove_file(path);
+        // Files now live one-per-numbered-directory; drop the empty dir too.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 
 /// Bare basename for staged bytes: no separators, no control characters,
-/// so a hostile name can never escape the staging dir.
+/// so a hostile name can never escape the staging dir. Clamp the length at
+/// a UTF-8 boundary below the wire's 255-byte cap (keeping the extension),
+/// because an over-long name is rejected by validation and would tear down
+/// the whole transfer.
 fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -10218,11 +10257,31 @@ fn sanitize_file_name(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim_matches('.').trim().to_owned();
-    if cleaned.is_empty() {
+    let mut cleaned = if cleaned.is_empty() {
         "file".to_owned()
     } else {
         cleaned
+    };
+    const MAX_NAME_BYTES: usize = 200;
+    if cleaned.len() > MAX_NAME_BYTES {
+        let mut ext_start = cleaned.rfind('.').filter(|index| *index > 0);
+        let mut ext = ext_start
+            .map(|index| cleaned[index..].to_owned())
+            .unwrap_or_default();
+        if ext.len() > 32 {
+            ext_start = None;
+            ext = String::new();
+        }
+        let stem_len = ext_start.unwrap_or(cleaned.len());
+        let mut budget = MAX_NAME_BYTES.saturating_sub(ext.len());
+        while budget > 0 && !cleaned.is_char_boundary(budget) {
+            budget -= 1;
+        }
+        budget = budget.min(stem_len);
+        let stem = cleaned[..budget].to_owned();
+        cleaned = format!("{stem}{ext}");
     }
+    cleaned
 }
 
 /// Headless-receiver clipboard relay: the serve loop usually runs as a
@@ -10265,14 +10324,15 @@ fn clipboard_relay_notify() -> &'static tokio::sync::watch::Sender<u64> {
     })
 }
 
-/// Slice a relay payload into poll-sized pieces: char-boundary safe
-/// for text (never splits a UTF-8 sequence), plain slices for base64
-/// (ASCII, any split point is safe). Pure for tests.
-fn split_relay_payload(payload: &str, is_text: bool) -> Vec<String> {
+/// Slice a relay payload into poll-sized pieces: char-boundary safe for
+/// TEXT and FILES (both carry UTF-8; the files payload is JSON with the
+/// user's raw filenames), plain slices for base64 images (ASCII, any split
+/// point is safe). Pure for tests.
+fn split_relay_payload(payload: &str, char_safe: bool) -> Vec<String> {
     if payload.len() <= CLIPBOARD_CHUNK_BYTES {
         return vec![payload.to_owned()];
     }
-    if !is_text {
+    if !char_safe {
         return payload
             .as_bytes()
             .chunks(CLIPBOARD_CHUNK_BYTES)
@@ -10323,7 +10383,11 @@ pub(crate) fn stash_inbound_clipboard(
     let revision = next_relay_revision(revision);
     let chunks = split_relay_payload(
         payload,
-        matches!(kind, kvm_protocol::control::ClipboardKind::Text),
+        matches!(
+            kind,
+            kvm_protocol::control::ClipboardKind::Text
+                | kvm_protocol::control::ClipboardKind::Files
+        ),
     );
     let total_bytes = payload.len() as u64;
     tracing::info!(
@@ -10598,9 +10662,19 @@ async fn forward_local_clipboard_offer(
             width: offer.width,
             height: offer.height,
         }),
-        kvm_protocol::control::ClipboardKind::Files => {
-            ClipboardChanged::Files(parse_relay_files(&offer.payload).unwrap_or_default())
-        }
+        kvm_protocol::control::ClipboardKind::Files => match parse_relay_files(&offer.payload) {
+            Some(files) if !files.is_empty() => ClipboardChanged::Files(files),
+            _ => {
+                // An empty/malformed list would serialise as `files: 0`,
+                // which the wire validator rejects and tears the episode
+                // down. Skip it instead.
+                tracing::warn!(
+                    generation = offer.generation,
+                    "dropping empty or malformed local file offer"
+                );
+                return Ok(false);
+            }
+        },
     };
     match send_clipboard_change(send, *clipboard_revision, change, max_bytes).await? {
         Some((revision, _)) => {
@@ -11001,7 +11075,12 @@ async fn run_capture_stream(
                 | WireMessage::ClipboardImage { .. }
                 | WireMessage::ClipboardImageStart { .. }
                 | WireMessage::ClipboardImageChunk { .. }
-                | WireMessage::ClipboardImageEnd { .. } => {
+                | WireMessage::ClipboardImageEnd { .. }
+                | WireMessage::ClipboardFilesStart { .. }
+                | WireMessage::ClipboardFileStart { .. }
+                | WireMessage::ClipboardFileChunk { .. }
+                | WireMessage::ClipboardFileEnd { .. }
+                | WireMessage::ClipboardFilesEnd { .. } => {
                     if remote_message_tx.send(message).is_err() {
                         break;
                     }
@@ -16400,6 +16479,77 @@ mod tests {
             assembly.feed_start(9, 4, 0, 16),
             super::FilesFeed::Dropped
         ));
+    }
+
+    #[test]
+    fn files_assembly_transfers_zero_byte_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-zero-file-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut assembly = super::FilesAssembly::new();
+        assert!(matches!(
+            assembly.feed_start(3, 0, 1, 16),
+            super::FilesFeed::Pending
+        ));
+        // A zero-byte file still carries one (empty) base64 chunk; it must
+        // not poison the whole list.
+        assert!(matches!(
+            assembly.feed_file_start(3, "empty.txt", 0, 1, 16),
+            super::FilesFeed::Pending
+        ));
+        assert!(matches!(
+            assembly.feed_file_chunk(3, 0, ""),
+            super::FilesFeed::Pending
+        ));
+        let path = match assembly.feed_file_end(3, &dir) {
+            super::FilesFeed::FileReady(path) => path,
+            _ => panic!("empty file should stage"),
+        };
+        assert_eq!(std::fs::read(&path).unwrap().len(), 0);
+        match assembly.feed_files_end(3, 1) {
+            super::FilesFeed::Ready(staged) => assert_eq!(staged.len(), 1),
+            _ => panic!("zero-byte list should complete"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staged_file_keeps_real_basename() {
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-stage-name-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut assembly = super::FilesAssembly::new();
+        assert!(matches!(
+            assembly.feed_start(4, 4, 1, 16),
+            super::FilesFeed::Pending
+        ));
+        assert!(matches!(
+            assembly.feed_file_start(4, "report.pdf", 4, 1, 16),
+            super::FilesFeed::Pending
+        ));
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"data");
+        assert!(matches!(
+            assembly.feed_file_chunk(4, 0, &b64),
+            super::FilesFeed::Pending
+        ));
+        let path = match assembly.feed_file_end(4, &dir) {
+            super::FilesFeed::FileReady(path) => path,
+            _ => panic!("file should stage"),
+        };
+        // The staged filename is the user's real name: no numeric prefix.
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "report.pdf");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

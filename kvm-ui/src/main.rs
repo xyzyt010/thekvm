@@ -7709,6 +7709,10 @@ fn spawn_clipboard_relay() {
             // Seed without offering whatever was already on the clipboard.
             let _ = clipboard.poll_changed();
             let _ = clipboard.poll_changed_image();
+            // File lists need the same baseline: without an initial
+            // sighting the first poll treats the pre-link file copy as a
+            // brand-new one and ships it as soon as the relay starts.
+            let _ = clipboard.poll_user_files(false);
             // An empty clipboard must still count as seen, or the first real
             // copy is treated as the pre-existing baseline and swallowed.
             clipboard.mark_baseline();
@@ -7799,6 +7803,11 @@ fn spawn_clipboard_relay() {
                         continue;
                     }
                     let uri_paths = uri_list_paths(&text);
+                    if !uri_paths.is_empty() && clipboard.same_files(&uri_paths) {
+                        // This URI list is the file paste we just applied (or
+                        // the pre-link baseline): never echo it back.
+                        continue;
+                    }
                     if !uri_paths.is_empty() {
                         // File list published only as URI text: send the
                         // actual bytes as files, not the URI string.
@@ -7848,6 +7857,9 @@ fn spawn_clipboard_relay() {
                                     offered = true;
                                     last_offer_error.clear();
                                     ui_log("clipboard relay: offered local files (uri-list)");
+                                    // The separate file poll must not offer
+                                    // this same copy again this tick.
+                                    clipboard.note_files_seen(&uri_paths);
                                 }
                                 Err(error) => {
                                     if error != last_offer_error {
@@ -7856,6 +7868,8 @@ fn spawn_clipboard_relay() {
                                     }
                                 }
                             }
+                        } else {
+                            ui_log("clipboard relay: cannot load local files from the URI list");
                         }
                     } else {
                         generation = generation.wrapping_add(1);
@@ -8270,39 +8284,36 @@ fn apply_relay_paste(
                 .get("files")
                 .and_then(|files| files.as_array())
                 .ok_or_else(|| anyhow::anyhow!("relay files payload is malformed"))?;
-            let root = data_dir().join("clipboard-relay");
+            if list.is_empty() {
+                return Ok(false);
+            }
+            // A fresh batch directory per paste: a later paste must never
+            // overwrite a file the current clipboard still points at.
+            let batch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0);
+            let root = data_dir().join("clipboard-relay").join(batch.to_string());
             std::fs::create_dir_all(&root)
                 .map_err(|error| anyhow::anyhow!("stage relay files: {error}"))?;
             let mut paths = Vec::with_capacity(list.len());
-            for entry in list {
+            for (index, entry) in list.iter().enumerate() {
                 use base64::Engine as _;
                 let name = entry
                     .get("name")
                     .and_then(|name| name.as_str())
                     .unwrap_or("file");
-                let safe: String = name
-                    .chars()
-                    .map(|c| {
-                        if c.is_control() || c == '/' || c == '\\' {
-                            '_'
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                let safe = {
-                    let trimmed = safe.trim_matches('.');
-                    if trimmed.is_empty() {
-                        "file".to_owned()
-                    } else {
-                        trimmed.to_owned()
-                    }
-                };
+                let safe = sanitize_relay_name(name);
                 let b64 = entry.get("b64").and_then(|b64| b64.as_str()).unwrap_or("");
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.as_bytes())
                     .map_err(|error| anyhow::anyhow!("decode relay file: {error}"))?;
-                let path = root.join(&safe);
+                // Numbered SUBDIR keeps same-named files from different
+                // folders apart without prefixing the pasted filename.
+                let dir = root.join(format!("{index:04}"));
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| anyhow::anyhow!("stage relay file dir: {error}"))?;
+                let path = dir.join(&safe);
                 std::fs::write(&path, &bytes)
                     .map_err(|error| anyhow::anyhow!("write relay file: {error}"))?;
                 paths.push(path);
@@ -8313,6 +8324,49 @@ fn apply_relay_paste(
             Ok(true)
         }
     }
+}
+
+/// Make a received filename safe on THIS OS while keeping it recognisable:
+/// strip separators, control characters and the Windows-reserved set, trim
+/// leading/trailing dots/spaces, and clamp the byte length (keeping the
+/// extension) below common filesystem limits.
+fn sanitize_relay_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let mut cleaned = if cleaned.is_empty() {
+        "file".to_owned()
+    } else {
+        cleaned.to_owned()
+    };
+    const MAX_NAME_BYTES: usize = 200;
+    if cleaned.len() > MAX_NAME_BYTES {
+        let mut ext_start = cleaned.rfind('.').filter(|index| *index > 0);
+        let mut ext = ext_start
+            .map(|index| cleaned[index..].to_owned())
+            .unwrap_or_default();
+        if ext.len() > 32 {
+            ext_start = None;
+            ext = String::new();
+        }
+        let stem_len = ext_start.unwrap_or(cleaned.len());
+        let mut budget = MAX_NAME_BYTES.saturating_sub(ext.len());
+        while budget > 0 && !cleaned.is_char_boundary(budget) {
+            budget -= 1;
+        }
+        budget = budget.min(stem_len);
+        let stem = cleaned[..budget].to_owned();
+        cleaned = format!("{stem}{ext}");
+    }
+    cleaned
 }
 
 /// Plain-language edge direction for status text.

@@ -294,35 +294,49 @@ pub struct ClipboardFilesPaste {
 pub fn file_list_total_bytes(paths: &[std::path::PathBuf]) -> u64 {
     paths
         .iter()
-        .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+        })
         .fold(0u64, |acc, len| acc.saturating_add(len))
 }
 
 /// Load one file list's bytes (caller caps the aggregate first, and the
-/// wire validator re-caps it on the far side). Directories are refused:
-/// a folder copy degenerates to the paste-path adaptation (CB-11), never
-/// to a silent recursive archive.
+/// wire validator re-caps it on the far side). A folder copy is not
+/// serialised recursively: directories are skipped and the regular files
+/// beside them still transfer. A list with no regular files is refused so
+/// an empty payload can never reach the wire (which rejects `files: 0`).
 pub fn load_file_list(
     paths: &[std::path::PathBuf],
 ) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = std::fs::metadata(path)
-            .map_err(|error| PlatformError::Clipboard(format!("stat copied file: {error}")))?;
+        // A directory (Windows CF_HDROP / Linux file:// both yield them)
+        // or a vanished path must not abort the whole copy. Skip it and
+        // keep the files that are still readable.
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
         if !meta.is_file() {
-            return Err(PlatformError::Clipboard(
-                "copied path is not a regular file".into(),
-            ));
+            continue;
         }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("file")
             .to_owned();
-        let bytes = std::fs::read(path).map_err(|error| {
-            PlatformError::Clipboard(format!("read copied file {name}: {error}"))
-        })?;
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         files.push((name, bytes));
+    }
+    if files.is_empty() {
+        return Err(PlatformError::Clipboard(
+            "copied list contains no regular files".into(),
+        ));
     }
     Ok(files)
 }
@@ -374,6 +388,23 @@ impl SystemClipboard {
         self.observed_any = true;
         self.ignore_owner_events = 1;
         set_file_list_os(paths)
+    }
+
+    /// True when this handle already remembers this exact file list (the
+    /// paste it just applied, or the pre-link baseline). The UI's URI-text
+    /// fallback uses this to avoid echoing a file list back to the peer.
+    pub fn same_files(&self, paths: &[std::path::PathBuf]) -> bool {
+        !paths.is_empty() && self.last_files_fingerprint.as_ref() == Some(&files_fingerprint(paths))
+    }
+
+    /// Mark a file list as already acted on without publishing it. Called
+    /// after the URI-text fallback offers a list, so the separate file poll
+    /// does not offer the same copy a second time.
+    pub fn note_files_seen(&mut self, paths: &[std::path::PathBuf]) {
+        if !paths.is_empty() {
+            self.last_files_fingerprint = Some(files_fingerprint(paths));
+            self.observed_any = true;
+        }
     }
 }
 
@@ -443,7 +474,19 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     // surface the named constant, so the numeric value is used.
     const CF_HDROP: u32 = 15;
     unsafe {
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        // The clipboard is a globally serialised resource; another app
+        // (or the shell) can hold it for a few milliseconds around a
+        // copy. A single failed OpenClipboard silently lost the file
+        // list, so retry briefly before giving up.
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(HWND(std::ptr::null_mut())).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
             return None;
         }
         let mut paths = Vec::new();

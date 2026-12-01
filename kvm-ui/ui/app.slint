@@ -319,11 +319,14 @@ component ToggleSwitch inherits Rectangle {
 // its viewport size is left for the child to imply — in the TabWidget
 // that chain measured short, so Devices/Settings simply never
 // scrolled. Here the Flickable's viewport-height is bound explicitly
-// to the content child's own height, the wheel is native Flickable
-// input, and the scrollbar is a real 8px track with a draggable thumb
-// that is always visible whenever content overflows. Content drag-pan
-// stays OFF (interactive: false) so monitor-card drags in Devices are
-// never stolen; wheel + thumb are the scroll inputs.
+// to the content child's own height and the wheel is native Flickable
+// input. The scrollbar is an OVERLAY flush against the window's right
+// edge, terminal style: it owns no track, so nothing is painted down
+// the edge while the pointer is away — just a thin 3px position line.
+// On hover (or while dragged) the line grows into a 6px rounded thumb.
+// Content drag-pan stays OFF (interactive: false) so monitor-card
+// drags in Devices are never stolen; wheel + thumb are the scroll
+// inputs.
 component PageScroll inherits Rectangle {
     horizontal-stretch: 1;
     vertical-stretch: 1;
@@ -333,70 +336,70 @@ component PageScroll inherits Rectangle {
     min-height: 50px;
     property <length> max-scroll: max(0px, flick.viewport-height - flick.height);
 
-    // Two real columns: the content viewport gets its own width, and the
-    // scrollbar lives in a dedicated gutter BESIDE it. Nothing inside the
-    // page can extend under the track or be clipped by it.
-    HorizontalLayout {
-        spacing: 0px;
-        flick := Flickable {
-            horizontal-stretch: 1;
-            vertical-stretch: 1;
-            min-width: 50px;
-            interactive: false;
-            viewport-width: self.width;
-            // Never let a stray horizontal wheel/trackpad delta shift the
-            // page sideways: a non-zero viewport-x clips the LEFT sliver
-            // of every card. Vertical scrolling is the only axis.
-            viewport-x: 0px;
-            viewport-height: content-box.height;
-            content-box := Rectangle {
-                width: flick.width;
-                height: page.preferred-height;
-                page := VerticalLayout {
-                    width: parent.width;
-                    @children
+    // The viewport is the WHOLE page width: the bar floats on top of the
+    // far-right 10px, which falls inside the content's own 12px right
+    // inset, so it never covers a card or a control.
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        interactive: false;
+        viewport-width: self.width;
+        // Never let a stray horizontal wheel/trackpad delta shift the
+        // page sideways: a non-zero viewport-x clips the LEFT sliver
+        // of every card. Vertical scrolling is the only axis.
+        viewport-x: 0px;
+        viewport-height: content-box.height;
+        content-box := Rectangle {
+            width: flick.width;
+            height: page.preferred-height;
+            page := VerticalLayout {
+                width: parent.width;
+                @children
+            }
+        }
+    }
+    // Overlay scrollbar, flush to the right edge. A transparent 10px
+    // strip carries the hover/drag input; the thumb is the only thing
+    // drawn. Idle alpha scales with the theme so the position line stays
+    // legible on both the dark and the light canvas.
+    if root.max-scroll > 0px : Rectangle {
+        x: parent.width - 10px;
+        width: 10px;
+        height: parent.height;
+        background: transparent;
+        drag := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: default;
+            property <length> press-abs-y: 0px;
+            property <length> press-view-y: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-abs-y = self.absolute-position.y + self.mouse-y;
+                    self.press-view-y = flick.viewport-y;
+                }
+            }
+            moved => {
+                if (self.pressed && parent.height > thumb.height) {
+                    let dy = (self.absolute-position.y + self.mouse-y) - self.press-abs-y;
+                    flick.viewport-y = max(-root.max-scroll, min(0px, self.press-view-y - dy * root.max-scroll / (parent.height - thumb.height)));
                 }
             }
         }
-        // 16px gutter column, track 10px wide with a 8px thumb at the very
-        // right edge of the window.
-        Rectangle {
-            width: 16px;
-            vertical-stretch: 1;
-            background: transparent;
-            if root.max-scroll > 0px : track := Rectangle {
-                x: 3px;
-                y: 2px;
-                width: 10px;
-                height: parent.height - 4px;
-                border-radius: 5px;
-                background: Theme.dark ? #ffffff14 : #00000014;
-                thumb := Rectangle {
-                    x: 1px;
-                    width: 8px;
-                    height: max(28px, track.height * flick.height / max(1px, flick.viewport-height));
-                    y: (track.height - self.height) * (-flick.viewport-y / root.max-scroll);
-                    border-radius: 4px;
-                    background: drag.has-hover || drag.pressed ? Theme.faint : Theme.border-strong;
-                    drag := TouchArea {
-                        property <length> press-abs-y: 0px;
-                        property <length> press-view-y: 0px;
-                        mouse-cursor: pointer;
-                        pointer-event(event) => {
-                            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                                self.press-abs-y = self.absolute-position.y + self.mouse-y;
-                                self.press-view-y = flick.viewport-y;
-                            }
-                        }
-                        moved => {
-                            if (self.pressed && track.height > thumb.height) {
-                                let dy = (self.absolute-position.y + self.mouse-y) - self.press-abs-y;
-                                flick.viewport-y = max(-root.max-scroll, min(0px, self.press-view-y - dy * root.max-scroll / (track.height - thumb.height)));
-                            }
-                        }
-                    }
-                }
-            }
+        thumb := Rectangle {
+            x: parent.width - self.width;
+            // Idle: a hair-thin position line. Hovered/dragged: a finger
+            // of a thumb. Both sit on the same right edge, so the line
+            // grows outward, never sideways.
+            width: drag.has-hover || drag.pressed ? 6px : 3px;
+            height: max(28px, parent.height * flick.height / max(1px, flick.viewport-height));
+            y: (parent.height - self.height) * (-flick.viewport-y / root.max-scroll);
+            border-radius: 3px;
+            background: drag.has-hover || drag.pressed
+                ? Theme.dark ? #c9d1d9 : #3a4657
+                : Theme.dark ? #9ca3af80 : #5b667580;
+            animate width { duration: 160ms; easing: ease-out; }
+            animate background { duration: 160ms; easing: ease-out; }
         }
     }
 }
@@ -2329,12 +2332,14 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
 
             if root.view == "main" : VerticalLayout {
-                // Absolute geometry: the wrapper is exactly the window's
-                // content box at every size and DPI scale, independent of
-                // how the parent layout allocates space.
-                x: 12px;
+                // Absolute geometry: the wrapper spans the FULL window
+                // width so the page's overlay scrollbar lands on the
+                // window's right edge. The header and the page body add
+                // their own 12px insets, so every left edge (title, cards)
+                // shares one vertical line.
+                x: 0px;
                 y: 12px;
-                width: parent.width - 24px;
+                width: parent.width;
                 height: parent.height - 24px;
                 spacing: 0px;
                 // Title on the left, Settings entry anchored to the
@@ -2345,9 +2350,9 @@ export component AppWindow inherits Window {
                     vertical-stretch: 0;
                     height: 44px;
                     Text {
-                        x: 0px;
+                        x: 12px;
                         y: 0px;
-                        width: parent.width - 140px;
+                        width: parent.width - 152px;
                         height: parent.height;
                         text: "TheKVM";
                         color: Theme.text;
@@ -2356,7 +2361,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     Rectangle {
-                        x: parent.width - 126px;
+                        x: parent.width - 138px;
                         y: 3px;
                         width: 126px;
                         height: 38px;
@@ -2474,9 +2479,6 @@ export component AppWindow inherits Window {
                                     tick: root.spinner-tick;
                                     clicked => { discover-lan(); }
                                 }
-                                CloseButton {
-                                    clicked => { hide-discovery(); }
-                                }
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -2544,28 +2546,6 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    // The card's rescan control lives inside the box, so
-                    // hiding it must leave a way back: this compact chip
-                    // rescans and reopens the listing.
-                    if !discovery-card-visible : Rectangle {
-                        vertical-stretch: 0;
-                        width: 34px;
-                        height: 34px;
-                        border-radius: 8px;
-                        background: Theme.surface-2;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        RescanButton {
-                            x: 4px;
-                            y: 4px;
-                            scanning: root.discovery-scanning;
-                            tick: root.spinner-tick;
-                            clicked => {
-                                root.discovery-card-visible = true;
-                                discover-lan();
-                            }
-                        }
-                    }
 
                     // ---- Connect (manual out-of-band path) ----------------
                     // Auto-discovery is the normal way in, so the typed-IP
@@ -2613,6 +2593,7 @@ export component AppWindow inherits Window {
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
                         color: Theme.text-2;
                         font-size: 16px;
+                        font-weight: 700;
                         overflow: elide;
                     }
                     Text {
@@ -2957,15 +2938,19 @@ export component AppWindow inherits Window {
             }
 
             if root.view == "settings" : VerticalLayout {
-                x: 12px;
+                // Full window width, like the main view: the page's
+                // overlay scrollbar rides the window's right edge, and the
+                // header rows carry the 12px left inset themselves.
+                x: 0px;
                 y: 12px;
-                width: parent.width - 24px;
+                width: parent.width;
                 height: parent.height - 24px;
                 spacing: 0px;
                 HorizontalLayout {
                     vertical-stretch: 0;
                     height: 44px;
                     spacing: 8px;
+                    padding-left: 12px;
                     alignment: start;
                     // Full-height wrapper: HorizontalLayout top-aligns a
                     // fixed 36px child, which put the arrow 4px above the
@@ -3017,6 +3002,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     vertical-stretch: 0;
                     alignment: start;
+                    padding-left: 12px;
                     padding-bottom: 10px;
                     Rectangle {
                         width: 264px;
@@ -3096,6 +3082,7 @@ export component AppWindow inherits Window {
                         text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
                         color: Theme.text-2;
                         font-size: 16px;
+                        font-weight: 700;
                         overflow: elide;
                     }
                     HorizontalLayout {
