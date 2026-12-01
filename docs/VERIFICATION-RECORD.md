@@ -1,4 +1,4 @@
-# UI-CLIPBOARD-MULTINODE-SPEC — Verification Record (2026-11-25, v0.9.99, commit 65b9b21)
+﻿# UI-CLIPBOARD-MULTINODE-SPEC — Verification Record (2026-11-25, v0.9.99, commit 65b9b21)
 
 Environment: Windows 11 (user's live machine, 192.168.1.6) + Linux Mint
 (192.168.1.12, SSH `hs01_windows_key`); isolated Mint vision instance on
@@ -604,3 +604,57 @@ still disabled in its Hello advertisement).
 - Verified: dist/win-v19-main.png, dist/win-v20-settings.png,
   dist/win-v21-settings.png (auto-sized names), dist/mint-v18-main.png,
   dist/mint-v18-settings.png, dist/mint-v21-settings.png.
+
+### Pass 16 - lock-screen control both ways, control-endpoint self-healing (shipped)
+
+Three root causes, found by reading the live daemon state rather than the code
+comments:
+
+1. **A persisted controller pause stranded the machine one-way.** Windows
+   `paused-peers.json` still held the Mint peer's fingerprint. The pause is a
+   deliberate-Disconnect latch, but it is written to disk and only cleared by a
+   fresh explicit Connect or by the app's FIRST presence lease per daemon
+   process. After a service restart while the app was already running, nothing
+   ever cleared it, so the peer could enter this desktop while this machine's
+   own controller was stood down and could never cross back - exactly the
+   reported symptom. Both the Windows and the Linux pre-login dial paths now
+   ignore the pause: this loop only runs while the machine is unattended or
+   locked, nobody is there to press Connect, and the pre-login opt-in is the
+   user's standing instruction to drive at boot. Attended stations still honour
+   it.
+
+2. **A wedged control handler silently killed the control endpoint.** The UI
+   reported "Background service is offline" while the service was Running, and
+   `kvm-daemon status` answered `All pipe instances are busy (os error 231)` -
+   the daemon had been up 13.7 hours with only 4 waiting pipe instances. A
+   handler that never returns pins its instance forever, and after enough of
+   them there is no instance left for anyone. Handlers now run under a 60s hard
+   ceiling; a straggler is aborted so its instance returns to the pool. Presence
+   and link leases hold their instance for the life of the app or of a
+   supervised link child, so a shared lease flag keeps the watchdog from reaping
+   those. Pool raised 4 -> 8 (OS cap 64).
+
+3. **Linux could not tell a locked XFCE screen from an active one.**
+   `screen_locked()` consulted only loginctl's `LockedHint`, which light-locker
+   (the Mint/XFCE default) never writes - confirmed on the live machine:
+   `LockedHint=no` while a light-locker lock was engaged. A locked Mint session
+   therefore read as "attended", so `unattended` was false and the lock-screen
+   opt-in could never engage. The daemon now also asks the running desktop
+   locker directly (light-locker / xfce4-screensaver / mate / gnome / cinnamon /
+   xscreensaver), which is the only source of truth on those desktops.
+
+Also: two stale tests asserted `validate_input_capability` returns `Err`
+without the lock-screen opt-in on non-Windows; it has downgraded to an ordinary
+session on every OS for a long time. They failed on Linux and masked real
+regressions in this area.
+
+Also: the installers split the two opt-ins, which is structurally the one-way
+trap - `allow_prelogin_auto_connect` alone lets the service dial out at the
+greeter, but inbound admission also demands `allow_lock_screen_control`.
+`dist/win-finalize.ps1`, `packaging/windows/install-service.ps1` and
+`packaging/linux/install.sh` now set (or clear) the pair together.
+
+Deployed: Windows daemon `ea71c6de...`, Mint daemon `78af2b20...`. Both UIs
+restarted, `active_session_count: 2` in both directions, presence lease held,
+no paused peers, both flags on. Verified: dist/win-v25-main.png,
+dist/mint-v25-final.png.
