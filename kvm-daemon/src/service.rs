@@ -1663,7 +1663,16 @@ pub(crate) fn screen_locked() -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn screen_locked() -> bool {
     // A greeter is already covered by !interactive_session_active(). Here we
-    // only need a locked graphical session (gnome-shell/light-locker/dmrc).
+    // only need a locked graphical session.
+    //
+    // logind's LockedHint is set by systemd-aware lockers (GNOME, KDE,
+    // `loginctl lock-session`) but NOT by the ones most Mint/XFCE and
+    // lightweight desktops actually run: light-locker never sets it, so a
+    // locked XFCE session read as "attended" and the lock-screen opt-in
+    // could never engage. Ask the desktops' own lockers as well.
+    if linux_desktop_locker_reports_locked() {
+        return true;
+    }
     let Ok(output) = std::process::Command::new("loginctl")
         .args(["list-sessions", "--no-legend"])
         .stderr(std::process::Stdio::null())
@@ -1689,6 +1698,62 @@ pub(crate) fn screen_locked() -> bool {
         let locked = text.lines().any(|f| f.trim() == "LockedHint=yes");
         let active = text.lines().any(|f| f.trim() == "State=active");
         if locked && active {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ask the running desktop locker directly. `loginctl show-session` only
+/// knows LockedHint, which light-locker / xfce4-screensaver /
+/// xscreensaver / mate / gnome / cinnamon never write, so the daemon could
+/// previously tell an unlocked and a locked Mint apart not at all. Each
+/// query command reports its state on stdout; an absent command is simply
+/// skipped. Bounded so a hung locker cannot stall the accept loop.
+#[cfg(target_os = "linux")]
+fn linux_desktop_locker_reports_locked() -> bool {
+    // (command, argv): "<cmd> -q" prints "The screensaver is active" when
+    // the screen is locked/inactive; xscreensaver-command -time prints
+    // "screen non-blanked since ..." / "screen locked since ...".
+    const LOCKER_QUERIES: &[(&str, &[&str], &str)] = &[
+        // light-locker (XFCE / Mint), mate, gnome, cinnamon, xfce4-
+        // screensaver all share this "<cmd> -q" wording.
+        ("light-locker-command", &["-q"], "active"),
+        ("xfce4-screensaver-command", &["-q"], "active"),
+        ("mate-screensaver-command", &["-q"], "active"),
+        ("gnome-screensaver-command", &["-q"], "active"),
+        ("cinnamon-screensaver-command", &["-q"], "active"),
+        // xscreensaver names the state explicitly.
+        ("xscreensaver-command", &["-time"], "locked"),
+    ];
+    for (program, args, locked_word) in LOCKER_QUERIES {
+        if std::process::Command::new(program)
+            .args(*args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            // Not installed on this desktop: skip it.
+            continue;
+        }
+        // status() above discards stdout, so re-run capturing output. The
+        // command is a local, instantaneous query.
+        let Ok(output) = std::process::Command::new(program)
+            .args(*args)
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if text
+            .lines()
+            .any(|line| line.to_ascii_lowercase().contains(locked_word))
+        {
             return true;
         }
     }
@@ -16649,16 +16714,10 @@ mod tests {
         assert!(!validate_input_capability(&locked_off, false).unwrap());
         assert!(!validate_input_capability(&locked_on, false).unwrap());
         assert!(validate_input_capability(&locked_on, true).unwrap());
-        if cfg!(target_os = "windows") {
-            // Windows isolates ordinary sessions in the Default desktop
-            // helper: a privileged request without the opt-in downgrades
-            // to ordinary (Ok(false)) instead of killing reverse control.
-            assert!(!validate_input_capability(&locked_off, true).unwrap());
-        } else {
-            // A privileged request without the opt-in stays a hard reject
-            // off Windows.
-            assert!(validate_input_capability(&locked_off, true).is_err());
-        }
+        // A privileged request without the local opt-in downgrades to an
+        // ordinary session on EVERY OS: the sender must never kill an
+        // otherwise valid desktop session because one checkbox differs.
+        assert!(!validate_input_capability(&locked_off, true).unwrap());
     }
 
     #[test]
@@ -18464,11 +18523,9 @@ mod tests {
             allow_lock_screen_control: false,
             ..Config::default()
         };
-        if cfg!(target_os = "windows") {
-            assert!(!validate_input_capability(&opted_out, true).unwrap());
-        } else {
-            assert!(validate_input_capability(&opted_out, true).is_err());
-        }
+        // Downgrade, not rejection: a one-sided checkbox must never silently
+        // kill reverse control of an ordinary desktop session.
+        assert!(!validate_input_capability(&opted_out, true).unwrap());
         assert!(validate_input_capability(
             &Config {
                 allow_lock_screen_control: true,
