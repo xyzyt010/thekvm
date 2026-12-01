@@ -3221,11 +3221,11 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    // SET-02/03/04/06: fixed anatomy, left to right —
-                    // index; name; 1px VERTICAL separator; IP; flexible
-                    // spacer; 3-dot overflow at the far right edge.
-                    // The order never changes; the 3-dot is rightmost and
-                    // "Remove" lives inside its menu (no trash button).
+                    // SET-02/03/04/06: left-to-right anatomy — index; name;
+                    // 1px VERTICAL separator; IP; fixed gap; 3-dot overflow
+                    // pinned to the far right edge. The order never changes;
+                    // the 3-dot is rightmost and "Remove" lives inside its
+                    // menu (no trash button).
                     for peer[i] in root.trusted-peers : Rectangle {
                         vertical-stretch: 0;
                         border-radius: 10px;
@@ -3271,12 +3271,14 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // Fixed columns (SET-02 acceptance): name and
-                            // IP share one column edge across EVERY row.
-                            // Tight: a too-wide name field read as a huge
-                            // hollow gap between the name and the IP.
+                            // The name takes the row's free space. A fixed
+                            // 150px column clipped long device names to a
+                            // truncated "…" while a wide empty gap sat in
+                            // front of the overflow menu; it now stretches
+                            // and is elided only when longer than the row.
                             Text {
-                                width: 150px;
+                                horizontal-stretch: 1;
+                                min-width: 180px;
                                 height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
@@ -3302,7 +3304,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                width: 150px;
+                                width: 190px;
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
@@ -3311,7 +3313,9 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            Rectangle { horizontal-stretch: 1; }
+                            // Fixed breathing gap; the stretched name field
+                            // above keeps the 3-dot pinned to the right edge.
+                            Rectangle { width: 12px; }
                             // SET-06: 3-dot overflow, at the far right
                             // edge, opens a menu with the five documented
                             // actions (Remove is the last). Closes on
@@ -4104,11 +4108,11 @@ export component AppWindow inherits Window {
                             clicked => { open-discovery(); }
                         }
                     }
-                    // SET-02/03/04/06: fixed anatomy, left to right —
-                    // index; name; 1px VERTICAL separator; IP; flexible
-                    // spacer; 3-dot overflow at the far right edge.
-                    // The order never changes; the 3-dot is rightmost and
-                    // "Remove" lives inside its menu (no trash button).
+                    // SET-02/03/04/06: left-to-right anatomy — index; name;
+                    // 1px VERTICAL separator; IP; fixed gap; 3-dot overflow
+                    // pinned to the far right edge. The order never changes;
+                    // the 3-dot is rightmost and "Remove" lives inside its
+                    // menu (no trash button).
                     for peer[i] in root.trusted-peers : Rectangle {
                         vertical-stretch: 0;
                         border-radius: 10px;
@@ -4154,12 +4158,14 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // Fixed columns (SET-02 acceptance): name and
-                            // IP share one column edge across EVERY row.
-                            // Tight: a too-wide name field read as a huge
-                            // hollow gap between the name and the IP.
+                            // The name takes the row's free space. A fixed
+                            // 150px column clipped long device names to a
+                            // truncated "…" while a wide empty gap sat in
+                            // front of the overflow menu; it now stretches
+                            // and is elided only when longer than the row.
                             Text {
-                                width: 150px;
+                                horizontal-stretch: 1;
+                                min-width: 180px;
                                 height: parent.height;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
@@ -4185,7 +4191,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                width: 150px;
+                                width: 190px;
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
@@ -4194,7 +4200,9 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            Rectangle { horizontal-stretch: 1; }
+                            // Fixed breathing gap; the stretched name field
+                            // above keeps the 3-dot pinned to the right edge.
+                            Rectangle { width: 12px; }
                             // SET-06: 3-dot overflow, at the far right
                             // edge, opens a menu with the five documented
                             // actions (Remove is the last). Closes on
