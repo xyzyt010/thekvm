@@ -562,3 +562,45 @@ still disabled in its Hello advertisement).
   APK `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b`.
   Installed: Windows UI `cba23e0e...`, daemon `1711edd8...`; Mint UI
   `3b850b61...`, daemon `3e398170...`.
+
+### Pass 15 — file-paste reliability, terminal scrollbar, no main cross, auto-sizing names (shipped)
+- File transfers (CB-04) reworked end to end:
+  - File-list send budget scales with bytes (~1 MB/s + 10s, capped 3 min) instead
+    of a flat 2s that aborted a multi-MB copy and tore down the episode.
+  - Zero-byte files now transfer instead of failing the whole list.
+  - Received files stage in per-file numbered DIRECTORIES, so the pasted
+    filename is the user's real basename (no more `00000000-` prefix).
+  - The drive path now stashes received file bytes for the UI relay; headless
+    paste previously worked only on the serve path.
+  - `capture` mode forwards ClipboardFiles*/File* frames instead of swallowing them.
+  - Folders / unreadable entries are skipped instead of aborting the copy; an
+    empty list never reaches the wire; filenames clamped below the 255-byte
+    wire cap (extension preserved).
+  - Relay file JSON is char-boundary split (non-ASCII names no longer corrupt).
+  - Windows CF_HDROP read retries the clipboard lock (single OpenClipboard
+    failure used to lose the whole list).
+  - UI relay baselines the file flavor at startup and suppresses URI-list echo
+    and duplicate offers via `same_files` / `note_files_seen`.
+  - Received relay files stage in a fresh batch directory (no cross-paste
+    overwrite, duplicate basenames stay separate) and are sanitised for the
+    target OS.
+- Clipboard cap raised to the protocol maximum (16 MB) on both machines so
+  ordinary PDFs/photos are not silently dropped by the old 2 MB default.
+- PageScroll is a terminal-style overlay scrollbar flush to the window right
+  edge: no track, a 3px position line when idle, a 6px thumb on hover/drag.
+  Main + Settings wrappers span the full window width and add their own 12px
+  insets, so title/cards share one left gutter and the bar rides the edge.
+- Removed the Nearby-devices close cross and the dead collapsed chip: the
+  discovery card stays in place as one cohesive block.
+- "This computer . name . ip" is 16px/700 in both main and Settings, equal to
+  the listed computer rows.
+- Settings Allowed-connections rows: the name auto-sizes to its text (capped by
+  the room left for divider/IP/menu) instead of a fixed 150px column that
+  showed dots, and instead of a stretched field that stranded the IP far right.
+- Shipped hashes: Windows UI `bac3d624fa73749b78bc8beb388590f5fd628391ad8896eba273d088ce7b8df8`,
+  Windows daemon `803b15174039c7b0bd87c27d1b362b243d9291d7e81e1331d6174c10d8e300b6`;
+  Mint UI `9b61765f587c0b8acc898b1d993703877f20e0b5134e5257921209c4d24ab232`,
+  Mint daemon `9ee200da138621257e4760560806721f7ff8d6953a5eb6a41470c7f681528d75`.
+- Verified: dist/win-v19-main.png, dist/win-v20-settings.png,
+  dist/win-v21-settings.png (auto-sized names), dist/mint-v18-main.png,
+  dist/mint-v18-settings.png, dist/mint-v21-settings.png.
