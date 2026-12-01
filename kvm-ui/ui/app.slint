@@ -3271,15 +3271,20 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // The name takes the row's free space. A fixed
+                            // The name field auto-sizes to its text. A fixed
                             // 150px column clipped long device names to a
                             // truncated "…" while a wide empty gap sat in
                             // front of the overflow menu; it now stretches
-                            // and is elided only when longer than the row.
+                            // and only elides when it is longer than the room left.
+                            // It hugs its text and auto-adjusts to the row:
+                            // a fixed column clipped long names to dots, and a
+                            // fully stretched field reserved the entire row and
+                            // stranded the IP far away from the name. The cap
+                            // keeps a very long name inside the room the
+                            // divider, IP and overflow menu leave behind.
                             Text {
-                                horizontal-stretch: 1;
-                                min-width: 180px;
                                 height: parent.height;
+                                max-width: parent.width - 300px;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
                                 font-size: 16px;
@@ -3304,7 +3309,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                width: 190px;
+                                horizontal-stretch: 1;
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
@@ -3313,8 +3318,8 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // Fixed breathing gap; the stretched name field
-                            // above keeps the 3-dot pinned to the right edge.
+                            // Fixed breathing gap before the overflow menu; the
+                            // stretched IP column keeps the 3-dot pinned to the right edge.
                             Rectangle { width: 12px; }
                             // SET-06: 3-dot overflow, at the far right
                             // edge, opens a menu with the five documented
@@ -4158,15 +4163,20 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // The name takes the row's free space. A fixed
+                            // The name field auto-sizes to its text. A fixed
                             // 150px column clipped long device names to a
                             // truncated "…" while a wide empty gap sat in
                             // front of the overflow menu; it now stretches
-                            // and is elided only when longer than the row.
+                            // and only elides when it is longer than the room left.
+                            // It hugs its text and auto-adjusts to the row:
+                            // a fixed column clipped long names to dots, and a
+                            // fully stretched field reserved the entire row and
+                            // stranded the IP far away from the name. The cap
+                            // keeps a very long name inside the room the
+                            // divider, IP and overflow menu leave behind.
                             Text {
-                                horizontal-stretch: 1;
-                                min-width: 180px;
                                 height: parent.height;
+                                max-width: parent.width - 300px;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
                                 font-size: 16px;
@@ -4191,7 +4201,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                width: 190px;
+                                horizontal-stretch: 1;
                                 height: parent.height;
                                 text: peer.address == "" ? "—" : peer.address;
                                 color: Theme.text-2;
@@ -4200,8 +4210,8 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // Fixed breathing gap; the stretched name field
-                            // above keeps the 3-dot pinned to the right edge.
+                            // Fixed breathing gap before the overflow menu; the
+                            // stretched IP column keeps the 3-dot pinned to the right edge.
                             Rectangle { width: 12px; }
                             // SET-06: 3-dot overflow, at the far right
                             // edge, opens a menu with the five documented
