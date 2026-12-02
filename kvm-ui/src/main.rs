@@ -499,6 +499,16 @@ fn main() -> Result<()> {
             if !status.auto_connect_enabled || status.mode == kvm_core::Mode::ClientOnly {
                 return;
             }
+            // A live pre-login child already owns this link. Minting a fresh
+            // epoch here is the double-Connect that tore the link down at
+            // login; arm on the child's epoch instead (`follow_link` dials
+            // back on `prelogin_link_id`).
+            if let Some(epoch) = status.prelogin_link_id {
+                ui_log(&format!(
+                    "autoconnect: pre-login link {epoch} is live; arming on it instead of minting a competing epoch"
+                ));
+                return;
+            }
             ensure_link_arrangement();
             // De-race the mutual startup dial: both machines autostart at
             // the same moment, and two independent fresh epochs fight (the
@@ -649,7 +659,10 @@ fn main() -> Result<()> {
                         // explicit Disconnect clears the remembered address
                         // (and bans the peer for the run) so it never fights
                         // a deliberate disconnect.
-                        if status.auto_connect_enabled && status.active_session_count == 0 {
+                        if status.auto_connect_enabled
+                            && status.active_session_count == 0
+                            && status.prelogin_link_id.is_none()
+                        {
                             let ceremony_open = pending_for_poll
                                 .lock()
                                 .ok()
@@ -5599,12 +5612,14 @@ fn follow_link(
                 // is replaced in place; the daemon can then stop the
                 // child without tearing the link down. Without this the
                 // app's own epoch opens a second link and the child's
-                // teardown is delayed to the fallback.
+                // teardown is delayed to the fallback. A missing
+                // fingerprint means the child's lease has not registered
+                // yet; trust the inbound peer.
                 let dial_epoch = status
                     .prelogin_link_id
-                    .filter(|_| {
-                        status.prelogin_peer_fingerprint.as_deref()
-                            == Some(link.fingerprint_hex.as_str())
+                    .filter(|_| match status.prelogin_peer_fingerprint.as_deref() {
+                        Some(fp) => fp == link.fingerprint_hex,
+                        None => true,
                     })
                     .or(link.link_id);
                 if autoconnect_banned(&link.address) {

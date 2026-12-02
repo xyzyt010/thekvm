@@ -3065,6 +3065,11 @@ pub async fn connect(
         None
     };
     let dir = data_dir();
+    // The daemon mints a supervised pre-login child's epoch and tracks its
+    // lease by that exact value; a fresh epoch minted inside the child would
+    // make the daemon's handoff blind. Keep the epoch for the life of this
+    // process and let a remote ban end it (the daemon respawns).
+    let keep_epoch = std::env::var_os("THEKVM_KEEP_EPOCH").is_some();
     let initial_address = address
         .map(str::trim)
         .filter(|a| !a.is_empty())
@@ -3232,7 +3237,9 @@ pub async fn connect(
                         eprintln!(
                             "THEKVM_STATUS waiting peer restarting or offline — reconnecting automatically…"
                         );
-                        link_id = Some(mint_epoch_id());
+                        if !keep_epoch {
+                            link_id = Some(mint_epoch_id());
+                        }
                     }
                     EitherOutcome::Topology(Ok(())) => return Ok(()),
                     EitherOutcome::Topology(Err(error)) => {
@@ -3242,7 +3249,9 @@ pub async fn connect(
                         }
                         tracing::warn!(%error, peer = %address, "topology loop exited with error; auto-reconnecting");
                         eprintln!("THEKVM_STATUS waiting {error:#}");
-                        link_id = Some(mint_epoch_id());
+                        if !keep_epoch {
+                            link_id = Some(mint_epoch_id());
+                        }
                     }
                 }
             }
@@ -3250,6 +3259,15 @@ pub async fn connect(
                 if is_link_ended_rejection(&error) {
                     if link_id.is_some_and(link_ended) {
                         eprintln!("THEKVM_STATUS {}", ban_ended_status(link_id));
+                        return Err(error);
+                    }
+                    // The daemon owns this epoch (pre-login child): a remote
+                    // ban is final, so exit and let the daemon respawn a child
+                    // with a fresh epoch it can track.
+                    if keep_epoch {
+                        eprintln!(
+                            "THEKVM_STATUS epoch ended remotely; exiting for the daemon to respawn"
+                        );
                         return Err(error);
                     }
                     // Remote ban from an earlier epoch before restart: mint a
@@ -12000,6 +12018,7 @@ pub async fn run() -> Result<()> {
                             .arg(epoch.to_string())
                             .env("THEKVM_DATA_DIR", &prelogin_dir)
                             .env("THEKVM_DAEMON_DIR", &prelogin_dir)
+                            .env("THEKVM_KEEP_EPOCH", "1")
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null());

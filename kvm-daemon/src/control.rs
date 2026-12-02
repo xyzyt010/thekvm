@@ -883,7 +883,11 @@ where
                 mode: current.mode,
                 allow_lock_screen_control: current.allow_lock_screen_control,
                 allow_prelogin_auto_connect: current.allow_prelogin_auto_connect,
-                prelogin_link_id: prelogin.as_ref().map(|(link_id, _)| *link_id),
+                // Advertise the epoch even when the child's lease has not
+                // (or no longer) registered: the desktop app only needs the
+                // epoch to arm on it, and a missing fingerprint just means
+                // the caller trusts the inbound peer instead.
+                prelogin_link_id: crate::service::prelogin_link_id(),
                 prelogin_peer_fingerprint: prelogin.map(|(_, fingerprint)| fingerprint),
                 auto_connect_address: current.auto_connect_address,
                 auto_connect_enabled: current.auto_connect_enabled,
