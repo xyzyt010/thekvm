@@ -386,6 +386,12 @@ pub struct DaemonStatus {
     pub listen_port: u16,
     pub mode: Mode,
     pub allow_lock_screen_control: bool,
+    /// Pre-login control opt-in (see `Config::allow_prelogin_auto_connect`).
+    /// The lock-screen opt-in and this one are set together; exposing both
+    /// lets the UI and diagnostics tell a half-configured station from a
+    /// deliberately disabled one. Defaults to false on older daemons.
+    #[serde(default)]
+    pub allow_prelogin_auto_connect: bool,
     pub auto_connect_address: Option<String>,
     #[serde(default = "default_auto_connect_enabled")]
     pub auto_connect_enabled: bool,

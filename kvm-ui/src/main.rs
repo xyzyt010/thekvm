@@ -3389,6 +3389,7 @@ fn set_daemon_offline(weak: &slint::Weak<AppWindow>, message: String) {
                 ui.set_connected(false);
                 ui.set_inbound_driving(false);
                 ui.set_outbound_driving(false);
+                ui.set_driving_fingerprint(SharedString::new());
                 ui.set_link_live(false);
                 ui.set_status_text(SharedString::from(message));
                 ui.set_incoming_pairing(SharedString::new());
@@ -3503,6 +3504,7 @@ fn refresh_grid_peers(weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<MeshState
             fingerprint: SharedString::from(own_fp.clone()),
             col,
             row,
+            is_self: true,
         });
     }
     for peer in peers {
@@ -3520,6 +3522,7 @@ fn refresh_grid_peers(weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<MeshState
             fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
             col,
             row,
+            is_self: false,
         });
     }
     let weak = weak.clone();
@@ -5407,7 +5410,7 @@ fn follow_link(
             {
                 ensure_station_arrangement(&link.node_name, &link.fingerprint_hex);
                 adopt_layout_fingerprint(&link.node_name, &link.fingerprint_hex);
-                set_session(weak, Some(link.node_name.clone()));
+                set_session(weak, Some(link.address.clone()));
                 // One-way honesty: a Be-controlled-only station never dials
                 // back, so the status must say one-way HERE (not just in
                 // ui.log) or the user pushes an edge that can never drive.
@@ -6702,10 +6705,13 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .filter(|(_, (_, addr, _, android))| {
             !*android && verified && !linked_addr.is_empty() && *addr == linked_addr
         })
-        .map(|(index, (name, addr, _, _))| ConnectedPeer {
+        .map(|(index, (name, addr, fp, _))| ConnectedPeer {
             name: SharedString::from(name.clone()),
             address: SharedString::from(addr.clone()),
             number: (index + 2) as i32,
+            fingerprint: SharedString::from(fp.clone()),
+            driving: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
+                && session_peer_addr().as_deref() == Some(addr.as_str()),
         })
         .collect();
     let connected_androids: Vec<SharedString> = names
@@ -7406,6 +7412,10 @@ fn set_session(weak: &slint::Weak<AppWindow>, address: Option<String>) {
     SESSION_ACTIVE.store(address.is_some(), std::sync::atomic::Ordering::Relaxed);
     SESSION_VERIFIED.store(address.is_some(), std::sync::atomic::Ordering::Relaxed);
     LINK_CONNECTING_UI.store(false, std::sync::atomic::Ordering::Relaxed);
+    // A link transition is never a driving handoff: the child reports
+    // "driving" only after the cursor actually crosses. Clearing here
+    // keeps a stale green dot off a dead/old link.
+    OUTBOUND_DRIVING.store(false, std::sync::atomic::Ordering::Relaxed);
     set_session_peer_addr(address.clone());
     refresh_roster(weak);
     let live = link_live();
@@ -7416,6 +7426,8 @@ fn set_session(weak: &slint::Weak<AppWindow>, address: Option<String>) {
                 // The session display settled (live or cleared): the
                 // first-connect spinner has done its job either way.
                 ui.set_link_connecting(false);
+                ui.set_outbound_driving(false);
+                ui.set_driving_fingerprint(SharedString::new());
                 match address {
                     Some(_address) => {
                         ui.set_session_active(true);
@@ -7444,6 +7456,7 @@ fn set_session(weak: &slint::Weak<AppWindow>, address: Option<String>) {
 fn set_session_connecting(weak: &slint::Weak<AppWindow>, address: &str) {
     SESSION_VERIFIED.store(false, std::sync::atomic::Ordering::Relaxed);
     LINK_CONNECTING_UI.store(true, std::sync::atomic::Ordering::Relaxed);
+    OUTBOUND_DRIVING.store(false, std::sync::atomic::Ordering::Relaxed);
     set_session_peer_addr(Some(address.to_owned()));
     refresh_roster(weak);
     let _ = slint::invoke_from_event_loop({
@@ -7457,6 +7470,8 @@ fn set_session_connecting(weak: &slint::Weak<AppWindow>, address: &str) {
                 ui.set_session_text(SharedString::from("Connecting…"));
                 ui.set_link_connecting(true);
                 ui.set_link_live(true);
+                ui.set_outbound_driving(false);
+                ui.set_driving_fingerprint(SharedString::new());
             }
         }
     });
@@ -7474,6 +7489,9 @@ fn set_session_connected(
     verified.store(true, std::sync::atomic::Ordering::Relaxed);
     SESSION_VERIFIED.store(true, std::sync::atomic::Ordering::Relaxed);
     LINK_CONNECTING_UI.store(false, std::sync::atomic::Ordering::Relaxed);
+    // A verified child starts on the local screen; "driving" arrives only
+    // when the cursor actually crosses.
+    OUTBOUND_DRIVING.store(false, std::sync::atomic::Ordering::Relaxed);
     set_session_peer_addr(Some(address.to_owned()));
     refresh_roster(weak);
     let current = session.lock().ok().is_some_and(|slot| {
@@ -7496,6 +7514,8 @@ fn set_session_connected(
                 ui.set_session_text(SharedString::from(""));
                 ui.set_link_connecting(false);
                 ui.set_link_live(true);
+                ui.set_outbound_driving(false);
+                ui.set_driving_fingerprint(SharedString::new());
             }
         }
     });
@@ -8420,16 +8440,39 @@ fn edge_ready_text() -> String {
 fn set_driving(weak: &slint::Weak<AppWindow>, text: String) {
     // The child stderr says "driving"/"local" on every handoff; expose the
     // boolean and pulse the edges on transitions so the user sees the
-    // crossing happen. The text keeps driving the UI copy.
+    // crossing happen. The green/yellow dot in the Computers rows and the
+    // multi-node grid is the only place the driven machine is named now.
     let driving = !text.is_empty();
     let previous = OUTBOUND_DRIVING.swap(driving, std::sync::atomic::Ordering::SeqCst);
     let live = link_live();
+    // Resolve the peer this machine is driving to its fingerprint so the
+    // dots can paint. The roster is populated by the poll loop; fall back
+    // to the peer book when a very fresh link has not been polled yet.
+    let driving_fingerprint = if driving {
+        session_peer_addr()
+            .map(|address| {
+                roster_peers_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|peers| {
+                        peers
+                            .iter()
+                            .find(|(_, peer_address, _, _)| *peer_address == address)
+                            .map(|(_, _, fingerprint, _)| fingerprint.clone())
+                    })
+                    .or_else(|| fingerprint_for_address(&data_dir(), &address))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_outbound_driving(driving);
-                ui.set_driving_text(SharedString::from(text));
+                ui.set_driving_fingerprint(SharedString::from(driving_fingerprint));
                 if driving != previous {
                     ui.set_crossing_pulse(true);
                 }
@@ -8437,6 +8480,9 @@ fn set_driving(weak: &slint::Weak<AppWindow>, text: String) {
             }
         }
     });
+    // The connected-peer rows carry a per-row `driving` flag; rebuild
+    // them on every handoff so the dot flips without waiting for a poll.
+    refresh_roster(weak);
 }
 
 fn set_status(weak: &slint::Weak<AppWindow>, text: String) {

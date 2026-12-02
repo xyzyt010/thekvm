@@ -881,6 +881,7 @@ where
                 listen_port: current.listen_port,
                 mode: current.mode,
                 allow_lock_screen_control: current.allow_lock_screen_control,
+                allow_prelogin_auto_connect: current.allow_prelogin_auto_connect,
                 auto_connect_address: current.auto_connect_address,
                 auto_connect_enabled: current.auto_connect_enabled,
                 controller_paused_peers: crate::service::paused_peer_list(),

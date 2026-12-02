@@ -136,6 +136,9 @@ struct GridPeer {
     fingerprint: string,
     col: int,
     row: int,
+    // True for the "This computer" tile; remote tiles carry the driving
+    // dot, this one never does.
+    is-self: bool,
 }
 
 struct TrustedPeer {
@@ -154,6 +157,11 @@ struct ConnectedPeer {
     name: string,
     address: string,
     number: int,
+    fingerprint: string,
+    // True while THIS computer is actively driving that peer. The row
+    // dot is green then, yellow when the peer is linked but the cursor
+    // is not on it (CON-02).
+    driving: bool,
 }
 
 // Minimal modern line icons: plus (add), trash (delete), radar
@@ -2001,7 +2009,11 @@ export component AppWindow inherits Window {
     in-out property <int> our-mode: 0;
     in-out property <int> peer-mode: 0;
     in-out property <bool> edge-active: false;
-    in-out property <string> driving-text: "";
+    // Fingerprint of the computer THIS machine is actively driving right
+    // now, or "" when the cursor is local. The Computers rows and the
+    // multi-node grid paint their status dot from this: green for the
+    // machine being driven, yellow for every linked machine that is not.
+    in-out property <string> driving-fingerprint: "";
     // True while a live inbound session from the peer has demonstrably taken
     // the cursor AND sent input recently (peer is actively driving).
     in-out property <bool> inbound-driving: false;
@@ -2624,7 +2636,9 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: #22c55e;
+                                // Green only while this computer is driving
+                                // that peer; linked-but-idle is yellow.
+                                background: peer.driving ? #22c55e : #facc15;
                             }
                         }
                         Text {
@@ -2672,7 +2686,7 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: #22c55e;
+                                background: root.driving-fingerprint != "" ? #22c55e : #facc15;
                             }
                         }
                         Text {
@@ -2761,14 +2775,6 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if driving-text != "" : Text {
-                        vertical-stretch: 0;
-                        text: driving-text;
-                        color: #34d399;
-                        font-size: 15px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
                     Text {
                         vertical-stretch: 0;
                         text: session-text;
@@ -3121,7 +3127,7 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: #22c55e;
+                                background: peer.driving ? #22c55e : #facc15;
                             }
                         }
                         Text {
@@ -3712,13 +3718,9 @@ export component AppWindow inherits Window {
                         to-left => { place-peer-left(); }
                         to-right => { place-peer-right(); }
                     }
-                    // Live cue for who has the cursor right now. Honest about
-                    // which computer currently makes this screen respond.
-                    if root.outbound-driving : Text {
-                        vertical-stretch: 0;
-                        text: "You are driving " + root.linked-peer-name;
-                        color: #22c55e; font-size: 15px; font-weight: 700;
-                    }
+                    // Live cue for the opposite direction: the peer has the
+                    // cursor on this computer. Our own driving is the green
+                    // dot in the Computers rows, not a text line.
                     if !root.outbound-driving && root.inbound-driving : Text {
                         vertical-stretch: 0;
                         text: root.linked-peer-name + " is driving this computer";
@@ -3771,13 +3773,6 @@ export component AppWindow inherits Window {
                                 place-peer-right();
                             }
                         }
-                    }
-                    if driving-text != "" : Text {
-                        vertical-stretch: 0;
-                        text: driving-text;
-                        color: #22c55e;
-                        font-size: 15px;
-                        font-weight: 700;
                     }
 
                     // ---- Multi-node grid (opt-in; 2-device stays default) ----
@@ -4916,6 +4911,15 @@ export component AppWindow inherits Window {
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                     overflow: elide;
+                                }
+                                // Same green/yellow driving cue as the
+                                // Computers rows: green only for the
+                                // computer this machine is driving now.
+                                if !node.is-self : Rectangle {
+                                    x: 98px; y: 6px;
+                                    width: 8px; height: 8px;
+                                    border-radius: 4px;
+                                    background: node.fingerprint == root.driving-fingerprint ? #22c55e : #facc15;
                                 }
                             }
                         }

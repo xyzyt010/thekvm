@@ -1368,8 +1368,6 @@ pub(crate) fn resume_all_controllers() {
     }
 }
 
-
-
 /// Snapshot for the status frame (the UI shows it in the auto-connect note).
 pub(crate) fn paused_peer_list() -> Vec<String> {
     paused_peers()
@@ -1487,8 +1485,6 @@ fn peer_fingerprint_for_address(peers: &PeerBook, address: &str) -> Option<Strin
         })
         .map(|peer| peer.fingerprint_hex.clone())
 }
-
-
 
 /// True when an interactive desktop user is logged in on this machine.
 /// The pre-login controller must only drive while NOBODY is logged in:
@@ -1768,6 +1764,55 @@ pub(crate) fn screen_locked() -> bool {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) fn interactive_session_active() -> bool {
     false
+}
+
+/// What the Linux pre-login auto-connect loop should do with its supervised
+/// `connect` child this tick.
+///
+/// The child owns the live link, so the only safe way to hand control to the
+/// desktop app is to let the app's own dial-back replace the child's
+/// `LinkLease` first. Killing the child on the login edge (the old behavior)
+/// ran the daemon's full link teardown on both sides, then refused the peer's
+/// redial until the app registered presence - the reported "connected for a
+/// second, disconnected, reconnected after logging in" restart trap.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloginChildAction {
+    /// Keep driving (unattended, or locked with no app).
+    Run,
+    /// The app is present: give its poll loop a moment to adopt the live
+    /// epoch, then stop the pre-login child.
+    Handoff,
+    /// A user just logged in but the app has not registered presence yet:
+    /// keep the live link up while the desktop starts.
+    Bridge,
+    /// Pre-login control is disabled or has no target: stop the child now.
+    Stop,
+}
+
+/// Pure decision behind [`PreloginChildAction`], so the login handoff is
+/// tested instead of hoped for.
+#[cfg(any(target_os = "linux", test))]
+fn prelogin_child_action(
+    configured: bool,
+    unattended: bool,
+    present: bool,
+    interactive: bool,
+    locked: bool,
+) -> PreloginChildAction {
+    if !configured {
+        return PreloginChildAction::Stop;
+    }
+    if unattended {
+        return PreloginChildAction::Run;
+    }
+    if present {
+        return PreloginChildAction::Handoff;
+    }
+    if interactive && !locked {
+        return PreloginChildAction::Bridge;
+    }
+    PreloginChildAction::Stop
 }
 
 /// Whether a trusted peer may open a control channel while nobody is
@@ -10138,11 +10183,7 @@ impl FilesAssembly {
         chunks: u32,
         max_bytes: u64,
     ) -> FilesFeed {
-        if !self.active
-            || revision != self.revision
-            || chunks == 0
-            || name.trim().is_empty()
-        {
+        if !self.active || revision != self.revision || chunks == 0 || name.trim().is_empty() {
             return FilesFeed::Dropped;
         }
         let aggregate = self.aggregate_bytes.saturating_add(total_bytes);
@@ -11749,6 +11790,11 @@ pub async fn run() -> Result<()> {
         let prelogin_dir = dir.clone();
         tokio::spawn(async move {
             let mut child_proc: Option<std::process::Child> = None;
+            // Login handoff deadlines (see PreloginChildAction). The child
+            // holds the live link, so it must outlive the instant the user
+            // logs in and the desktop app is still starting.
+            let mut app_handoff: Option<Instant> = None;
+            let mut login_bridge: Option<Instant> = None;
             // Wait 3s at boot before starting pre-login capture so an
             // already-logging-in desktop UI can claim presence first.
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -11776,7 +11822,9 @@ pub async fn run() -> Result<()> {
                 // Locked console counts as unattended on both OSes: the
                 // lock-screen opt-in is exactly the permission to drive a
                 // machine nobody is sitting at.
-                let unattended = !present && (!interactive_session_active() || screen_locked());
+                let interactive = interactive_session_active();
+                let locked = screen_locked();
+                let unattended = !present && (!interactive || locked);
                 let target_address = cfg
                     .auto_connect_address
                     .clone()
@@ -11793,20 +11841,71 @@ pub async fn run() -> Result<()> {
                 // again, and the pre-login opt-in below is the standing
                 // instruction to drive this machine at boot. Honouring it
                 // here is what stranded the machine one-way.
-                let should_run = unattended
-                    && cfg.auto_connect_enabled
+                let configured = cfg.auto_connect_enabled
                     && cfg.allow_prelogin_auto_connect
                     && cfg.allow_lock_screen_control
                     && mode_allows_outgoing(cfg.mode)
-                    && (cfg.auto_connect_address.is_some() || !book.peers.is_empty());
-                if !should_run {
+                    && target_address.is_some();
+                let action =
+                    prelogin_child_action(configured, unattended, present, interactive, locked);
+                if action != PreloginChildAction::Run {
                     if let Some(mut c) = child_proc.take() {
-                        tracing::info!("stopping pre-login auto-connect child (desktop UI present or disabled)");
+                        let now = Instant::now();
+                        let keep = match action {
+                            // The app is here: its poll loop dials back on
+                            // the live epoch, and that child's LinkLease
+                            // replaces ours. Eight seconds is several poll
+                            // ticks; ending ours then is a clean handoff
+                            // instead of a full link teardown.
+                            PreloginChildAction::Handoff => {
+                                let first = app_handoff.is_none();
+                                let deadline = *app_handoff
+                                    .get_or_insert_with(|| now + Duration::from_secs(8));
+                                if first {
+                                    tracing::info!(
+                                        "pre-login child kept briefly: handing the live link to the desktop app"
+                                    );
+                                }
+                                now < deadline
+                            }
+                            // The user just logged in and the desktop app
+                            // has not registered presence yet. The pre-login
+                            // child IS the live link right now; killing it
+                            // immediately drops the peer mid-use and the
+                            // daemon refuses the peer's redial until the app
+                            // starts. Bridge that window (bounded, so a
+                            // never-started app cannot leave a pre-login
+                            // link up forever).
+                            PreloginChildAction::Bridge => {
+                                let first = login_bridge.is_none();
+                                let deadline = *login_bridge
+                                    .get_or_insert_with(|| now + Duration::from_secs(300));
+                                if first {
+                                    tracing::info!(
+                                        "pre-login child kept across login: bridging until the desktop app starts"
+                                    );
+                                }
+                                now < deadline
+                            }
+                            PreloginChildAction::Stop => false,
+                            PreloginChildAction::Run => true,
+                        };
+                        if keep {
+                            child_proc = Some(c);
+                            continue;
+                        }
+                        tracing::info!(
+                            "stopping pre-login auto-connect child (handoff complete or pre-login control disabled)"
+                        );
                         let _ = c.kill();
                         let _ = c.wait();
                     }
+                    app_handoff = None;
+                    login_bridge = None;
                     continue;
                 }
+                app_handoff = None;
+                login_bridge = None;
                 if let Some(c) = child_proc.as_mut() {
                     if let Ok(Some(_)) = c.try_wait() {
                         child_proc = None;
@@ -16718,6 +16817,44 @@ mod tests {
         // ordinary session on EVERY OS: the sender must never kill an
         // otherwise valid desktop session because one checkbox differs.
         assert!(!validate_input_capability(&locked_off, true).unwrap());
+    }
+
+    #[test]
+    fn prelogin_child_bridges_login_until_the_desktop_app_appears() {
+        use super::prelogin_child_action;
+        use super::PreloginChildAction::{Bridge, Handoff, Run, Stop};
+        // Unattended greeter/lock screen: the service controller runs.
+        assert_eq!(prelogin_child_action(true, true, false, false, false), Run);
+        // A user logged in but the app has not registered presence yet:
+        // keep the live link up instead of tearing it down on the login
+        // edge (the restart trap).
+        assert_eq!(
+            prelogin_child_action(true, false, false, true, false),
+            Bridge
+        );
+        // The app is here: hand the epoch over, then stop the child.
+        assert_eq!(
+            prelogin_child_action(true, false, true, true, false),
+            Handoff
+        );
+        // Locked with the app present: the app owns the link, hand off.
+        assert_eq!(
+            prelogin_child_action(true, false, true, true, true),
+            Handoff
+        );
+        // Disabled config (or no target) always stops the child, even if
+        // the station looks unattended.
+        assert_eq!(
+            prelogin_child_action(false, true, false, false, false),
+            Stop
+        );
+        assert_eq!(
+            prelogin_child_action(false, false, false, true, false),
+            Stop
+        );
+        // No interactive session, no app, not locked (between greeter
+        // sessions): nothing to bridge, so stop.
+        assert_eq!(prelogin_child_action(true, false, false, false, false), Stop);
     }
 
     #[test]
