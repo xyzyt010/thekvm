@@ -930,6 +930,24 @@ pub(crate) fn lease_begin(fingerprint_hex: &str, address: &str, link_id: Option<
     id
 }
 
+/// Live lease ids for one link epoch. A desktop dial-back on the same
+/// epoch replaces the pre-login child's record (new id), which the login
+/// handoff uses as its "the app owns this link now" signal. The epoch is
+/// unique, so this works even after the child heals a placeholder address.
+#[cfg(target_os = "linux")]
+fn outbound_lease_ids(link_id: u64) -> Vec<u64> {
+    let Ok(leases) = outbound_lease_slot().lock() else {
+        return Vec::new();
+    };
+    let mut ids: Vec<u64> = leases
+        .values()
+        .filter(|lease| lease.link_id == Some(link_id))
+        .map(|lease| lease.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Refresh one link lease. False means the record was replaced or removed.
 pub(crate) fn lease_touch(fingerprint_hex: &str, link_id: Option<u64>, id: u64) -> bool {
     if let Ok(mut leases) = outbound_lease_slot().lock() {
@@ -11790,6 +11808,12 @@ pub async fn run() -> Result<()> {
         let prelogin_dir = dir.clone();
         tokio::spawn(async move {
             let mut child_proc: Option<std::process::Child> = None;
+            // The epoch this child minted/owns, and the daemon lease ids
+            // that were live for it when the desktop app appeared. A
+            // same-epoch dial-back replaces that lease, so a changed id is
+            // proof the app now owns the link (killing the child is safe).
+            let mut prelogin_epoch: Option<u64> = None;
+            let mut handoff_leases: Option<Vec<u64>> = None;
             // Login handoff deadlines (see PreloginChildAction). The child
             // holds the live link, so it must outlive the instant the user
             // logs in and the desktop app is still starting.
@@ -11854,19 +11878,42 @@ pub async fn run() -> Result<()> {
                         let keep = match action {
                             // The app is here: its poll loop dials back on
                             // the live epoch, and that child's LinkLease
-                            // replaces ours. Eight seconds is several poll
-                            // ticks; ending ours then is a clean handoff
-                            // instead of a full link teardown.
+                            // replaces ours. Wait for that replacement
+                            // instead of a fixed 8s: the desktop app can
+                            // take tens of seconds to start (autologin,
+                            // slow session, first-run window), and killing
+                            // the child before its replacement lands is
+                            // exactly the login-edge drop this handoff is
+                            // meant to remove. The deadline is only a
+                            // fallback for an app that never dials.
                             PreloginChildAction::Handoff => {
                                 let first = app_handoff.is_none();
                                 let deadline = *app_handoff
-                                    .get_or_insert_with(|| now + Duration::from_secs(8));
+                                    .get_or_insert_with(|| now + Duration::from_secs(60));
                                 if first {
                                     tracing::info!(
                                         "pre-login child kept briefly: handing the live link to the desktop app"
                                     );
                                 }
-                                now < deadline
+                                let current =
+                                    prelogin_epoch.map(outbound_lease_ids).unwrap_or_default();
+                                if handoff_leases.is_none() && !current.is_empty() {
+                                    // First sighting of the child's own
+                                    // lease: remember it and wait for the
+                                    // app's replacement.
+                                    handoff_leases = Some(current);
+                                    now < deadline
+                                } else if handoff_leases
+                                    .as_ref()
+                                    .is_some_and(|held| held != &current)
+                                {
+                                    tracing::info!(
+                                        "desktop app adopted the pre-login link; stopping the child"
+                                    );
+                                    false
+                                } else {
+                                    now < deadline
+                                }
                             }
                             // The user just logged in and the desktop app
                             // has not registered presence yet. The pre-login
@@ -11899,22 +11946,31 @@ pub async fn run() -> Result<()> {
                         );
                         let _ = c.kill();
                         let _ = c.wait();
+                        prelogin_epoch = None;
                     }
                     app_handoff = None;
                     login_bridge = None;
+                    handoff_leases = None;
                     continue;
                 }
                 app_handoff = None;
                 login_bridge = None;
+                handoff_leases = None;
                 if let Some(c) = child_proc.as_mut() {
                     if let Ok(Some(_)) = c.try_wait() {
                         child_proc = None;
+                        prelogin_epoch = None;
                     }
                 }
                 if child_proc.is_none() {
                     if let Ok(exe) = std::env::current_exe() {
+                        // Mint the epoch here so the daemon can recognise
+                        // the app's same-epoch dial-back by its lease id.
+                        let epoch = mint_epoch_id();
                         let mut cmd = std::process::Command::new(exe);
                         cmd.arg("connect")
+                            .arg("--link-id")
+                            .arg(epoch.to_string())
                             .env("THEKVM_DATA_DIR", &prelogin_dir)
                             .env("THEKVM_DAEMON_DIR", &prelogin_dir)
                             .stdin(std::process::Stdio::null())
@@ -11928,6 +11984,7 @@ pub async fn run() -> Result<()> {
                         if let Ok(spawned) = cmd.spawn() {
                             tracing::info!("started pre-login lockscreen auto-connect child");
                             child_proc = Some(spawned);
+                            prelogin_epoch = Some(epoch);
                         }
                     }
                 }
@@ -16854,7 +16911,10 @@ mod tests {
         );
         // No interactive session, no app, not locked (between greeter
         // sessions): nothing to bridge, so stop.
-        assert_eq!(prelogin_child_action(true, false, false, false, false), Stop);
+        assert_eq!(
+            prelogin_child_action(true, false, false, false, false),
+            Stop
+        );
     }
 
     #[test]
