@@ -711,3 +711,32 @@ Verified: dist/win-v26-main.png and dist/mint-v26-main.png (yellow linked
 dot); the green driving state is the same `driving-fingerprint` path and
 needs a physical edge cross to capture (synthetic XTest motion is ignored by
 the edge detector).
+
+### Pass 18 - file paste in Thunar/Nautilus (shipped)
+
+Copying a file on Windows and pasting it in Thunar on Mint said "clipboard
+is empty" while text worked. The bytes were never the problem: the peer file
+frames arrived, the daemon staged them (`peer file staged`, `peer file
+clipboard ready`), and the UI applied them (`applied peer files paste`). The
+X11 file-selection owner then released CLIPBOARD instantly: it captured the
+pre-increment `FILES_OWNER_GENERATION`, so its first loop check
+(`generation != FILES_OWNER_GENERATION`) was true and the thread returned,
+dropping the selection before any paste could ask for it.
+
+- Capture the post-increment generation so the owner stays alive until
+  another app takes the selection.
+- Advertise and serve `x-special/gnome-copied-files` (`copy\n` + the URI
+  list), the target Thunar and Nautilus paste from, alongside
+  `text/uri-list`; read it back when another app offers only that target.
+
+Verified on Mint after a Windows file copy: the staged file appears under
+`~/.config/thekvm/clipboard-relay/<batch>/0000/`, CLIPBOARD has an owner, and
+TARGETS lists `text/uri-list` and `x-special/gnome-copied-files`; both serve
+the file URI. The reverse direction lands as `CF_HDROP` on Windows (Windows
+UI: `applied peer files paste`).
+
+Deployed: Windows daemon `4a6a410d4f89a4a290ebe8536923db40c8592f9937ac15ce28a52abf3cbfb4cc`,
+Windows UI `3a54e44b679bf49e8f6e21bdbb5c8b181b5f1631a2e709aa75b249f1ee8914d8`;
+Mint daemon `70e53decd36849c89434084210152badb638d27ff9d847085da6441b646d1e24`,
+Mint UI `475928e5f57096ed6d1e6ea99d465827a9068dcbcd32b84cd3dd06b26378b857`.
+Release assets: Windows zip `2f60f213...`, tar `985de255...`, deb `47252293...`.
