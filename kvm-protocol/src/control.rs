@@ -392,6 +392,14 @@ pub struct DaemonStatus {
     /// deliberately disabled one. Defaults to false on older daemons.
     #[serde(default)]
     pub allow_prelogin_auto_connect: bool,
+    /// Epoch and peer fingerprint of the live pre-login auto-connect
+    /// child, when one is running. The desktop app dials back on this
+    /// epoch so its lease replaces the child's instead of opening a
+    /// second link (the login handoff). Older daemons omit both.
+    #[serde(default)]
+    pub prelogin_link_id: Option<u64>,
+    #[serde(default)]
+    pub prelogin_peer_fingerprint: Option<String>,
     pub auto_connect_address: Option<String>,
     #[serde(default = "default_auto_connect_enabled")]
     pub auto_connect_enabled: bool,

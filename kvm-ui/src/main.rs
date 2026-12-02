@@ -5594,6 +5594,19 @@ fn follow_link(
         }
         if attempt {
             if let Some(link) = inbound {
+                // A live pre-login child already owns the link. Dial back
+                // on ITS epoch (when it is this peer) so the daemon lease
+                // is replaced in place; the daemon can then stop the
+                // child without tearing the link down. Without this the
+                // app's own epoch opens a second link and the child's
+                // teardown is delayed to the fallback.
+                let dial_epoch = status
+                    .prelogin_link_id
+                    .filter(|_| {
+                        status.prelogin_peer_fingerprint.as_deref()
+                            == Some(link.fingerprint_hex.as_str())
+                    })
+                    .or(link.link_id);
                 if autoconnect_banned(&link.address) {
                     ui_log(&format!(
                         "link: not dialling back {} at {} — this app run banned auto-connect for this peer (relaunch to re-arm)",
@@ -5606,10 +5619,18 @@ fn follow_link(
                     ));
                 } else {
                     ui_log(&format!(
-                        "link: dialling back {} at {} for two-way edge",
-                        link.node_name, link.address
+                        "link: dialling back {} at {} for two-way edge{}",
+                        link.node_name,
+                        link.address,
+                        if status.prelogin_link_id.is_some()
+                            && dial_epoch == status.prelogin_link_id
+                        {
+                            " (pre-login epoch)"
+                        } else {
+                            ""
+                        }
                     ));
-                    spawn_dial_back(weak, session, pending, data_dir, link.address, link.link_id);
+                    spawn_dial_back(weak, session, pending, data_dir, link.address, dial_epoch);
                 }
             }
         }

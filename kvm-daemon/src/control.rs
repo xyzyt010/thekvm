@@ -870,6 +870,7 @@ where
         ControlRequest::Status => {
             let current = config.read().await.clone();
             let peer_count = peers.read().await.peers.len();
+            let prelogin = crate::service::prelogin_link();
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -882,6 +883,8 @@ where
                 mode: current.mode,
                 allow_lock_screen_control: current.allow_lock_screen_control,
                 allow_prelogin_auto_connect: current.allow_prelogin_auto_connect,
+                prelogin_link_id: prelogin.as_ref().map(|(link_id, _)| *link_id),
+                prelogin_peer_fingerprint: prelogin.map(|(_, fingerprint)| fingerprint),
                 auto_connect_address: current.auto_connect_address,
                 auto_connect_enabled: current.auto_connect_enabled,
                 controller_paused_peers: crate::service::paused_peer_list(),

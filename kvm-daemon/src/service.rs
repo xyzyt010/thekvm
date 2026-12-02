@@ -997,6 +997,30 @@ pub(crate) fn outbound_epoch_live(fingerprint_hex: &str, link_id: u64) -> bool {
     outbound_epoch_owner(link_id).is_some_and(|owner| owner.eq_ignore_ascii_case(fingerprint_hex))
 }
 
+/// Epoch of the live pre-login child, if any (0 means none). Exposed in
+/// `DaemonStatus` so the desktop app dials back on the SAME epoch and its
+/// lease replaces the child's instead of opening a second link.
+static PRELOGIN_LINK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn set_prelogin_link_id(link_id: Option<u64>) {
+    PRELOGIN_LINK_ID.store(link_id.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn prelogin_link_id() -> Option<u64> {
+    match PRELOGIN_LINK_ID.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        id => Some(id),
+    }
+}
+
+/// The live pre-login child's epoch and peer fingerprint, resolved from
+/// its daemon lease. None when no child or its lease has not registered.
+pub(crate) fn prelogin_link() -> Option<(u64, String)> {
+    let link_id = prelogin_link_id()?;
+    outbound_epoch_owner(link_id).map(|fingerprint| (link_id, fingerprint))
+}
+
 /// Remove and return the lease matching an epoch or address (Disconnect
 /// path). Removing it here makes the child's later EOF a no-op.
 pub(crate) fn take_lease(link_id: Option<u64>, address: Option<&str>) -> Option<LeaseInfo> {
@@ -11829,6 +11853,7 @@ pub async fn run() -> Result<()> {
                             let _ = c.kill();
                             let _ = c.wait();
                         }
+                        set_prelogin_link_id(None);
                         return;
                     }
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -11947,6 +11972,7 @@ pub async fn run() -> Result<()> {
                         let _ = c.kill();
                         let _ = c.wait();
                         prelogin_epoch = None;
+                        set_prelogin_link_id(None);
                     }
                     app_handoff = None;
                     login_bridge = None;
@@ -11960,6 +11986,7 @@ pub async fn run() -> Result<()> {
                     if let Ok(Some(_)) = c.try_wait() {
                         child_proc = None;
                         prelogin_epoch = None;
+                        set_prelogin_link_id(None);
                     }
                 }
                 if child_proc.is_none() {
@@ -11985,6 +12012,7 @@ pub async fn run() -> Result<()> {
                             tracing::info!("started pre-login lockscreen auto-connect child");
                             child_proc = Some(spawned);
                             prelogin_epoch = Some(epoch);
+                            set_prelogin_link_id(Some(epoch));
                         }
                     }
                 }
