@@ -602,6 +602,9 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     };
     let clipboard = intern(b"CLIPBOARD")?;
     let uri_list = intern(b"text/uri-list")?;
+    // Thunar/Nautilus publish file copies under this GNOME target; try it
+    // after text/uri-list so copies from those file managers are readable.
+    let gnome_copied = intern(b"x-special/gnome-copied-files")?;
     let owner = connection
         .get_selection_owner(clipboard)
         .ok()?
@@ -631,70 +634,76 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
         .ok()?
         .check()
         .ok()?;
-    connection
-        .convert_selection(window, clipboard, uri_list, property, x11rb::CURRENT_TIME)
-        .ok()?
-        .check()
-        .ok()?;
-    // Fail fast. This runs on the same thread that must offer text; a
-    // 2 s stall whenever the owner does not answer a uri-list conversion
-    // made every text copy behind it feel dead. A compliant owner replies
-    // immediately; 400 ms is already generous.
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
-    let mut converted = false;
-    while std::time::Instant::now() < deadline {
-        match connection.poll_for_event() {
-            Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
-                if event.requestor == window && event.property == property =>
-            {
-                converted = event.selection == clipboard;
-                break;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => break,
-        }
-    }
-    if !converted {
-        let _ = connection.destroy_window(window);
-        return None;
-    }
-    // `long_length` counts 32-bit units: 262144 => 1 MiB of URI text.
-    let reply = connection
-        .get_property(false, window, property, x11rb::NONE, 0, 262_144)
-        .ok()?
-        .reply()
-        .ok()?;
-    let _ = connection.destroy_window(window);
-    if reply.format != 8 {
-        return None;
-    }
-    let bytes: Vec<u8> = reply.value;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    // Fail fast per target. This runs on the same thread that must offer
+    // text; a 2 s stall whenever an owner does not answer a conversion made
+    // every text copy behind it feel dead. A compliant owner replies
+    // immediately; 400 ms is already generous. Try text/uri-list first,
+    // then the GNOME target Thunar/Nautilus publish.
+    let mut resolved: Option<Vec<std::path::PathBuf>> = None;
+    for target in [uri_list, gnome_copied] {
+        let Ok(cookie) =
+            connection.convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
+        else {
+            continue;
+        };
+        if cookie.check().is_err() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("file://") {
-            if let Some(path) = file_uri_decode(rest) {
-                paths.push(path);
+        let deadline = std::time::Instant::now() + Duration::from_millis(400);
+        let mut converted = false;
+        while std::time::Instant::now() < deadline {
+            match connection.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
+                    if event.requestor == window && event.property == property =>
+                {
+                    converted = event.selection == clipboard;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
             }
         }
+        if !converted {
+            continue;
+        }
+        // `long_length` counts 32-bit units: 262144 => 1 MiB of URI text.
+        let reply = connection
+            .get_property(false, window, property, x11rb::NONE, 0, 262_144)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 8 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&reply.value);
+        let mut paths = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("file://") {
+                if let Some(path) = file_uri_decode(rest) {
+                    paths.push(path);
+                }
+            }
+        }
+        if !paths.is_empty() {
+            resolved = Some(paths);
+            break;
+        }
     }
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths)
-    }
+    let _ = connection.destroy_window(window);
+    resolved
 }
 
 #[cfg(target_os = "linux")]
 static FILES_OWNER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Publish `paths` as the X11 CLIPBOARD selection (text/uri-list). The
-/// selection owner must keep serving pastes until another app takes
+/// Publish `paths` as the X11 CLIPBOARD selection (`text/uri-list` plus the
+/// GNOME `x-special/gnome-copied-files` target Thunar/Nautilus paste from).
+/// The selection owner must keep serving pastes until another app takes
 /// ownership, so this spawns a dedicated thread per apply; the previous
 /// owner hears SelectionClear and exits, and a generation counter makes
 /// superseded owners exit too (CB-11 documented adaptation).
@@ -707,7 +716,12 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
             "no X display for file clipboard".into(),
         ));
     }
-    let generation = FILES_OWNER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let generation = FILES_OWNER_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        // Compare against the value AFTER this publish: the owner thread's
+        // first loop check must pass, or it releases the selection the
+        // instant it takes it (files then paste as "clipboard is empty").
+        .wrapping_add(1);
     let paths = paths.to_vec();
     std::thread::Builder::new()
         .name("thekvm-clipboard-file-owner".into())
@@ -741,6 +755,7 @@ fn serve_file_selection(
     };
     let clipboard = intern(b"CLIPBOARD")?;
     let uri_list = intern(b"text/uri-list")?;
+    let gnome_copied = intern(b"x-special/gnome-copied-files")?;
     let utf8_string = intern(b"UTF8_STRING")?;
     let targets = intern(b"TARGETS")?;
     let timestamp_atom = intern(b"TIMESTAMP")?;
@@ -780,6 +795,16 @@ fn serve_file_selection(
         .map(|path| format!("file://{}\r\n", file_uri_encode(path)))
         .collect::<String>()
         .into_bytes();
+    // Thunar and Nautilus paste files from this GNOME-specific target (a
+    // `copy`/`cut` verb, newline, then the same URI list). Advertising only
+    // `text/uri-list` makes their Paste stay greyed or report "clipboard is
+    // empty".
+    let gnome_payload: Vec<u8> = {
+        let mut payload = Vec::with_capacity(uri_payload.len() + 5);
+        payload.extend_from_slice(b"copy\n");
+        payload.extend_from_slice(&uri_payload);
+        payload
+    };
     use x11rb::protocol::xproto::{EventMask, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
     fn send_selection_notify(
         connection: &x11rb::rust_connection::RustConnection,
@@ -827,9 +852,11 @@ fn serve_file_selection(
         match event {
             x11rb::protocol::Event::SelectionRequest(event) => {
                 use x11rb::protocol::xproto::{EventMask, PropMode, SelectionNotifyEvent};
-                let ok = event.target == uri_list || event.target == utf8_string;
+                let ok = event.target == uri_list
+                    || event.target == utf8_string
+                    || event.target == gnome_copied;
                 if event.target == targets {
-                    let list = [targets, uri_list, utf8_string, timestamp_atom];
+                    let list = [targets, uri_list, gnome_copied, utf8_string, timestamp_atom];
                     let bytes: Vec<u8> = list.iter().flat_map(|atom| atom.to_le_bytes()).collect();
                     let _ = connection.change_property(
                         PropMode::REPLACE,
@@ -842,14 +869,19 @@ fn serve_file_selection(
                     );
                     let _ = send_selection_notify(&connection, event.requestor, &event);
                 } else if ok {
+                    let payload = if event.target == gnome_copied {
+                        &gnome_payload
+                    } else {
+                        &uri_payload
+                    };
                     let _ = connection.change_property(
                         PropMode::REPLACE,
                         event.requestor,
                         event.property,
                         event.target,
                         8,
-                        uri_payload.len() as u32,
-                        &uri_payload,
+                        payload.len() as u32,
+                        payload,
                     );
                     let _ = send_selection_notify(&connection, event.requestor, &event);
                 } else {
