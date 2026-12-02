@@ -658,3 +658,56 @@ Deployed: Windows daemon `ea71c6de...`, Mint daemon `78af2b20...`. Both UIs
 restarted, `active_session_count: 2` in both directions, presence lease held,
 no paused peers, both flags on. Verified: dist/win-v25-main.png,
 dist/mint-v25-final.png.
+
+### Pass 17 - login handoff adopts the pre-login epoch; green/yellow driving dot (shipped)
+
+The login-edge drop had three layers, found by reading the live journals and
+the child command lines rather than the code comments.
+
+1. **The pre-login child was killed on a fixed timer.** The daemon gave the
+   desktop app 8s to dial back on the child's epoch, but a cold Slint start
+   took ~25s on Mint. The child died before its `LinkLease` was replaced, the
+   daemon ran the full teardown on both sides, and the peer waited for the
+   UI's fresh dial. The pre-login loop now mints the child's epoch and passes
+   `--link-id`; on login it keeps the child until the app's same-epoch
+   dial-back replaces that lease, then stops it. The child's `lease_end`
+   returns `None`, so no teardown runs. 60s is only a fallback.
+
+2. **The app never learned the child's epoch.** Even with (1), the app dialed
+   back on the epoch it saw on the inbound half or minted a fresh one, so its
+   lease had a different key and the handoff check could never see a
+   replacement. `DaemonStatus` now exposes `prelogin_link_id` (from the
+   daemon's atomic, so a missing lease cannot hide it) and
+   `prelogin_peer_fingerprint`; the UI prefers that epoch when the inbound
+   peer matches, so its dial-back replaces the child's lease in place.
+
+3. **The desktop app's own auto-connect raced the child.** Starting the UI
+   minted a fresh epoch while the pre-login child still owned the link - the
+   double-Connect churn. The UI now skips both its startup and poll
+   auto-connect while `prelogin_link_id` is live and arms on that epoch
+   instead. A daemon-spawned pre-login child also keeps its epoch across
+   reconnects (`THEKVM_KEEP_EPOCH`); a remote ban ends it so the daemon
+   respawns a child with a fresh epoch it can track.
+
+4. **The Computers rows and the multi-node grid use a green/yellow dot.**
+   Green only while this computer is actively driving that peer (the outbound
+   child's `THEKVM_STATUS driving <name>`), yellow when linked but idle. The
+   old green driving text is gone; the teal "X is driving this computer"
+   inbound cue stays.
+
+Live greeter -> login run (temporary LightDM autologin, removed afterwards):
+`pre-login child kept across login: bridging until the desktop app starts`,
+`pre-login child kept briefly: handing the live link to the desktop app`,
+`desktop app adopted the pre-login link; stopping the child`, then
+`input session accepted` - and no `supervised link child exited` for the
+pre-login epoch. Detached log: `/tmp/handoff-test3.log` on Mint.
+
+Deployed: Windows daemon `7e7deb1b6207dc443fba140e46867fa20a088556c7f60b510db4eab4102583b6`,
+Windows UI `d9b26a925afe26e239b2b43f4a362fb86950fdc54aa2eb83a047be17b4f6d689`;
+Mint daemon `06e69a445279fd9193ea9ba8d14c379c8fbaffce439ce8eade10846bf3b491d5`,
+Mint UI `fcdb3cffcb3e2e20fd01654e0846a96c4085fe0adeb5d8ab44f194716de09a0c`.
+Both flags on, no paused peers, `active_session_count: 1` after the handoff.
+Verified: dist/win-v26-main.png and dist/mint-v26-main.png (yellow linked
+dot); the green driving state is the same `driving-fingerprint` path and
+needs a physical edge cross to capture (synthetic XTest motion is ignored by
+the edge detector).
