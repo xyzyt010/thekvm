@@ -390,7 +390,7 @@ bounded length; unknown keys are refused, not silently dropped.
 | `auto_connect_address` | string? | `null` | Peer the app dials automatically at launch |
 | `auto_connect_enabled` | bool | `true` | Enable/disable auto-connect at app launch |
 | `allow_prelogin_auto_connect` | bool | `false` | Allow the service to dial/accept at boot while nobody is logged in (kiosk mode); set together with the lock flag by the Settings toggle |
-| `idle_home_secs` | u32 | 10 | Seconds of no outbound traffic before control auto-homes |
+| `idle_home_secs` | u32 | 0 | Seconds of no outbound traffic before control auto-homes; `0` (default) disables the timer — a drive returns home only on a deliberate gesture, never after reading on the peer |
 | `allow_lock_screen_control` | bool | `true` | Permits peer to control from lock screen (logged-in sessions only) |
 | `clipboard_enabled` | bool | `true` | Sync clipboard both ways |
 | `clipboard_max_mb` | u32 | 2 | Hard cap (1–16) |

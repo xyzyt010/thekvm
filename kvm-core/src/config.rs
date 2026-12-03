@@ -58,10 +58,12 @@ pub struct Config {
     #[serde(default = "default_auto_connect_enabled")]
     pub auto_connect_enabled: bool,
     /// Seconds of no local input after which a drive parks itself and
-    /// control returns home automatically (default 10, 0 disables). A drive
+    /// control returns home automatically (default 0 = disabled). A drive
     /// the local user stopped touching must never hold this machine's
-    /// keyboard and mouse hostage; the next push re-drives instantly on the
-    /// parked stream.
+    /// keyboard and mouse hostage; when set, the next push re-drives
+    /// instantly on the parked stream. It defaults OFF: reading or watching
+    /// on the peer screen is not abandonment, and the old 10s default yanked
+    /// control home mid-use (the reported "my cursor is suddenly back home").
     #[serde(default = "default_idle_home_secs")]
     pub idle_home_secs: u32,
     /// Synchronize plain text clipboard contents for ordinary logged-in
@@ -111,6 +113,11 @@ pub struct Config {
     /// on; Settings can turn it off.
     #[serde(default = "default_hotkey_switch_enabled")]
     pub hotkey_switch_enabled: bool,
+    /// Persisted schema revision for one-time config migrations. Files that
+    /// predate the field load as 0 and are upgraded in [`Config::load`];
+    /// every save persists the current [`CONFIG_VERSION`].
+    #[serde(default)]
+    pub config_version: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -171,6 +178,7 @@ impl Default for Config {
             double_edge_style: DoubleEdgeStyle::Mirror,
             manual_control_enabled: false,
             hotkey_switch_enabled: true,
+            config_version: CONFIG_VERSION,
         }
     }
 }
@@ -194,11 +202,20 @@ fn default_auto_connect_enabled() -> bool {
     true
 }
 
-/// Ten idle seconds parks a drive and returns control home. Long enough that
-/// reading or watching on the peer screen never yanks the cursor back, short
-/// enough that a forgotten drive can never hold the local machine hostage.
+/// Current persisted config schema revision (see
+/// [`Config::config_version`]).
+const CONFIG_VERSION: u32 = 1;
+/// The idle auto-home default before schema revision 1, migrated to 0
+/// (disabled): a stored 10 could only ever be that old default because no
+/// UI or CLI ever set the field.
+const LEGACY_IDLE_HOME_SECS: u32 = 10;
+
+/// Idle auto-home is OFF by default: a drive is only returned home by a
+/// deliberate gesture, never by a timer. Reading or watching on the peer
+/// screen must not yank the cursor back to this machine mid-use. Settings
+/// can opt into a finite timeout.
 fn default_idle_home_secs() -> u32 {
-    10
+    0
 }
 
 /// Auto-discovery defaults on: it only lists machines, never connects, so
@@ -243,6 +260,17 @@ impl Config {
         if !raw.contains("\"auto_connect_enabled\"") {
             config.auto_connect_enabled = true;
             config.allow_lock_screen_control = true;
+        }
+        // Schema revision 1: the old 10-second idle auto-home default is
+        // turned off. The drive used to yank control back to this machine
+        // after ten seconds of reading on the peer, which read as "my cursor
+        // is suddenly back home". No UI or CLI ever wrote the field, so any
+        // stored 10 is the old default, never a deliberate choice.
+        if config.config_version < CONFIG_VERSION {
+            if config.idle_home_secs == LEGACY_IDLE_HOME_SECS {
+                config.idle_home_secs = 0;
+            }
+            config.config_version = CONFIG_VERSION;
         }
         config.validate().map_err(std::io::Error::other)?;
         Ok(config)
@@ -564,6 +592,40 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.edge_mode, EdgeMode::Single);
         assert_eq!(config.double_edge_style, DoubleEdgeStyle::Mirror);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_idle_home_default_migrates_to_disabled() {
+        // A stored 10 is the pre-revision-1 default (no UI/CLI ever set the
+        // field), so loading it turns idle auto-home off. A hand-set finite
+        // value survives once the revision is current.
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-idle-migrate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"device_name":"n","listen_port":42110,"mode":"Bidirectional","idle_home_secs":10}"#,
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.idle_home_secs, 0);
+        assert_eq!(config.config_version, CONFIG_VERSION);
+        // Round-trip: with the revision current, an explicit finite timeout
+        // is preserved.
+        let mut saved = config.clone();
+        saved.idle_home_secs = 45;
+        saved.save(&path).unwrap();
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded.idle_home_secs, 45);
+        // A fresh config also defaults to disabled.
+        assert_eq!(Config::default().idle_home_secs, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

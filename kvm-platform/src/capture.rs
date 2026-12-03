@@ -808,6 +808,15 @@ mod win32_hooks {
                     );
                 }
             }
+        } else if exclusive {
+            // The hook thread owns the RawInput window and the guard pixel;
+            // without it a drive would forward scroll while local delivery is
+            // untouched (dual scroll). Startup force-applies the live flag
+            // once the thread is up (see hook_thread init), so this is only
+            // reachable if the thread died under a live drive: say so.
+            tracing::warn!(
+                "suppression toggle skipped: hook thread not running; local scroll may apply while driving"
+            );
         }
     }
 
@@ -881,6 +890,13 @@ mod win32_hooks {
                 // the hook fast path is pulled home within one tick.
                 if is_exclusive {
                     slow_glue_tick();
+                    // A guard pixel that failed to create at drive start
+                    // leaves precision-touchpad scroll applying locally for
+                    // the whole drive: ask the hook thread to retry (see
+                    // request_guard_pixel_retry) until it is back.
+                    if GUARD_PIXEL.load(Ordering::Acquire) == 0 {
+                        request_guard_pixel_retry();
+                    }
                 }
                 if stop.load(Ordering::Acquire) {
                     return Err(PlatformError::Capture("capture stopped".into()));
@@ -1009,7 +1025,7 @@ mod win32_hooks {
             let _ = UnhookWindowsHookEx(mouse);
             // Thread-owned windows die with it, but lift suppression state
             // explicitly so a lingering flag can never outlive the hooks.
-            scroll_guard_pixel(false);
+            let _ = scroll_guard_pixel(false);
             RAW_INPUT_ACTIVE.store(false, Ordering::Release);
             RAW_NOLEGACY.store(false, Ordering::Release);
             PTP_NOLEGACY.store(false, Ordering::Release);
@@ -1300,8 +1316,9 @@ mod win32_hooks {
         // is independent of RawInput registration, so it parks even on a
         // RawInput-less machine and the PTP-direct path stays closed
         // there too. Idempotent: parking an existing pixel (or lifting a
-        // missing one) is a no-op.
-        scroll_guard_pixel(suppress);
+        // missing one) is a no-op. A creation failure is retried by
+        // slow_glue_tick while the drive holds suppression.
+        let _ = scroll_guard_pixel(suppress);
         if !RAW_INPUT_ACTIVE.load(Ordering::Acquire) {
             // The RawInput window is not up yet: a suppress request now
             // must NOT consume the flag transition. The swaps below would
@@ -1484,7 +1501,12 @@ mod win32_hooks {
     /// every drive (dual scroll), because neither the hook nor NOLEGACY
     /// can see that path. Paired with repark_guard_pixel below, which
     /// keeps it glued to a nudged cursor mid-drive.
-    fn scroll_guard_pixel(show: bool) {
+    /// Returns true when a guard pixel is parked for `show == true` (created
+    /// now or already up); false when placement failed, so the caller can
+    /// retry (see [`slow_glue_tick`]). For `show == false` it always returns
+    /// true. PARK_VALID is set only on a real create, so the cursor glue never
+    /// runs with no pixel underneath it.
+    fn scroll_guard_pixel(show: bool) -> bool {
         unsafe extern "system" fn guard_proc(
             hwnd: HWND,
             message: u32,
@@ -1516,22 +1538,26 @@ mod win32_hooks {
                 }
                 GUARD_POS.store(u64::MAX, Ordering::Release);
                 PARK_VALID.store(false, Ordering::Release);
-                return;
+                return true;
             }
             if GUARD_PIXEL.load(Ordering::Acquire) != 0 {
-                return;
+                return true;
             }
             let mut point = POINT::default();
             if GetCursorPos(&mut point).is_err() {
-                return;
+                // Cannot place the pixel without the cursor: keep PARK_VALID
+                // false (no blind glue) and let slow_glue_tick retry.
+                if !WARNED_GUARD_PIXEL.swap(true, Ordering::AcqRel) {
+                    tracing::warn!("scroll-guard pixel: GetCursorPos failed; precision-touchpad scroll may apply locally while driving");
+                }
+                return false;
             }
             // The park point doubles as the cursor glue below (see
-            // glue_cursor_to_park): store it before creating, so a
-            // failed create still leaves a valid glue target.
+            // glue_cursor_to_park). PARK_VALID is set only after the window is
+            // really created: a blind glue would yank the cursor while nothing
+            // catches the PTP translation.
             let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
             PARK_POINT.store(packed_point, Ordering::Release);
-            PARK_VALID.store(true, Ordering::Release);
-            log_park_window(point);
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             const GUARD_CLASS: &[u16] = &[
                 'T' as u16, 'h' as u16, 'e' as u16, 'K' as u16, 'v' as u16, 'm' as u16, 'G' as u16,
@@ -1573,16 +1599,22 @@ mod win32_hooks {
                     let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
                     GUARD_POS.store(packed_point, Ordering::Release);
                     GUARD_PIXEL.store(window.0 as isize, Ordering::Release);
+                    PARK_VALID.store(true, Ordering::Release);
+                    log_park_window(point);
                     tracing::debug!("scroll-guard pixel parked under the held cursor");
+                    true
                 }
                 Err(error) => {
-                    // A missing pixel used to hide at debug while the PTP
-                    // NOLEGACY refusal hid beside it — both PTP-direct
-                    // layers down with a clean journal. Warn once per
-                    // process instead.
+                    // Keep PARK_VALID false (see above) so the failed pixel
+                    // leaves no blind glue; slow_glue_tick retries. A missing
+                    // pixel used to hide at debug while the PTP NOLEGACY
+                    // refusal hid beside it — both PTP-direct layers down with
+                    // a clean journal. Warn once per process instead.
+                    PARK_VALID.store(false, Ordering::Release);
                     if !WARNED_GUARD_PIXEL.swap(true, Ordering::AcqRel) {
                         tracing::warn!(%error, "scroll-guard pixel unavailable; precision-touchpad scroll may apply locally while driving");
                     }
+                    false
                 }
             }
         }
@@ -1738,6 +1770,31 @@ mod win32_hooks {
             // is being pulled home, and the translation target must be
             // the pixel, never the wandered position.
             repark_guard_pixel(park);
+        }
+    }
+
+    /// Ask the hook thread to retry creating the guard pixel after a
+    /// drive-start creation failure. The 1x1 window MUST belong to the
+    /// message-pumping hook thread (its proc answers WM_SETCURSOR, and only
+    /// the owning thread may destroy it), so the capture loop cannot create it
+    /// directly — it posts the same suppression toggle, whose handler calls
+    /// `scroll_guard_pixel(true)` idempotently. Throttled to one post per
+    /// 500 ms while the pixel is missing.
+    fn request_guard_pixel_retry() {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if thread_id == 0 {
+            return;
+        }
+        let t0 = T0.get_or_init(std::time::Instant::now);
+        let now_ms = t0.elapsed().as_millis() as u64;
+        if now_ms.wrapping_sub(LAST_MS.load(Ordering::Relaxed)) < 500 {
+            return;
+        }
+        LAST_MS.store(now_ms, Ordering::Relaxed);
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(1), LPARAM(0));
         }
     }
 

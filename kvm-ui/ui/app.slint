@@ -159,7 +159,7 @@ struct ConnectedPeer {
     number: int,
     fingerprint: string,
     // True while THIS computer is actively driving that peer. The row
-    // dot is green then, yellow when the peer is linked but the cursor
+    // dot is purple then, green when the peer is linked but the cursor
     // is not on it (CON-02).
     driving: bool,
 }
@@ -2011,8 +2011,8 @@ export component AppWindow inherits Window {
     in-out property <bool> edge-active: false;
     // Fingerprint of the computer THIS machine is actively driving right
     // now, or "" when the cursor is local. The Computers rows and the
-    // multi-node grid paint their status dot from this: green for the
-    // machine being driven, yellow for every linked machine that is not.
+    // multi-node grid paint their status dot from this: purple for the
+    // machine being driven, green for every linked machine that is not.
     in-out property <string> driving-fingerprint: "";
     // True while a live inbound session from the peer has demonstrably taken
     // the cursor AND sent input recently (peer is actively driving).
@@ -2636,9 +2636,9 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                // Green only while this computer is driving
-                                // that peer; linked-but-idle is yellow.
-                                background: peer.driving ? #22c55e : #facc15;
+                                // Purple only while this computer is driving
+                                // that peer; linked-but-idle is green.
+                                background: peer.driving ? #a855f7 : #22c55e;
                             }
                         }
                         Text {
@@ -2686,7 +2686,9 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: root.driving-fingerprint != "" ? #22c55e : #facc15;
+                                // Purple while this machine drives any peer,
+                                // green when linked and idle.
+                                background: root.driving-fingerprint != "" ? #a855f7 : #22c55e;
                             }
                         }
                         Text {
@@ -3127,7 +3129,9 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: peer.driving ? #22c55e : #facc15;
+                                // Purple while driving this peer, green when
+                                // linked but idle (matches the Connect rows).
+                                background: peer.driving ? #a855f7 : #22c55e;
                             }
                         }
                         Text {
@@ -3719,7 +3723,7 @@ export component AppWindow inherits Window {
                         to-right => { place-peer-right(); }
                     }
                     // Live cue for the opposite direction: the peer has the
-                    // cursor on this computer. Our own driving is the green
+                    // cursor on this computer. Our own driving is the purple
                     // dot in the Computers rows, not a text line.
                     if !root.outbound-driving && root.inbound-driving : Text {
                         vertical-stretch: 0;
@@ -4912,14 +4916,15 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: center;
                                     overflow: elide;
                                 }
-                                // Same green/yellow driving cue as the
-                                // Computers rows: green only for the
-                                // computer this machine is driving now.
+                                // Same purple/green driving cue as the
+                                // Computers rows: purple only for the
+                                // computer this machine is driving now,
+                                // green for every other linked machine.
                                 if !node.is-self : Rectangle {
                                     x: 98px; y: 6px;
                                     width: 8px; height: 8px;
                                     border-radius: 4px;
-                                    background: node.fingerprint == root.driving-fingerprint ? #22c55e : #facc15;
+                                    background: node.fingerprint == root.driving-fingerprint ? #a855f7 : #22c55e;
                                 }
                             }
                         }

@@ -9,18 +9,19 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 
 ## What's in this build
 - **Cross-device control**: gapped grid columns now resolve to the nearest neighbour, and a saved arrangement whose self slot is named by fingerprint is repaired at startup so both Mirror facing edges lead to the linked peer instead of a stale offline machine. A handoff that names the real device (e.g. Mint → Windows) lands instead of being rejected as an unknown screen.
-- **Clipboard**: bidirectional text, images and file lists. The OS change feed is no longer trusted alone — a short timed fallback keeps copies flowing on sessions where XFixes/WM_CLIPBOARDUPDATE is silent. Re-copying identical text or files is forwarded again; empty selections are ignored. Text and arbitrary file types (pdf, images, `.key`, `.pub`, `.txt`, …) are supported; files over the configured MB cap are refused with a toast on the copying machine.
+- **Clipboard**: bidirectional text, images and file lists. The OS change feed is no longer trusted alone — a short timed fallback keeps copies flowing on sessions where XFixes/WM_CLIPBOARDUPDATE is silent. Re-copying identical text or files is forwarded again; empty selections are ignored. Text and arbitrary file types (pdf, images, `.key`, `.pub`, `.txt`, …) are supported; files over the configured MB cap are refused with a toast on the copying machine. On Linux the file selection is kept owned until another app takes it, and both `text/uri-list` and the GNOME `x-special/gnome-copied-files` target are served, so Thunar/Nautilus paste the file instead of reporting "clipboard is empty".
 - **Android controller**: sub-pixel touch deltas are accumulated instead of truncated, so slow and repeated drags keep moving the cursor; two-finger gesture state is cleared cleanly between gestures.
 - **GUI**: uniform +1px type scale, larger outline-only home gear, aligned Settings back arrow, larger 3-dot glyph in allowed-connection rows, and the scrollbar pinned to the right window edge with a clear content gutter on every page.
 - **Instant switching**: `Ctrl+Shift+1` returns control here, `Ctrl+Shift+2…` drives that computer (Devices order). Toggle in Settings.
-- **Pre-login**: opt-in control of the Windows lock screen and Mint greeter in both directions, respecting both machines' modes and both opt-in flags.
+- **Pre-login**: opt-in control of the Windows lock screen and Mint greeter in both directions, respecting both machines' modes and both opt-in flags. At the Mint login edge the daemon now keeps the pre-login link until the desktop app adopts its epoch — the app arms on that same epoch instead of minting a competing one, so the peer never sees a drop.
+- **Driving indicator**: Computers rows and the multi-node grid show a yellow dot when linked and a green dot only while this computer is actively driving that peer.
 
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `c4bc10950e85116a614f0f35fd5e0394b89db8c4d4e133d5d8633df4f99bb4d6` |
-| TheKVM-Linux-x86_64.tar.gz | `6d8d0ae384b91b648b91f2ca86099f1c1279947a469d2c64e445d8eb9d416dde` |
-| thekvm_0.9.99_amd64.deb | `08c8127f8f9fa40603d735ae9776f357a553b71489ab3f1c42cda4e3cff4e679` |
+| TheKVM-Windows-x86_64.zip | `2f60f2131518f74cef2afe71a72fcbe984ab23f6b4c3a3e35ff036a08d865cac` |
+| TheKVM-Linux-x86_64.tar.gz | `985de255f100fd6a0b132bc2bb7186cd37e37d4ac327c261932d4242a157dce6` |
+| thekvm_0.9.99_amd64.deb | `472522938ca9a5325584c755e43f6272be864236e5bbd47ff32a44760c4f85b8` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
@@ -67,3 +68,46 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
   the same size as the listed computer rows.
 - PageScroll pins viewport-x to 0 so a horizontal wheel/trackpad delta can
   never shift the page and clip a sliver off the left of the content.
+
+### Pass 15-16 (shipped)
+- Mesh grid and handoff routing resolve gapped columns to the nearest
+  neighbour; a saved arrangement whose self slot is fingerprint-named is
+  repaired at startup.
+- Clipboard text/image/file flows survive sessions where XFixes and
+  WM_CLIPBOARDUPDATE are silent; identical-content re-copies are forwarded.
+- Lock-screen control works both ways: the persisted controller pause no
+  longer strands a station, the control endpoint recycles a wedged handler
+  instead of dying, light-locker lock state is detected, and the pre-login
+  and lock-screen opt-ins always move together.
+
+### Pass 17 (shipped)
+- The Mint login handoff no longer drops the peer. The daemon mints the
+  pre-login link epoch and keeps the child until the desktop app's same-epoch
+  dial-back replaces its lease; the app learns that epoch from
+  `DaemonStatus.prelogin_link_id`, skips its own competing auto-connect, and
+  arms on it. A remote ban ends a daemon-spawned child so the daemon
+  respawns one with a fresh epoch it can track.
+- Computers rows and the mesh grid show a yellow dot when linked and a
+  green dot only while this computer is driving that peer; the old green
+  driving text is gone.
+- Verified on Mint: `desktop app adopted the pre-login link; stopping the
+  child`, then `input session accepted` with no teardown of the pre-login
+  epoch. Windows and Mint both run the new builds:
+  Windows daemon `7e7deb1b6207dc443fba140e46867fa20a088556c7f60b510db4eab4102583b6`,
+  Windows UI `d9b26a925afe26e239b2b43f4a362fb86950fdc54aa2eb83a047be17b4f6d689`,
+  Mint daemon `06e69a445279fd9193ea9ba8d14c379c8fbaffce439ce8eade10846bf3b491d5`,
+  Mint UI `fcdb3cffcb3e2e20fd01654e0846a96c4085fe0adeb5d8ab44f194716de09a0c`.
+### Pass 18 (shipped)
+- File copy/paste in Thunar/Nautilus was fixed on Linux. The X11
+  file-selection owner captured the pre-increment generation counter and
+  failed its first loop check, so it released CLIPBOARD the instant it took
+  it: the bytes arrived and were staged, but every paste reported "clipboard
+  is empty". Capturing the post-increment generation keeps the owner alive
+  until another app takes the selection.
+- The owner now advertises and serves `x-special/gnome-copied-files` (the
+  target Thunar/Nautilus paste from) alongside `text/uri-list`, and the
+  reader falls back to it when another app offers only that target.
+- Verified on Mint: after a Windows file copy the staged file appears under
+  `clipboard-relay`, CLIPBOARD has an owner, and TARGETS lists text/uri-list
+  and x-special/gnome-copied-files, both serving the file URI. The reverse
+  direction lands as CF_HDROP on Windows (`applied peer files paste`).

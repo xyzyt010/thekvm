@@ -6401,12 +6401,19 @@ async fn handoff_truth_veto(
     edge: kvm_core::Edge,
     single_fling: bool,
 ) -> Option<(u32, u32)> {
-    // Single flings get the generous settle slack (their own frame can
-    // outrun the pointer update); sustained pushes must be within the
-    // push budget of the visible edge, because there is no speed excuse
-    // for a cursor sitting mid-screen after a deliberate slide.
-    const FLING_TRUTH_SLACK_PX: i64 = 24;
-    const SUSTAINED_TRUTH_SLACK_PX: i64 = kvm_core::EDGE_PUSH_PX;
+    // Single flings get a small settle slack (their own frame can outrun
+    // the pointer update, and the settle loop below re-reads for up to
+    // 120ms until truth catches up); sustained pushes must have the
+    // visible pointer ON the very edge, because the user asked to keep
+    // edge-adjacent buttons clickable and complained that a push "near"
+    // the edge already crossed. The router's integrated cursor can run a
+    // few px ahead of the OS sprite (resync_jump_px telemetry shows ~6px
+    // on scaled displays); a slack of EDGE_PUSH_PX used to let exactly
+    // that lead-through commit a crossing while the visible cursor was
+    // still visibly short of the edge. Zero here means gap == 0, i.e.
+    // the OS pointer sits on the last pixel before the crossing commits.
+    const FLING_TRUTH_SLACK_PX: i64 = 3;
+    const SUSTAINED_TRUTH_SLACK_PX: i64 = 0;
     // One 60Hz frame is 16ms; 120ms covers driver/desktop-compositor lag
     // without ever reading as a pause on the refused gesture.
     const SETTLE: Duration = Duration::from_millis(120);

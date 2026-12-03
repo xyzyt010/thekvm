@@ -33,6 +33,14 @@ use x11rb::rust_connection::RustConnection;
 const ALL_MASTER_DEVICES: u16 = 1;
 const FIXED_POINT_SCALE: f64 = 4_294_967_296.0;
 
+/// Own-device (injector echo) set refresh cadence (see
+/// [`X11Capture::refresh_own_sources`]): the receiver injector's uinput
+/// slaves are created per inbound session, long after this backend, so a
+/// numeric slave id first seen as physical can later be reused by our own
+/// injector. Re-resolving the name set every few seconds keeps the echo
+/// filter honest without a per-event X round trip.
+const OWN_SOURCE_REFRESH: Duration = Duration::from_secs(3);
+
 /// Blocking adapter around XInput2's raw event stream.
 pub struct X11Capture {
     connection: RustConnection,
@@ -909,10 +917,36 @@ impl X11Capture {
         if self.seen_sources.contains(&sourceid) {
             return false;
         }
-        // Never-seen id (device birth or first event): re-resolve once. A
-        // failed query keeps the previous set (same contract as the
-        // periodic refresh) and the id is still recorded, so an X outage
-        // can never turn into a per-event storm.
+        // Never-seen id (device birth or first event): re-resolve once. On a
+        // failed query keep the previous set but do NOT pin the id as seen —
+        // otherwise a query that ran before the injector's uinput slave
+        // existed would mark the id "physical" forever and re-capture our own
+        // echo (dual scroll from the other side). Leaving it unseen retries
+        // on the next event, and the periodic refresh below catches it too.
+        if let Some(fresh) = query_own_sources(&self.connection) {
+            self.ignored_sources = fresh;
+            let refreshed_axes = query_scroll_axes(&self.connection);
+            if !refreshed_axes.is_empty() {
+                self.scroll_axes = refreshed_axes;
+            }
+            self.last_source_refresh = std::time::Instant::now();
+            if self.seen_sources.len() > 512 {
+                self.seen_sources.clear();
+            }
+            self.seen_sources.insert(sourceid);
+        }
+        self.ignored_sources.contains(&sourceid)
+    }
+
+    /// Periodic own-device re-resolve (see [`OWN_SOURCE_REFRESH`]): the name
+    /// lookup must be re-run while driving because the receiver injector's
+    /// uinput slaves are born after this backend and per session. Without it
+    /// a numeric slave id first seen as physical would be treated as physical
+    /// forever, so our own injected scroll would be re-captured and sent back
+    /// (the dual-scroll-from-the-other-side loop). Best effort: a failed query
+    /// keeps the previous set and the next tick retries.
+    fn refresh_own_sources(&mut self) {
+        self.last_source_refresh = std::time::Instant::now();
         if let Some(fresh) = query_own_sources(&self.connection) {
             self.ignored_sources = fresh;
         }
@@ -920,15 +954,16 @@ impl X11Capture {
         if !refreshed_axes.is_empty() {
             self.scroll_axes = refreshed_axes;
         }
-        self.last_source_refresh = std::time::Instant::now();
-        if self.seen_sources.len() > 512 {
-            self.seen_sources.clear();
-        }
-        self.seen_sources.insert(sourceid);
-        self.ignored_sources.contains(&sourceid)
     }
 
     fn translate(&mut self, event: x11rb::protocol::Event) -> Option<InputEvent> {
+        // Periodic own-device re-resolve (see OWN_SOURCE_REFRESH): the
+        // injector's uinput slaves are born after this backend, so the name
+        // set must be refreshed while driving or our own injected scroll
+        // would be re-captured and sent back (dual scroll from our side).
+        if self.last_source_refresh.elapsed() >= OWN_SOURCE_REFRESH {
+            self.refresh_own_sources();
+        }
         // Inbound-drive visibility while grabbed (see INBOUND_DIVERTED):
         // our own virtual injector devices keep emitting raw events into
         // a grabbed server; they land in the grab window instead of
