@@ -740,3 +740,52 @@ Windows UI `3a54e44b679bf49e8f6e21bdbb5c8b181b5f1631a2e709aa75b249f1ee8914d8`;
 Mint daemon `70e53decd36849c89434084210152badb638d27ff9d847085da6441b646d1e24`,
 Mint UI `475928e5f57096ed6d1e6ea99d465827a9068dcbcd32b84cd3dd06b26378b857`.
 Release assets: Windows zip `2f60f213...`, tar `985de255...`, deb `47252293...`.
+
+### Pass 19 - status lights, idle auto-home off, edge-contact crossing, scroll hardening (shipped)
+
+Requested behavior changes:
+
+- **Status lights**: a peer this machine is DRIVING is now purple (`#a855f7`);
+  a peer that is linked but idle is green (`#22c55e`). Applied to every
+  peer-status dot (Connect row, Devices row, header, multi-node grid).
+- **Cursor "suddenly back home"**: root cause was the 10s idle auto-home
+  (`drive sat idle; control returned home automatically`, seen repeatedly in
+  the live log). Default is now 0 (disabled) and config schema revision 1
+  migrates any stored `10` to `0`; the effective value is exposed in
+  `kvm-daemon status`. Verified on both machines: `"idle_home_secs": 0`.
+- **Crossing near the edge**: the sender truth gate now requires the visible
+  OS pointer on the very edge (sustained slack 0, fling slack 3), so a push
+  near the edge no longer crosses while edge-adjacent buttons stay clickable.
+- **Dual scroll**: Windows guard-pixel creation failure no longer sets
+  `PARK_VALID` (no blind glue) and is retried through the hook thread while
+  driving; the Linux own-injector echo filter re-resolves device names every
+  3s and never pins an id as physical after a failed query.
+
+Deployed and running: Windows daemon `9694e667c1c8dde09c0a2a68b0df6d049e1e0a5f126408f4443d2534c7ae2326`,
+Windows UI `d109bae248d7ca722268d2cffe2f1732fae4809625152b2e658157a3c86bf0de`;
+Mint daemon `d7b9232c5e755c3febe176b2f213c9e08d4d5567adb37783f0d2fc5033f601fa`,
+Mint UI `04a2d54bfc0dc30ce5100be9868e1ce5bd4611cf6b8ec710dd9c13bab704a4a2`.
+Both services active, both report `"idle_home_secs": 0`.
+
+### Pass 19b - Android controller rewritten as Java + XML Views + Material 3 over a Rust JNI core
+
+New `android-app/` Gradle project (AGP 9.0.1, compileSdk 36, Java 17, view
+binding) with three Material 3 screens (Devices, Trackpad, Settings) and a
+custom `TrackpadView`; new `kvm-android-jni/` cdylib is a UI-agnostic port of
+the proven Slint controller that reuses `kvm-core`/`kvm-protocol` over 16 JNI
+entry points, emitting one JSON snapshot per state change.
+
+Verified on an `android-36 x86_64` emulator:
+
+- Debug APK builds (10.77 MB) and the R8-shrunk **release** APK builds and is
+  signed (6.56 MB, signer `CN=TheKVM`, SHA-256 `90873068...`).
+- Installed and launched with no crashes; the Rust core loads
+  (`libkvm_android_jni.so` in `/proc/<pid>/maps` region) and the app renders
+  `Computers` with the auto-discovered Windows desktop `LAPTOP-A1JUOKI0`.
+- Tapping Connect established a real QUIC link: the Windows daemon's
+  `active_session_count` rose 1 -> 2 and a pending pairing from
+  `Android controller` (`7f9fd7d4a999...`) appeared; `kvm-daemon
+  approve-pairing` accepted it.
+- The app switched to the Trackpad screen ("Live · Controlling
+  LAPTOP-A1JUOKI0 · 1 connected") and explicit clicks incremented that
+  session's `input_events` 2 -> 6 - input really reached the desktop.
