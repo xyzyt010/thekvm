@@ -866,6 +866,13 @@ is `0054e2ae...`; the uploaded asset was downloaded back and matched.
 
 Linux/Mint is unchanged: the lock and guard retry live in the Windows
 capture module. The Mint-sender X11 grab observation remains open until a
-Mint-to-Windows drive (see Pass 19c). The first post-deploy arm line is
-still pending the physical retest; no drive occurred in the 60 s after the
-service restart.
+Mint-to-Windows drive (see Pass 19c).
+
+Post-deploy live retest (23:14-23:15 UTC): 16 drive arms, all
+`block_local=true ... guard_pixel=true`, zero `block_local=false`; every
+committed crossing shows `truth_gap_px=0` (Left at 23:14:30, 23:14:37,
+23:15:21); the park line names `kvm-daemon.exe` under the cursor. Mint
+recorded 2,699 input events from this desktop. Right/Bottom pushes at
+23:16 were held as `unlinked edge (no peer arranged there)` because the
+saved edge mode is Single; that is configuration, not a suppression
+failure.
