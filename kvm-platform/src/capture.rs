@@ -733,6 +733,12 @@ mod win32_hooks {
     /// Private thread message (WM_APP range): wparam != 0 enables RawInput
     /// legacy suppression while driving, 0 restores normal delivery.
     const WM_THEKVM_NOLEGACY: u32 = 0x8000 + 11;
+    /// Guard-pixel-only retry (see request_guard_pixel_retry). Kept
+    /// separate from WM_THEKVM_NOLEGACY: a retry queued just before a
+    /// return-home release must NOT re-arm suppression or recreate the
+    /// pixel after the drive ended (that parked a guard over the freed
+    /// desktop and ate local scroll for a second).
+    const WM_THEKVM_GUARD_RETRY: u32 = 0x8000 + 12;
 
     /// Backend receipt census: what each OS channel actually delivered
     /// into our channel (hook keys/buttons/fallback-motion/wheel, raw
@@ -1013,6 +1019,15 @@ mod win32_hooks {
             // suppression on the thread that owns the RawInput window.
             if message.hwnd.0.is_null() && message.message == WM_THEKVM_NOLEGACY {
                 apply_raw_legacy_suppression(message.wParam.0 != 0);
+                continue;
+            }
+            // Guard-only retry: never re-arms suppression, and skips even
+            // the pixel once a release cleared blocking (a stale retry must
+            // not park a 1x1 window over the freed desktop).
+            if message.hwnd.0.is_null() && message.message == WM_THEKVM_GUARD_RETRY {
+                if BLOCK_LOCAL.load(Ordering::Acquire) {
+                    let _ = scroll_guard_pixel(true);
+                }
                 continue;
             }
             unsafe {
@@ -1777,8 +1792,9 @@ mod win32_hooks {
     /// drive-start creation failure. The 1x1 window MUST belong to the
     /// message-pumping hook thread (its proc answers WM_SETCURSOR, and only
     /// the owning thread may destroy it), so the capture loop cannot create it
-    /// directly — it posts the same suppression toggle, whose handler calls
-    /// `scroll_guard_pixel(true)` idempotently. Throttled to one post per
+    /// directly — it posts a guard-only retry (NOT the suppression toggle:
+    /// a retry queued just before a return-home release must never re-arm
+    /// suppression after the drive ended). Throttled to one post per
     /// 500 ms while the pixel is missing.
     fn request_guard_pixel_retry() {
         static LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -1794,7 +1810,7 @@ mod win32_hooks {
         }
         LAST_MS.store(now_ms, Ordering::Relaxed);
         unsafe {
-            let _ = PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(1), LPARAM(0));
+            let _ = PostThreadMessageW(thread_id, WM_THEKVM_GUARD_RETRY, WPARAM(0), LPARAM(0));
         }
     }
 
