@@ -423,6 +423,11 @@ pub struct DaemonStatus {
     /// false for older daemons that predate the field.
     #[serde(default)]
     pub reverse_scroll: bool,
+    /// Effective idle auto-home timeout in seconds (see
+    /// `Config::idle_home_secs`); `0` means disabled. Defaults to 0 for older
+    /// daemons that predate the field.
+    #[serde(default)]
+    pub idle_home_secs: u32,
     /// Automatic LAN discovery listing (see `Config::auto_discover`).
     /// Defaults to true for older daemons that predate the field.
     #[serde(default = "default_auto_discover")]

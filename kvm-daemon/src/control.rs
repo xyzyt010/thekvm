@@ -897,6 +897,7 @@ where
                 edge_mode: current.edge_mode,
                 transport: current.transport,
                 reverse_scroll: current.reverse_scroll,
+                idle_home_secs: current.idle_home_secs,
                 auto_discover: current.auto_discover,
                 double_edge_style: current.double_edge_style,
                 manual_control_enabled: current.manual_control_enabled,
