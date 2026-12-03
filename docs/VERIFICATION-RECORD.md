@@ -789,3 +789,47 @@ Verified on an `android-36 x86_64` emulator:
 - The app switched to the Trackpad screen ("Live · Controlling
   LAPTOP-A1JUOKI0 · 1 connected") and explicit clicks incremented that
   session's `input_events` 2 -> 6 - input really reached the desktop.
+
+### Pass 19c - live evidence for the edge gate and the Windows scroll guard
+
+Edge gate, from the live Windows journal (`link-192_168_1_12_42110.log`),
+post-deploy:
+
+- Every committed crossing shows `truth_gap_px=0`, i.e. the visible OS
+  pointer was on the last pixel: Left at 03:09:26, Left at 04:37:02, Right
+  at 05:24:02.
+- A fast fling toward the Left edge at 06:22:55 was refused while the OS
+  pointer was still 144 px inside: `phantom handoff vetoed ...
+  truth_gap_px=144` followed by `crossing_refused: OS pointer truth is not
+  at the edge`. This is the reported "it crosses when I get near" gesture,
+  now held local.
+- `edge_gate_requires_the_very_edge` pins the arithmetic: gap 0 allows,
+  gap 1 refuses (sustained push), gap 4 refuses (fling), gap 144 refuses.
+
+Windows dual-scroll guard, same live drive:
+
+- Drive start: `local suppression armed ... block_local=true
+  raw_nolegacy=true guard_pixel=true`.
+- The guard pixel really is the topmost window at the park point:
+  `drive parked over this window x=0 y=261 pid=18020
+  window_process=C:\Program Files\TheKVM\kvm-daemon.exe`, and again at
+  x=1535 y=386 / x=1535 y=945. `WindowFromPoint` at the held cursor returns
+  the guard window, so the PTP stack's direct-to-window translation cannot
+  land in a local app.
+- Cursor glue observed live: during the 03:09-03:27 drive a manual
+  `SetCursorPos(420,480)` was snapped back to the park point `(0,261)`.
+- Hardware census shows why the pixel is required: `hook_wheel=31`,
+  `raw_wheel=0`, while `ptp_scroll` climbed 1 -> 1501. Two-finger scroll on
+  this machine reaches neither the low-level hook nor the raw wheel channel;
+  the guard pixel is the layer that sees it.
+
+`ClipCursor` was evaluated and rejected: a child process that clips and
+exits leaves the desktop clipped (`SetCursorPos` refused, `moved=False`), so
+a daemon crash would strand the user's cursor. The guard pixel + glue
+remains the crash-safe design.
+
+Linux sender side: Mint's X11 capture holds a core pointer grab while
+driving (`X11 local suppression engaged`, `GrabKind::Core`), so local wheel
+and button events go to the grab window instead of local apps. No
+Mint-sender drive occurred in the last 30 days of journal, so a physical
+retest from the Mint side is still pending.
