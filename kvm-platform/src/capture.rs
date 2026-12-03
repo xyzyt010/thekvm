@@ -781,15 +781,36 @@ mod win32_hooks {
         INBOUND_ECHO.load(Ordering::Relaxed)
     }
 
+    /// Serializes every read-modify-write of the suppression flags. The
+    /// capture loop re-asserts BLOCK_LOCAL from its shared `exclusive`
+    /// flag; without this lock an iteration that loaded the OLD
+    /// (exclusive, force-release) pair could store `false` right after a
+    /// drive armed `true`. Live journal proof: an arm line reported
+    /// `block_local=false` 0.2 ms after a drive started, which leaves the
+    /// hooks forwarding input AND passing it to local apps (dual scroll /
+    /// double click) until the next loop tick (up to 250 ms). All three
+    /// writers take this lock, so the last completed transition wins and
+    /// a stale loop read can never clobber it.
+    static SUPPRESSION_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_suppression() -> std::sync::MutexGuard<'static, ()> {
+        SUPPRESSION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(super) fn set_exclusive(exclusive: bool) {
         // A fresh drive explicitly re-engages; anything else that releases
         // (normal teardown OR the watchdog) arms the latch so a wedged
         // capture loop cannot silently swallow local input again.
-        SUPPRESSION_FORCE_RELEASE.store(!exclusive, Ordering::Release);
-        BLOCK_LOCAL.store(
-            exclusive && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire),
-            Ordering::Release,
-        );
+        {
+            let _state = lock_suppression();
+            SUPPRESSION_FORCE_RELEASE.store(!exclusive, Ordering::Release);
+            BLOCK_LOCAL.store(
+                exclusive && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+        }
         // Precision-touchpad scroll never produces a hook-visible wheel
         // event, so the hook swallow above cannot stop it reaching local
         // windows. Ask the hook thread (which owns the RawInput window)
@@ -830,6 +851,7 @@ mod win32_hooks {
     /// flag: the latch wins even if the capture loop is midway through a
     /// re-assert from the shared `exclusive` flag.
     pub(super) fn force_release_local_input() {
+        let _state = lock_suppression();
         SUPPRESSION_FORCE_RELEASE.store(true, Ordering::Release);
         BLOCK_LOCAL.store(false, Ordering::Release);
     }
@@ -888,9 +910,17 @@ mod win32_hooks {
             _release: &AtomicBool,
         ) -> Result<InputEvent, PlatformError> {
             loop {
-                let is_exclusive = exclusive.load(Ordering::Acquire)
-                    && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire);
-                BLOCK_LOCAL.store(is_exclusive, Ordering::Release);
+                // Re-assert suppression for this backend, but under the
+                // same lock as set_exclusive: an unlocked read-then-store
+                // here can overwrite a drive's fresh `true` with a stale
+                // `false` (the live dual-input arm line in the journal).
+                let is_exclusive = {
+                    let _state = lock_suppression();
+                    let value = exclusive.load(Ordering::Acquire)
+                        && !SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire);
+                    BLOCK_LOCAL.store(value, Ordering::Release);
+                    value
+                };
                 // Slow-path cursor/pixel glue (see slow_glue_tick): every
                 // iteration while exclusive, so a cursor that escaped past
                 // the hook fast path is pulled home within one tick.
@@ -4243,6 +4273,30 @@ mod win32_hooks {
     mod tests {
         use super::{hid_from_scan_code, hid_from_vk};
         use crate::capture::win32_hooks::consumer_to_hid;
+
+        #[test]
+        fn fresh_arm_wins_over_the_release_latch() {
+            use super::{
+                force_release_local_input, set_exclusive, BLOCK_LOCAL, SUPPRESSION_FORCE_RELEASE,
+            };
+            use std::sync::atomic::Ordering;
+            // A release latches: the emergency release must keep local
+            // input free even though the capture loop's shared exclusive
+            // flag may still say true for a beat.
+            set_exclusive(true);
+            assert!(BLOCK_LOCAL.load(Ordering::Acquire));
+            assert!(!SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire));
+            force_release_local_input();
+            assert!(!BLOCK_LOCAL.load(Ordering::Acquire));
+            assert!(SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire));
+            // A fresh drive clears the latch and re-arms both layers.
+            set_exclusive(true);
+            assert!(BLOCK_LOCAL.load(Ordering::Acquire));
+            assert!(!SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire));
+            set_exclusive(false);
+            assert!(!BLOCK_LOCAL.load(Ordering::Acquire));
+            assert!(SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire));
+        }
 
         #[test]
         fn distinguishes_keypad_enter_and_numeric_keypad_vk_codes() {
