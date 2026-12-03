@@ -1,0 +1,85 @@
+package dev.thekvm.app;
+
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.view.KeyEvent;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.fragment.app.Fragment;
+
+import dev.thekvm.app.databinding.FragmentTrackpadBinding;
+
+/** The live trackpad: status header, gesture surface, click/type controls. */
+public class TrackpadFragment extends Fragment implements NativeBridge.Listener {
+
+    private FragmentTrackpadBinding binding;
+
+    @Nullable
+    @Override
+    public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
+                             @Nullable Bundle savedInstanceState) {
+        binding = FragmentTrackpadBinding.inflate(inflater, container, false);
+
+        binding.trackpad.setListener(() ->
+                binding.trackpadHint.setVisibility(View.GONE));
+
+        binding.leftClick.setOnClickListener(v -> Native.nativeClick(0));
+        binding.rightClick.setOnClickListener(v -> Native.nativeClick(1));
+        binding.rotate.setOnClickListener(v -> Native.nativeCycleRotation());
+        binding.disconnect.setOnClickListener(v -> Native.nativeStop(""));
+
+        binding.send.setOnClickListener(v -> sendText());
+        binding.textInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                sendText();
+                return true;
+            }
+            return false;
+        });
+        return binding.getRoot();
+    }
+
+    private void sendText() {
+        if (binding.textInput.getText() == null) {
+            return;
+        }
+        String text = binding.textInput.getText().toString();
+        if (!text.isEmpty()) {
+            Native.nativeSendText(text);
+            binding.textInput.setText("");
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        NativeBridge.get().addListener(this);
+    }
+
+    @Override
+    public void onPause() {
+        NativeBridge.get().removeListener(this);
+        super.onPause();
+    }
+
+    @Override
+    public void onState(AppState state) {
+        if (binding == null) {
+            return;
+        }
+        binding.connectedName.setText(
+                state.connectedName.isEmpty() ? getString(R.string.nav_trackpad) : state.connectedName);
+        binding.trackpadStatus.setText(state.status);
+        int dot = state.reconnecting
+                ? Color.parseColor("#FACC15")
+                : Color.parseColor("#22C55E");
+        binding.dot.setBackgroundTintList(ColorStateList.valueOf(dot));
+    }
+}

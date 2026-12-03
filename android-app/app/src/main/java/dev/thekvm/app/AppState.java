@@ -1,0 +1,123 @@
+package dev.thekvm.app;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** Immutable snapshot of the engine state, parsed from the JSON the core emits. */
+public final class AppState {
+
+    public final String phase;
+    public final String status;
+    public final String connectedName;
+    public final boolean reconnecting;
+    public final String activeFingerprint;
+    public final List<Device> devices;
+    public final List<Device> remembered;
+    public final float pointerSpeed;
+    public final float scrollSpeed;
+    public final boolean naturalScroll;
+    public final int rotation;
+    public final boolean pasteMode;
+
+    private AppState(String phase, String status, String connectedName, boolean reconnecting,
+                     String activeFingerprint, List<Device> devices, List<Device> remembered,
+                     float pointerSpeed, float scrollSpeed, boolean naturalScroll, int rotation,
+                     boolean pasteMode) {
+        this.phase = phase;
+        this.status = status;
+        this.connectedName = connectedName;
+        this.reconnecting = reconnecting;
+        this.activeFingerprint = activeFingerprint;
+        this.devices = devices;
+        this.remembered = remembered;
+        this.pointerSpeed = pointerSpeed;
+        this.scrollSpeed = scrollSpeed;
+        this.naturalScroll = naturalScroll;
+        this.rotation = rotation;
+        this.pasteMode = pasteMode;
+    }
+
+    public static AppState empty() {
+        return new AppState("devices", "Starting…", "", false, "",
+                Collections.emptyList(), Collections.emptyList(),
+                1.4f, 1.0f, true, 0, false);
+    }
+
+    public static AppState fromJson(String json) {
+        try {
+            JSONObject root = new JSONObject(json);
+            List<Device> devices = parseDevices(root.optJSONArray("devices"), true);
+            List<Device> remembered = parseDevices(root.optJSONArray("remembered"), false);
+            JSONObject settings = root.optJSONObject("settings");
+            float pointer = 1.4f;
+            float scroll = 1.0f;
+            boolean natural = true;
+            int rotation = 0;
+            boolean paste = false;
+            if (settings != null) {
+                pointer = (float) settings.optDouble("pointer_speed", 1.4);
+                scroll = (float) settings.optDouble("scroll_speed", 1.0);
+                natural = settings.optBoolean("natural_scroll", true);
+                rotation = settings.optInt("rotation", 0);
+                paste = settings.optBoolean("paste_mode", false);
+            }
+            return new AppState(
+                    root.optString("phase", "devices"),
+                    root.optString("status", ""),
+                    root.optString("connected_name", ""),
+                    root.optBoolean("reconnecting", false),
+                    root.optString("active", ""),
+                    devices,
+                    remembered,
+                    pointer,
+                    scroll,
+                    natural,
+                    rotation,
+                    paste);
+        } catch (Exception error) {
+            return empty();
+        }
+    }
+
+    private static List<Device> parseDevices(JSONArray array, boolean withAddress) {
+        List<Device> out = new ArrayList<>();
+        if (array == null) {
+            return out;
+        }
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            out.add(new Device(
+                    item.optString("name", ""),
+                    withAddress ? item.optString("address", "") : "",
+                    item.optString("fingerprint", ""),
+                    item.optBoolean("known", true),
+                    item.optBoolean("connected", false)));
+        }
+        return out;
+    }
+
+    /** The discovered list plus remembered computers that are not in it. */
+    public List<Device> allDevices() {
+        List<Device> out = new ArrayList<>(devices);
+        for (Device rememberedDevice : remembered) {
+            boolean present = false;
+            for (Device device : devices) {
+                if (device.fingerprint.equals(rememberedDevice.fingerprint)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                out.add(rememberedDevice);
+            }
+        }
+        return out;
+    }
+}

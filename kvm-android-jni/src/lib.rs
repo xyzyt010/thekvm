@@ -1,0 +1,1451 @@
+//! TheKVM Android controller — JNI core for the Java + XML + Material 3 app.
+//!
+//! The UI lives entirely in Java/XML (fast, small, native Material 3). This
+//! crate is the engine: it reuses the same `kvm-core` / `kvm-protocol` QUIC
+//! stack as every other TheKVM build and exposes a narrow JNI surface. It is
+//! a deliberately UI-agnostic port of the proven Slint controller: the only
+//! difference is that every UI update becomes one JSON snapshot pushed to
+//! Java through `Native.onEvent(String)`, instead of Slint property writes.
+//!
+//! Android is controller-only: it drives Windows/Linux desktops and never
+//! captures another phone. Pairing is Allow/Deny on the desktop.
+
+use anyhow::{anyhow, bail, Context, Result};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::sys::{jboolean, jfloat, jint};
+use jni::{JNIEnv, JavaVM};
+use kvm_core::{ClientKind, InputEvent, InputState, Mode, MouseButton};
+use kvm_protocol::discovery::scan;
+use kvm_protocol::pairing::Identity;
+use kvm_protocol::transport;
+use kvm_protocol::wire::{read_frame, write_frame, Hello, WireMessage};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const NODE_NAME: &str = "Android controller";
+const MAX_DEVICES: usize = 15;
+const DEFAULT_PORT: u16 = 42110;
+/// Long enough for a human to notice the desktop card and click Allow.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
+/// A tap is a press shorter than this that moved less than `TAP_MAX_MOVE`.
+const TAP_MAX_MS: u128 = 320;
+const TAP_MAX_MOVE: f32 = 10.0;
+/// Press-and-hold: after this long with one finger down the left button
+/// latches so the next motion drags or selects text.
+const DRAG_HOLD_MS: u64 = 300;
+/// Short guard before a tap's click is emitted, so a two-finger gesture
+/// starting right after never leaves a stray left click behind.
+const CLICK_GUARD_MS: u64 = 70;
+
+// ---------------------------------------------------------------------------
+// Bridge to Java: one JSON snapshot per update.
+// ---------------------------------------------------------------------------
+
+mod bridge {
+    use super::*;
+
+    pub static VM: OnceLock<JavaVM> = OnceLock::new();
+    pub static SINK: OnceLock<GlobalRef> = OnceLock::new();
+
+    /// Push one JSON snapshot to `Native.onEvent(String)`. Safe from any
+    /// thread: background tokio/worker threads are attached as daemons.
+    pub fn emit(json: &str) {
+        let (Some(vm), Some(sink)) = (VM.get(), SINK.get()) else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread_as_daemon() else {
+            return;
+        };
+        let Ok(payload) = env.new_string(json) else {
+            return;
+        };
+        let _ = env.call_method(
+            sink.as_obj(),
+            "onEvent",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&payload)],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (same file name as the Slint build so pairings survive).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+struct KnownDevice {
+    name: String,
+    address: String,
+    fingerprint: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+    devices: Vec<KnownDevice>,
+    paste_mode: bool,
+    horizontal_mode: bool,
+    #[serde(default)]
+    deleted: Vec<String>,
+    #[serde(default = "default_true")]
+    dark_mode: bool,
+    #[serde(default)]
+    multi_node: bool,
+    #[serde(default = "default_mesh_mode")]
+    mesh_mode: String,
+    #[serde(default)]
+    pointer_speed: f32,
+    #[serde(default = "default_scroll_speed")]
+    scroll_speed: f32,
+    #[serde(default = "default_true")]
+    natural_scroll: bool,
+    #[serde(default)]
+    rotation: i32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_scroll_speed() -> f32 {
+    1.0
+}
+fn default_mesh_mode() -> String {
+    "bidirectional".into()
+}
+
+impl Store {
+    fn load(dir: &std::path::Path) -> Self {
+        let mut store: Store = std::fs::read_to_string(dir.join("android-devices.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if store.pointer_speed <= 0.0 {
+            store.pointer_speed = 1.4;
+        }
+        store
+    }
+    fn save(&self, dir: &std::path::Path) {
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(dir.join("android-devices.json"), text);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot DTOs (serialized to Java).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize)]
+struct DeviceDto {
+    name: String,
+    address: String,
+    fingerprint: String,
+    known: bool,
+    connected: bool,
+}
+
+#[derive(Serialize)]
+struct RememberedDto {
+    name: String,
+    fingerprint: String,
+    connected: bool,
+}
+
+#[derive(Serialize)]
+struct SettingsDto {
+    pointer_speed: f32,
+    scroll_speed: f32,
+    natural_scroll: bool,
+    rotation: i32,
+    dark_mode: bool,
+    multi_node: bool,
+    paste_mode: bool,
+    horizontal_mode: bool,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    phase: String,
+    status: String,
+    connected_name: String,
+    reconnecting: bool,
+    active: String,
+    devices: Vec<DeviceDto>,
+    remembered: Vec<RememberedDto>,
+    settings: SettingsDto,
+}
+
+// ---------------------------------------------------------------------------
+// Session + touch state.
+// ---------------------------------------------------------------------------
+
+struct Session {
+    connection: quinn::Connection,
+    /// Every frame for this session rides one channel to the single writer
+    /// task that owns the stream: a stalled Pong write can never hold input.
+    frames: tokio::sync::mpsc::UnboundedSender<WireMessage>,
+    alive: AtomicBool,
+}
+
+impl Session {
+    fn close(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.connection
+            .close(quinn::VarInt::from_u32(0), b"manual disconnect");
+    }
+    fn queue(&self, message: WireMessage) -> bool {
+        self.alive.load(Ordering::Relaxed) && self.frames.send(message).is_ok()
+    }
+}
+
+struct ConnectedDevice {
+    name: String,
+    #[allow(dead_code)]
+    address: String,
+    session: Arc<Session>,
+}
+
+#[derive(Default)]
+struct TouchState {
+    points: HashMap<i32, (f32, f32)>,
+    down_at: Option<Instant>,
+    moved: f32,
+    multi: bool,
+    dragging: bool,
+    frac_dx: f32,
+    frac_dy: f32,
+}
+
+struct GestureState {
+    active: bool,
+    last_center: (f32, f32),
+    last_scale: f32,
+    started_at: Instant,
+    moved: f32,
+    frac_x: f32,
+    frac_y: f32,
+}
+
+impl Default for GestureState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            last_center: (0.0, 0.0),
+            last_scale: 1.0,
+            started_at: Instant::now(),
+            moved: 0.0,
+            frac_x: 0.0,
+            frac_y: 0.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Controller.
+// ---------------------------------------------------------------------------
+
+struct Controller {
+    runtime: tokio::runtime::Runtime,
+    data_dir: std::path::PathBuf,
+    sessions: Mutex<HashMap<String, ConnectedDevice>>,
+    active: Mutex<Option<String>>,
+    touch: Arc<Mutex<TouchState>>,
+    gesture: Mutex<GestureState>,
+    events: tokio::sync::mpsc::UnboundedSender<InputEvent>,
+    event_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<InputEvent>>>,
+    paste_mode: Mutex<bool>,
+    horizontal_mode: Mutex<bool>,
+    pointer_speed: Mutex<f32>,
+    scroll_speed: Mutex<f32>,
+    natural_scroll: Mutex<bool>,
+    rotation: Mutex<i32>,
+    click_gen: Arc<AtomicU64>,
+    hold_gen: Arc<AtomicU64>,
+    multi_finger: Arc<AtomicBool>,
+    retry_now: Mutex<Vec<String>>,
+    connecting: Mutex<std::collections::HashSet<String>>,
+    next_sequence: AtomicU64,
+    phase: Mutex<String>,
+    status: Mutex<String>,
+    connected_name: Mutex<String>,
+    reconnecting: AtomicBool,
+    auto_disconnected: AtomicBool,
+    devices: Mutex<Vec<DeviceDto>>,
+}
+
+impl Controller {
+    fn new(data_dir: std::path::PathBuf) -> Arc<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+        let store = Store::load(&data_dir);
+        Arc::new(Self {
+            runtime,
+            data_dir,
+            sessions: Mutex::new(HashMap::new()),
+            active: Mutex::new(None),
+            touch: Arc::new(Mutex::new(TouchState::default())),
+            gesture: Mutex::new(GestureState::default()),
+            events: event_tx,
+            event_rx: Mutex::new(Some(event_rx)),
+            paste_mode: Mutex::new(store.paste_mode),
+            horizontal_mode: Mutex::new(store.horizontal_mode),
+            pointer_speed: Mutex::new(store.pointer_speed.clamp(0.4, 4.0)),
+            scroll_speed: Mutex::new(store.scroll_speed.clamp(0.4, 4.0)),
+            natural_scroll: Mutex::new(store.natural_scroll),
+            rotation: Mutex::new(store.rotation.rem_euclid(4)),
+            click_gen: Arc::new(AtomicU64::new(0)),
+            hold_gen: Arc::new(AtomicU64::new(0)),
+            multi_finger: Arc::new(AtomicBool::new(false)),
+            retry_now: Mutex::new(Vec::new()),
+            connecting: Mutex::new(std::collections::HashSet::new()),
+            next_sequence: AtomicU64::new(1),
+            phase: Mutex::new("devices".into()),
+            status: Mutex::new("Discovered · scanning for computers...".into()),
+            connected_name: Mutex::new(String::new()),
+            reconnecting: AtomicBool::new(false),
+            auto_disconnected: AtomicBool::new(false),
+            devices: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Spawn the input pump, the idle keep-alive, and the discovery loop.
+    fn start(self: &Arc<Self>) {
+        if let Some(mut rx) = self.event_rx.lock().unwrap().take() {
+            let pump = self.clone();
+            self.runtime.spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    let Some((fingerprint, session)) = pump.active_entry() else {
+                        continue;
+                    };
+                    let sequence = pump.next_sequence.fetch_add(1, Ordering::Relaxed);
+                    if !session.queue(WireMessage::Input(kvm_core::InputPacket { sequence, event }))
+                    {
+                        pump.on_session_lost(&fingerprint, &session);
+                    }
+                }
+            });
+        }
+        let keepalive = self.clone();
+        let keepalive_tx = keepalive.events.clone();
+        self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                if keepalive.active_session().is_some() {
+                    let _ = keepalive_tx.send(InputEvent::MouseMove { dx: 0, dy: 0 });
+                }
+            }
+        });
+        let discovery = self.clone();
+        std::thread::spawn(move || discovery_loop(discovery));
+        self.emit();
+    }
+
+    // ---- Snapshot emission -------------------------------------------------
+
+    fn emit(&self) {
+        let store = self.store();
+        let remembered = {
+            let sessions = self.sessions.lock().unwrap();
+            store
+                .devices
+                .iter()
+                .map(|device| RememberedDto {
+                    name: device.name.clone(),
+                    fingerprint: device.fingerprint.clone(),
+                    connected: sessions.contains_key(&device.fingerprint),
+                })
+                .collect()
+        };
+        let snapshot = Snapshot {
+            phase: self.phase.lock().unwrap().clone(),
+            status: self.status.lock().unwrap().clone(),
+            connected_name: self.connected_name.lock().unwrap().clone(),
+            reconnecting: self.reconnecting.load(Ordering::Relaxed),
+            active: self.active.lock().unwrap().clone().unwrap_or_default(),
+            devices: self.devices.lock().unwrap().clone(),
+            remembered,
+            settings: SettingsDto {
+                pointer_speed: self.pointer_gain(),
+                scroll_speed: self.scroll_gain(),
+                natural_scroll: *self.natural_scroll.lock().unwrap(),
+                rotation: *self.rotation.lock().unwrap(),
+                dark_mode: store.dark_mode,
+                multi_node: store.multi_node,
+                paste_mode: *self.paste_mode.lock().unwrap(),
+                horizontal_mode: *self.horizontal_mode.lock().unwrap(),
+            },
+        };
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            bridge::emit(&json);
+        }
+    }
+
+    fn current_phase(&self) -> String {
+        self.phase.lock().unwrap().clone()
+    }
+
+    fn set_status(&self, status: String) {
+        *self.status.lock().unwrap() = status;
+        self.emit();
+    }
+
+    fn set_devices(&self, devices: Vec<DeviceDto>) {
+        *self.devices.lock().unwrap() = devices;
+        self.emit();
+    }
+
+    // ---- Lookups -----------------------------------------------------------
+
+    fn store(&self) -> Store {
+        Store::load(&self.data_dir)
+    }
+
+    fn active_entry(&self) -> Option<(String, Arc<Session>)> {
+        let fingerprint = self.active.lock().unwrap().clone()?;
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&fingerprint)
+            .map(|device| device.session.clone())?;
+        Some((fingerprint, session))
+    }
+
+    fn active_session(&self) -> Option<Arc<Session>> {
+        self.active_entry().map(|(_, session)| session)
+    }
+
+    fn is_connected(&self, fingerprint: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(fingerprint)
+    }
+
+    fn connected_count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
+    fn activate(&self, fingerprint: &str) {
+        let name = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(fingerprint).map(|device| device.name.clone())
+        };
+        let Some(name) = name else { return };
+        *self.active.lock().unwrap() = Some(fingerprint.to_owned());
+        self.reconnecting.store(false, Ordering::Relaxed);
+        *self.connected_name.lock().unwrap() = format!("{} · {}", name, short_fp(fingerprint));
+        *self.phase.lock().unwrap() = "control".into();
+        *self.status.lock().unwrap() = format!(
+            "Live · Controlling {} · {} connected",
+            name,
+            self.connected_count()
+        );
+        self.emit();
+    }
+
+    // ---- Feel settings -----------------------------------------------------
+
+    fn rotate(&self, dx: f32, dy: f32) -> (f32, f32) {
+        match *self.rotation.lock().unwrap() & 3 {
+            1 => (dy, -dx),
+            2 => (-dx, -dy),
+            3 => (-dy, dx),
+            _ => (dx, dy),
+        }
+    }
+
+    fn pointer_gain(&self) -> f32 {
+        *self.pointer_speed.lock().unwrap()
+    }
+
+    fn scroll_gain(&self) -> f32 {
+        *self.scroll_speed.lock().unwrap()
+    }
+
+    fn deferred_click(&self, button: MouseButton) {
+        let generation = self.click_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let events = self.events.clone();
+        let guard = self.click_gen.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(CLICK_GUARD_MS)).await;
+            if guard.load(Ordering::SeqCst) == generation {
+                let _ = events.send(InputEvent::MouseButton {
+                    button,
+                    pressed: true,
+                });
+                let _ = events.send(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                });
+            }
+        });
+    }
+
+    fn arm_hold(&self) {
+        let generation = self.hold_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let touch = self.touch.clone();
+        let events = self.events.clone();
+        let hold = self.hold_gen.clone();
+        let multi = self.multi_finger.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(DRAG_HOLD_MS)).await;
+            if hold.load(Ordering::SeqCst) != generation || multi.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut state = touch.lock().unwrap();
+            if state.points.len() == 1 && !state.dragging && state.moved < TAP_MAX_MOVE {
+                state.dragging = true;
+                let _ = events.send(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                });
+            }
+        });
+    }
+
+    fn cancel_pending(&self) {
+        self.click_gen.fetch_add(1, Ordering::SeqCst);
+        self.hold_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn release_drag(&self, touch: &mut TouchState) {
+        if touch.dragging {
+            touch.dragging = false;
+            let _ = self.events.send(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            });
+        }
+    }
+
+    fn set_pointer_gain(&self, value: f32) {
+        let value = value.clamp(0.4, 4.0);
+        *self.pointer_speed.lock().unwrap() = value;
+        let mut store = self.store();
+        store.pointer_speed = value;
+        store.save(&self.data_dir);
+        self.emit();
+    }
+
+    fn set_scroll_gain(&self, value: f32) {
+        let value = value.clamp(0.4, 4.0);
+        *self.scroll_speed.lock().unwrap() = value;
+        let mut store = self.store();
+        store.scroll_speed = value;
+        store.save(&self.data_dir);
+        self.emit();
+    }
+
+    fn set_natural_scroll(&self, value: bool) {
+        *self.natural_scroll.lock().unwrap() = value;
+        let mut store = self.store();
+        store.natural_scroll = value;
+        store.save(&self.data_dir);
+        self.emit();
+    }
+
+    fn cycle_rotation(&self) {
+        let next = {
+            let mut r = self.rotation.lock().unwrap();
+            *r = (*r + 1) & 3;
+            *r
+        };
+        let side = next % 2 == 1;
+        *self.horizontal_mode.lock().unwrap() = side;
+        let mut store = self.store();
+        store.rotation = next;
+        store.horizontal_mode = side;
+        store.save(&self.data_dir);
+        self.emit();
+    }
+
+    fn set_paste_mode(&self, value: bool) {
+        *self.paste_mode.lock().unwrap() = value;
+        let mut store = self.store();
+        store.paste_mode = value;
+        store.save(&self.data_dir);
+        self.emit();
+    }
+
+    // ---- Trackpad gestures -------------------------------------------------
+
+    fn on_trackpad(&self, kind: i32, x: f32, y: f32, finger: i32) {
+        if self.active_session().is_none() {
+            return;
+        }
+        let mut touch = self.touch.lock().unwrap();
+        match kind {
+            0 => {
+                if touch.points.is_empty() {
+                    touch.down_at = Some(Instant::now());
+                    touch.moved = 0.0;
+                    touch.frac_dx = 0.0;
+                    touch.frac_dy = 0.0;
+                    touch.multi = false;
+                    touch.dragging = false;
+                    self.multi_finger.store(false, Ordering::Relaxed);
+                    self.arm_hold();
+                } else if touch.points.contains_key(&finger) {
+                    touch.points.clear();
+                    touch.down_at = Some(Instant::now());
+                    touch.moved = 0.0;
+                    touch.frac_dx = 0.0;
+                    touch.frac_dy = 0.0;
+                    touch.multi = false;
+                    touch.dragging = false;
+                    self.multi_finger.store(false, Ordering::Relaxed);
+                    self.arm_hold();
+                } else {
+                    touch.multi = true;
+                    self.multi_finger.store(true, Ordering::Relaxed);
+                    self.cancel_pending();
+                    self.release_drag(&mut touch);
+                }
+                touch.points.insert(finger, (x, y));
+            }
+            2 => {
+                let old = match touch.points.get(&finger).copied() {
+                    Some(pos) => pos,
+                    None => {
+                        touch.down_at.get_or_insert_with(Instant::now);
+                        touch.points.insert(finger, (x, y));
+                        return;
+                    }
+                };
+                let dx = x - old.0;
+                let dy = y - old.1;
+                touch.moved += dx.abs() + dy.abs();
+                touch.points.insert(finger, (x, y));
+                if touch.points.len() == 1 && !self.multi_finger.load(Ordering::Relaxed) {
+                    let (rx, ry) = self.rotate(dx, dy);
+                    let gain = self.pointer_gain();
+                    let want_x = rx * gain + touch.frac_dx;
+                    let want_y = ry * gain + touch.frac_dy;
+                    let out_dx = want_x.trunc() as i32;
+                    let out_dy = want_y.trunc() as i32;
+                    touch.frac_dx = want_x - out_dx as f32;
+                    touch.frac_dy = want_y - out_dy as f32;
+                    if out_dx != 0 || out_dy != 0 {
+                        let _ = self.events.send(InputEvent::MouseMove {
+                            dx: out_dx,
+                            dy: out_dy,
+                        });
+                    }
+                }
+            }
+            1 => {
+                if touch.dragging {
+                    self.release_drag(&mut touch);
+                } else {
+                    let tap = touch
+                        .down_at
+                        .map(|at| {
+                            at.elapsed().as_millis() < TAP_MAX_MS && touch.moved < TAP_MAX_MOVE
+                        })
+                        .unwrap_or(false);
+                    if tap && !touch.multi && !self.multi_finger.load(Ordering::Relaxed) {
+                        self.deferred_click(MouseButton::Left);
+                    }
+                }
+                touch.points.remove(&finger);
+                if touch.points.is_empty() {
+                    touch.down_at = None;
+                    touch.multi = false;
+                    self.hold_gen.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            _ => {
+                self.release_drag(&mut touch);
+                touch.points.clear();
+                touch.down_at = None;
+                touch.multi = false;
+                self.multi_finger.store(false, Ordering::Relaxed);
+                self.cancel_pending();
+            }
+        }
+    }
+
+    fn gesture_start(&self, x: f32, y: f32) {
+        let mut g = self.gesture.lock().unwrap();
+        g.active = true;
+        g.last_center = (x, y);
+        g.last_scale = 1.0;
+        g.started_at = Instant::now();
+        g.moved = 0.0;
+        g.frac_x = 0.0;
+        g.frac_y = 0.0;
+        self.multi_finger.store(true, Ordering::Relaxed);
+        self.cancel_pending();
+    }
+
+    fn gesture_update(&self, x: f32, y: f32, scale: f32) {
+        let (dx, dy, zoom) = {
+            let mut g = self.gesture.lock().unwrap();
+            if !g.active {
+                return;
+            }
+            let dx = x - g.last_center.0;
+            let dy = y - g.last_center.1;
+            g.moved += dx.abs() + dy.abs();
+            g.last_center = (x, y);
+            let zoom = (scale - g.last_scale) * 240.0;
+            g.last_scale = scale;
+            (dx, dy, zoom)
+        };
+        let (rx, ry) = self.rotate(dx, dy);
+        let gain = self.scroll_gain();
+        let natural = *self.natural_scroll.lock().unwrap();
+        let want_x = if natural { -rx } else { rx } * gain;
+        let want_y = if natural { -ry } else { ry } * gain;
+        let (sx, sy) = {
+            let mut g = self.gesture.lock().unwrap();
+            let wx = want_x + g.frac_x;
+            let wy = want_y + g.frac_y;
+            let sx = wx.trunc() as i32;
+            let sy = wy.trunc() as i32;
+            g.frac_x = wx - sx as f32;
+            g.frac_y = wy - sy as f32;
+            (sx, sy)
+        };
+        if sx != 0 || sy != 0 {
+            let _ = self.events.send(InputEvent::SmoothWheel { x: sx, y: sy });
+        }
+        if zoom.abs() >= 1.0 {
+            let _ = self.events.send(InputEvent::Pinch { delta: zoom as i32 });
+        }
+    }
+
+    fn gesture_end(&self) {
+        let (quick, still) = {
+            let mut g = self.gesture.lock().unwrap();
+            if !g.active {
+                return;
+            }
+            g.active = false;
+            (
+                g.started_at.elapsed() < Duration::from_millis(320),
+                g.moved < 16.0,
+            )
+        };
+        if quick && still {
+            let _ = self.events.send(InputEvent::MouseButton {
+                button: MouseButton::Right,
+                pressed: true,
+            });
+            let _ = self.events.send(InputEvent::MouseButton {
+                button: MouseButton::Right,
+                pressed: false,
+            });
+        }
+        let _ = self.events.send(InputEvent::PinchEnd);
+    }
+
+    // ---- Connection --------------------------------------------------------
+
+    fn connect(
+        self: Arc<Self>,
+        address: String,
+        known: Option<KnownDevice>,
+        display_name: String,
+        auto: bool,
+    ) {
+        let fingerprint_hint = known.as_ref().map(|device| device.fingerprint.clone());
+        if auto && self.auto_disconnected.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(hint) = &fingerprint_hint {
+            if auto && self.store().deleted.contains(hint) {
+                return;
+            }
+            if self.is_connected(hint) {
+                self.activate(hint);
+                return;
+            }
+        }
+        if self.connected_count() >= MAX_DEVICES {
+            self.set_status(format!(
+                "Error · Already connected to the maximum of {MAX_DEVICES} computers"
+            ));
+            return;
+        }
+        let connect_key = fingerprint_hint.clone().unwrap_or_else(|| address.clone());
+        {
+            let mut connecting = self.connecting.lock().unwrap();
+            if !connecting.insert(connect_key.clone()) {
+                return;
+            }
+        }
+        struct ConnectGuard {
+            controller: Arc<Controller>,
+            key: String,
+        }
+        impl Drop for ConnectGuard {
+            fn drop(&mut self) {
+                self.controller.connecting.lock().unwrap().remove(&self.key);
+            }
+        }
+        let _connect_guard = ConnectGuard {
+            controller: self.clone(),
+            key: connect_key,
+        };
+        let watcher = self.clone();
+        let result: Result<(Arc<Session>, String, String)> = self.runtime.block_on(async {
+            let identity = Identity::load_or_create(&self.data_dir)?;
+            let endpoint = match known.as_ref() {
+                Some(device) => {
+                    transport::make_pinned_client_endpoint(&identity, &device.fingerprint)?
+                }
+                None => transport::make_client_endpoint(&identity)?,
+            };
+            let addr = normalize_addr(&address)?;
+            let connection =
+                tokio::time::timeout(Duration::from_secs(8), endpoint.connect(addr, "thekvm")?)
+                    .await
+                    .context("connect timed out")??;
+
+            let mut fingerprint = fingerprint_hint.clone().unwrap_or_default();
+            let mut peer_name = display_name.clone();
+
+            if known.is_none() {
+                // Allow/Deny ceremony on the desktop — no typed code.
+                let (mut pair_send, mut pair_recv) = connection.open_bi().await?;
+                write_frame(
+                    &mut pair_send,
+                    &WireMessage::PairRequest {
+                        node_name: NODE_NAME.into(),
+                        fingerprint_hex: identity.fingerprint_hex(),
+                        client_kind: ClientKind::Android,
+                        pairing_code: None,
+                    },
+                )
+                .await?;
+                let challenge = match read_frame(&mut pair_recv).await? {
+                    Some(WireMessage::PairChallenge {
+                        node_name,
+                        fingerprint_hex,
+                        ..
+                    }) => (node_name, fingerprint_hex),
+                    Some(WireMessage::Reject { reason }) => bail!("rejected: {reason}"),
+                    _ => bail!("unexpected pairing reply"),
+                };
+                peer_name = challenge.0;
+                fingerprint = challenge.1.to_ascii_lowercase();
+                let tls_fingerprint = peer_fingerprint(&connection)?;
+                if fingerprint != tls_fingerprint {
+                    bail!("the computer's identity changed during pairing");
+                }
+                self.set_status(format!(
+                    "Connecting · Allow access on {peer_name} to continue..."
+                ));
+                write_frame(
+                    &mut pair_send,
+                    &WireMessage::PairConfirm {
+                        server_fingerprint_hex: fingerprint.clone(),
+                    },
+                )
+                .await?;
+                match tokio::time::timeout(APPROVAL_TIMEOUT, read_frame(&mut pair_recv)).await {
+                    Ok(Ok(Some(WireMessage::Accepted { .. }))) => {}
+                    Ok(Ok(Some(WireMessage::Reject { reason }))) => {
+                        bail!("access denied on the computer: {reason}")
+                    }
+                    Ok(Ok(_)) => bail!("unexpected pairing answer"),
+                    Ok(Err(error)) => bail!("pairing stream failed: {error:#}"),
+                    Err(_) => bail!("no one approved the request on the computer (timed out)"),
+                }
+                let _ = pair_send.finish();
+            }
+
+            let (mut send, mut recv) = connection.open_bi().await?;
+            write_frame(
+                &mut send,
+                &WireMessage::Hello(Hello {
+                    node_name: NODE_NAME.into(),
+                    mode: Mode::ServerClient,
+                    client_kind: ClientKind::Android,
+                    lock_screen_requested: false,
+                    clipboard_enabled: false,
+                    screen_geometry: None,
+                    smooth_scroll: true,
+                    pinch_zoom: false,
+                    motion_lane: false,
+                    link_id: None,
+                    udp_motion: false,
+                }),
+            )
+            .await?;
+            match read_frame(&mut recv).await? {
+                Some(WireMessage::Accepted { .. }) => {}
+                Some(WireMessage::Reject { reason }) => bail!("session rejected: {reason}"),
+                _ => bail!("unexpected session reply"),
+            }
+            write_frame(&mut send, &WireMessage::StateSync(InputState::default())).await?;
+
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<WireMessage>();
+            let session = Arc::new(Session {
+                connection,
+                frames: frame_tx,
+                alive: AtomicBool::new(true),
+            });
+            {
+                let writer_session = session.clone();
+                let writer_controller = watcher.clone();
+                let writer_fp = fingerprint.clone();
+                let mut send = send;
+                tokio::spawn(async move {
+                    while let Some(message) = frame_rx.recv().await {
+                        let written = tokio::time::timeout(
+                            Duration::from_millis(2000),
+                            write_frame(&mut send, &message),
+                        )
+                        .await;
+                        match written {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                    writer_session.alive.store(false, Ordering::Relaxed);
+                    writer_controller.on_session_lost(&writer_fp, &writer_session);
+                });
+            }
+            let watch = session.clone();
+            let watch_fp = fingerprint.clone();
+            let watch_controller = watcher.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = read_frame(&mut recv).await {
+                    if let WireMessage::Ping { nonce } = message {
+                        let _ = watch.queue(WireMessage::Pong { nonce });
+                    }
+                }
+                watch.alive.store(false, Ordering::Relaxed);
+                watch_controller.on_session_lost(&watch_fp, &watch);
+            });
+            Ok((session, fingerprint, peer_name))
+        });
+
+        match result {
+            Ok((session, fingerprint, peer_name)) => {
+                let name = if known.is_some() {
+                    display_name
+                } else {
+                    peer_name
+                };
+                if auto && self.auto_disconnected.load(Ordering::Relaxed) {
+                    session.close();
+                    return;
+                }
+                if !auto {
+                    self.auto_disconnected.store(false, Ordering::Relaxed);
+                }
+                let replaced = self.sessions.lock().unwrap().insert(
+                    fingerprint.clone(),
+                    ConnectedDevice {
+                        name: name.clone(),
+                        address: address.clone(),
+                        session,
+                    },
+                );
+                if let Some(old) = replaced {
+                    old.session.close();
+                }
+                *self.active.lock().unwrap() = Some(fingerprint.clone());
+                let mut store = self.store();
+                if !store.deleted.contains(&fingerprint) {
+                    store.devices.retain(|d| d.fingerprint != fingerprint);
+                    store.devices.insert(
+                        0,
+                        KnownDevice {
+                            name: name.clone(),
+                            address,
+                            fingerprint: fingerprint.clone(),
+                        },
+                    );
+                    store.devices.truncate(MAX_DEVICES);
+                    store.save(&self.data_dir);
+                }
+                self.reconnecting.store(false, Ordering::Relaxed);
+                *self.connected_name.lock().unwrap() = format!("{} · {}", name, short_fp(&fingerprint));
+                *self.phase.lock().unwrap() = "control".into();
+                *self.status.lock().unwrap() = format!(
+                    "Live · Controlling {name} · {} connected",
+                    self.connected_count()
+                );
+                self.emit();
+            }
+            Err(error) => self.set_status(format!("Error · {error:#}")),
+        }
+    }
+
+    fn stop(&self, fingerprint: String) {
+        self.auto_disconnected.store(true, Ordering::Relaxed);
+        self.retry_now.lock().unwrap().clear();
+        let targets: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap();
+            if fingerprint.is_empty() {
+                sessions.keys().cloned().collect()
+            } else {
+                vec![fingerprint]
+            }
+        };
+        let stops_active = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|active| targets.contains(active));
+        for target in &targets {
+            let removed = self.sessions.lock().unwrap().remove(target);
+            if let Some(device) = removed {
+                device.session.close();
+            }
+        }
+        if !stops_active {
+            self.emit();
+            return;
+        }
+        let fallback = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.keys().next().cloned()
+        };
+        *self.active.lock().unwrap() = fallback.clone();
+        if let Some(next) = fallback {
+            self.activate(&next);
+        } else {
+            self.reconnecting.store(false, Ordering::Relaxed);
+            *self.connected_name.lock().unwrap() = String::new();
+            *self.phase.lock().unwrap() = "devices".into();
+            *self.status.lock().unwrap() =
+                "Idle · auto-connect resumes after restart or Connect".into();
+            self.emit();
+        }
+    }
+
+    fn on_session_lost(&self, fingerprint: &str, session: &Arc<Session>) {
+        session.alive.store(false, Ordering::Relaxed);
+        let removed = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let same = sessions
+                .get(fingerprint)
+                .map(|device| Arc::ptr_eq(&device.session, session))
+                .unwrap_or(false);
+            if same {
+                sessions.remove(fingerprint);
+                true
+            } else {
+                false
+            }
+        };
+        if !removed {
+            return;
+        }
+        if !self.auto_disconnected.load(Ordering::Relaxed)
+            && !self.store().deleted.iter().any(|fp| fp == fingerprint)
+        {
+            self.retry_now.lock().unwrap().push(fingerprint.to_owned());
+        }
+        let was_active = self.active.lock().unwrap().as_deref() == Some(fingerprint);
+        if !was_active {
+            self.emit();
+            return;
+        }
+        let fallback = self.sessions.lock().unwrap().keys().next().cloned();
+        *self.active.lock().unwrap() = fallback.clone();
+        if let Some(next) = fallback {
+            self.activate(&next);
+        } else {
+            self.reconnecting.store(true, Ordering::Relaxed);
+            self.set_status("Reconnecting · connection dropped — retrying...".into());
+        }
+    }
+
+    fn forget(&self, fingerprint: String) {
+        let mut store = self.store();
+        store.devices.retain(|d| d.fingerprint != fingerprint);
+        if !store.deleted.contains(&fingerprint) {
+            store.deleted.push(fingerprint.clone());
+        }
+        store.save(&self.data_dir);
+        self.retry_now
+            .lock()
+            .unwrap()
+            .retain(|fp| fp != &fingerprint);
+        if self.is_connected(&fingerprint) {
+            self.stop(fingerprint.clone());
+        }
+        self.set_status(format!(
+            "Idle · pairing deleted · {} will not auto-connect",
+            short_fp(&fingerprint)
+        ));
+    }
+
+    fn send_text(&self, text: String) {
+        let paste = *self.paste_mode.lock().unwrap();
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        session.queue(WireMessage::TextInput { text, paste });
+    }
+
+    /// One press+release for the explicit Left/Right click buttons. Sent
+    /// through the same pump as gestures, so ordering with motion is kept.
+    fn click(&self, button: MouseButton) {
+        let _ = self.events.send(InputEvent::MouseButton {
+            button,
+            pressed: true,
+        });
+        let _ = self.events.send(InputEvent::MouseButton {
+            button,
+            pressed: false,
+        });
+    }
+}
+
+fn short_fp(fingerprint: &str) -> String {
+    fingerprint.chars().take(8).collect()
+}
+
+fn normalize_addr(address: &str) -> Result<SocketAddr> {
+    let address = address.trim();
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    Ok(SocketAddr::new(address.parse()?, DEFAULT_PORT))
+}
+
+/// SHA-256 of the peer's leaf certificate — the same fingerprint the desktop
+/// shows in its pairing dialog.
+fn peer_fingerprint(conn: &quinn::Connection) -> Result<String> {
+    let identity = conn.peer_identity().context("no peer certificate")?;
+    let certs = identity
+        .downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>()
+        .map_err(|_| anyhow!("unexpected peer identity type"))?;
+    let leaf = certs.first().context("empty certificate chain")?;
+    let mut hasher = Sha256::new();
+    hasher.update(leaf.as_ref());
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Discovery + auto-reconnect for remembered computers.
+fn discovery_loop(controller: Arc<Controller>) {
+    let mut last_auto: HashMap<String, Instant> = HashMap::new();
+    let mut discovered: Vec<(String, String, String, bool)> = Vec::new();
+    loop {
+        for fingerprint in controller.retry_now.lock().unwrap().drain(..) {
+            last_auto.remove(&fingerprint);
+        }
+        let found = controller
+            .runtime
+            .block_on(scan(Duration::from_millis(900)))
+            .unwrap_or_default();
+        let store = controller.store();
+        let known: HashMap<String, KnownDevice> = store
+            .devices
+            .iter()
+            .map(|device| (device.fingerprint.clone(), device.clone()))
+            .collect();
+        discovered.clear();
+        for (address, ad) in found {
+            if ad.kind == ClientKind::Android {
+                continue;
+            }
+            let remembered = known.contains_key(&ad.fingerprint_hex);
+            let name = known
+                .get(&ad.fingerprint_hex)
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| ad.node_name.clone());
+            discovered.push((
+                name,
+                address.to_string(),
+                ad.fingerprint_hex.clone(),
+                remembered,
+            ));
+            if remembered && !controller.is_connected(&ad.fingerprint_hex) {
+                let due = last_auto
+                    .get(&ad.fingerprint_hex)
+                    .map(|at| at.elapsed() > Duration::from_secs(20))
+                    .unwrap_or(true);
+                if due && controller.connected_count() < MAX_DEVICES {
+                    last_auto.insert(ad.fingerprint_hex.clone(), Instant::now());
+                    if let Some(device) = known.get(&ad.fingerprint_hex) {
+                        let c = controller.clone();
+                        let device = device.clone();
+                        let name = device.name.clone();
+                        let live_address = address.to_string();
+                        std::thread::spawn(move || {
+                            c.connect(live_address, Some(device), name, true)
+                        });
+                    }
+                }
+            }
+        }
+        {
+            let sessions = controller.sessions.lock().unwrap();
+            for (fingerprint, device) in sessions.iter() {
+                if !discovered.iter().any(|row| &row.2 == fingerprint) {
+                    discovered.push((
+                        device.name.clone(),
+                        device.address.clone(),
+                        fingerprint.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+        let rows: Vec<DeviceDto> = discovered
+            .iter()
+            .map(|(name, address, fingerprint, known)| DeviceDto {
+                name: name.clone(),
+                address: address.clone(),
+                fingerprint: fingerprint.clone(),
+                known: *known,
+                connected: controller.is_connected(fingerprint),
+            })
+            .collect();
+        let count = discovered.len();
+        controller.set_devices(rows);
+        if controller.current_phase() != "control" {
+            let status = if count == 0 {
+                "No computers found — make sure TheKVM is running on a Windows or Linux computer"
+                    .into()
+            } else {
+                format!(
+                    "{count} computer(s) found · {} connected · remembered devices connect automatically",
+                    controller.connected_count()
+                )
+            };
+            *controller.status.lock().unwrap() = status;
+            controller.emit();
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JNI surface.
+// ---------------------------------------------------------------------------
+
+static CONTROLLER: OnceLock<Arc<Controller>> = OnceLock::new();
+
+fn controller() -> Option<Arc<Controller>> {
+    CONTROLLER.get().cloned()
+}
+
+fn jstring(env: &mut JNIEnv, value: JString) -> String {
+    env.get_string(&value)
+        .map(|s| s.into())
+        .unwrap_or_default()
+}
+
+/// `Native.nativeInit(dataDir, bridge)` — create the engine and bind the
+/// Java `onEvent(String)` sink. Called once from `Application.onCreate`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    bridge: JObject,
+) {
+    let dir = std::path::PathBuf::from(jstring(&mut env, data_dir));
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(vm) = env.get_java_vm() {
+        let _ = bridge::VM.set(vm);
+    }
+    if let Ok(global) = env.new_global_ref(&bridge) {
+        let _ = bridge::SINK.set(global);
+    }
+    let controller = Controller::new(dir);
+    controller.start();
+    let _ = CONTROLLER.set(controller);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeConnect(
+    mut env: JNIEnv,
+    _class: JClass,
+    address: JString,
+    fingerprint: JString,
+    name: JString,
+    known: jboolean,
+) {
+    let Some(controller) = controller() else {
+        return;
+    };
+    let address = jstring(&mut env, address);
+    let fingerprint = jstring(&mut env, fingerprint);
+    let name = jstring(&mut env, name);
+    let known_device = if known != 0 && !fingerprint.is_empty() && !name.is_empty() {
+        Some(KnownDevice {
+            name: name.clone(),
+            address: address.clone(),
+            fingerprint: fingerprint.clone(),
+        })
+    } else {
+        None
+    };
+    std::thread::spawn(move || controller.connect(address, known_device, name, false));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeStop(
+    mut env: JNIEnv,
+    _class: JClass,
+    fingerprint: JString,
+) {
+    if let Some(controller) = controller() {
+        controller.stop(jstring(&mut env, fingerprint));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSwitch(
+    mut env: JNIEnv,
+    _class: JClass,
+    fingerprint: JString,
+) {
+    if let Some(controller) = controller() {
+        controller.activate(&jstring(&mut env, fingerprint));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeForget(
+    mut env: JNIEnv,
+    _class: JClass,
+    fingerprint: JString,
+) {
+    if let Some(controller) = controller() {
+        controller.forget(jstring(&mut env, fingerprint));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeTrackpad(
+    _env: JNIEnv,
+    _class: JClass,
+    kind: jint,
+    x: jfloat,
+    y: jfloat,
+    finger: jint,
+) {
+    if let Some(controller) = controller() {
+        controller.on_trackpad(kind, x, y, finger);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeGestureStart(
+    _env: JNIEnv,
+    _class: JClass,
+    x: jfloat,
+    y: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.gesture_start(x, y);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeGestureUpdate(
+    _env: JNIEnv,
+    _class: JClass,
+    x: jfloat,
+    y: jfloat,
+    scale: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.gesture_update(x, y, scale);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeGestureEnd(_env: JNIEnv, _class: JClass) {
+    if let Some(controller) = controller() {
+        controller.gesture_end();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetPointerSpeed(
+    _env: JNIEnv,
+    _class: JClass,
+    value: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.set_pointer_gain(value);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetScrollSpeed(
+    _env: JNIEnv,
+    _class: JClass,
+    value: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.set_scroll_gain(value);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetNaturalScroll(
+    _env: JNIEnv,
+    _class: JClass,
+    value: jboolean,
+) {
+    if let Some(controller) = controller() {
+        controller.set_natural_scroll(value != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeCycleRotation(_env: JNIEnv, _class: JClass) {
+    if let Some(controller) = controller() {
+        controller.cycle_rotation();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetPasteMode(
+    _env: JNIEnv,
+    _class: JClass,
+    value: jboolean,
+) {
+    if let Some(controller) = controller() {
+        controller.set_paste_mode(value != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSendText(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) {
+    if let Some(controller) = controller() {
+        controller.send_text(jstring(&mut env, text));
+    }
+}
+
+/// `button`: 1 = right, anything else = left.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeClick(
+    _env: JNIEnv,
+    _class: JClass,
+    button: jint,
+) {
+    if let Some(controller) = controller() {
+        let button = if button == 1 {
+            MouseButton::Right
+        } else {
+            MouseButton::Left
+        };
+        controller.click(button);
+    }
+}

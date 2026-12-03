@@ -3367,6 +3367,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-android-jni"
+version = "0.9.99"
+dependencies = [
+ "anyhow",
+ "jni 0.21.1",
+ "kvm-core",
+ "kvm-protocol",
+ "quinn",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kvm-core"
 version = "0.9.99"
 dependencies = [

@@ -1,0 +1,22 @@
+[package]
+name = "kvm-android-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kvm_android_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+kvm-core = { path = "../kvm-core" }
+kvm-protocol = { path = "../kvm-protocol" }
+jni = "0.21"
+tokio = { workspace = true }
+quinn = { workspace = true }
+sha2 = "0.10"
+rustls-pki-types = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }

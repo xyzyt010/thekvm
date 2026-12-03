@@ -20,3 +20,9 @@ dist/**/thekvm-*-setup.exe
 
 # Separate snaptext workspace build output (committed source, untracked artifacts).
 /snaptext/target/
+
+# Android app build outputs (regenerate with dist/build-android-app.ps1).
+/android-app/.gradle/
+/android-app/**/build/
+/android-app/local.properties
+/android-app/app/src/main/jniLibs/

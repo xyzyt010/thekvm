@@ -1,0 +1,80 @@
+package dev.thekvm.app;
+
+import android.os.Bundle;
+
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.fragment.app.Fragment;
+
+import dev.thekvm.app.databinding.ActivityMainBinding;
+
+/**
+ * Hosts the three screens behind a Material 3 bottom bar. It follows the
+ * engine's phase on every transition, so finishing a connection drops the user
+ * straight onto the trackpad, and disconnecting returns them to Devices — but
+ * it never yanks them back while they are deliberately on another tab.
+ */
+public class MainActivity extends AppCompatActivity implements NativeBridge.Listener {
+
+    private ActivityMainBinding binding;
+    private String lastPhase = null;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        binding = ActivityMainBinding.inflate(getLayoutInflater());
+        setContentView(binding.getRoot());
+
+        binding.bottomNav.setOnItemSelectedListener(item -> {
+            int id = item.getItemId();
+            if (id == R.id.nav_trackpad) {
+                show(new TrackpadFragment());
+            } else if (id == R.id.nav_settings) {
+                show(new SettingsFragment());
+            } else {
+                show(new DevicesFragment());
+            }
+            return true;
+        });
+
+        binding.bottomNav.setSelectedItemId(R.id.nav_devices);
+    }
+
+    private void show(@NonNull Fragment fragment) {
+        getSupportFragmentManager()
+                .beginTransaction()
+                .replace(R.id.nav_host, fragment)
+                .commit();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        NativeBridge.get().addListener(this);
+    }
+
+    @Override
+    protected void onStop() {
+        NativeBridge.get().removeListener(this);
+        super.onStop();
+    }
+
+    @Override
+    public void onState(AppState state) {
+        if (state.phase.equals(lastPhase)) {
+            return;
+        }
+        lastPhase = state.phase;
+        int wanted;
+        if ("control".equals(state.phase)) {
+            wanted = R.id.nav_trackpad;
+        } else if ("settings".equals(state.phase)) {
+            wanted = R.id.nav_settings;
+        } else {
+            wanted = R.id.nav_devices;
+        }
+        if (binding.bottomNav.getSelectedItemId() != wanted) {
+            binding.bottomNav.setSelectedItemId(wanted);
+        }
+    }
+}

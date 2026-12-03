@@ -7,6 +7,7 @@ members = [
     "kvm-daemon",
     "kvm-ui",
     "kvm-android",
+    "kvm-android-jni",
 ]
 
 [workspace.package]
