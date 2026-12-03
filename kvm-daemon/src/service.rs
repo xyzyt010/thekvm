@@ -6371,6 +6371,40 @@ fn handoff_is_single_fling(event: InputEvent) -> bool {
     }
 }
 
+/// Truth slack for a single giant fling: its own frame can outrun the OS
+/// position update by a few pixels, and the settle loop re-reads for up to
+/// 120ms until truth catches up.
+const FLING_TRUTH_SLACK_PX: i64 = 3;
+
+/// Truth slack for a sustained push: zero, i.e. the visible pointer must
+/// sit on the last pixel before a crossing commits. Any positive gap is
+/// vetoed so edge-adjacent buttons stay clickable.
+const SUSTAINED_TRUTH_SLACK_PX: i64 = 0;
+
+/// Pixel distance between the visible OS pointer and `edge` of a
+/// `width`x`height` screen. 0 means the pointer's visible tip is on the
+/// last addressable pixel before the crossing; any positive value means it
+/// is still visibly short of the edge. Right/bottom use `width-1`/`height-1`
+/// so the final pixel is exactly gap 0 regardless of display scaling.
+fn edge_truth_gap(edge: kvm_core::Edge, width: u32, height: u32, x: u32, y: u32) -> i64 {
+    match edge {
+        kvm_core::Edge::Left => i64::from(x),
+        kvm_core::Edge::Right => i64::from(width.saturating_sub(1)).saturating_sub(i64::from(x)),
+        kvm_core::Edge::Top => i64::from(y),
+        kvm_core::Edge::Bottom => i64::from(height.saturating_sub(1)).saturating_sub(i64::from(y)),
+    }
+}
+
+/// Whether a measured truth gap is close enough to commit a crossing.
+fn truth_gap_allows(gap: i64, single_fling: bool) -> bool {
+    let slack = if single_fling {
+        FLING_TRUTH_SLACK_PX
+    } else {
+        SUSTAINED_TRUTH_SLACK_PX
+    };
+    gap <= slack
+}
+
 /// Truth-at-crossing gate: the visible pointer must actually be at the
 /// edge when a handoff commits. The router integrates raw deltas, which
 /// can run ahead of the OS pointer (input scaling, capture-vs-sprite
@@ -6401,28 +6435,12 @@ async fn handoff_truth_veto(
     edge: kvm_core::Edge,
     single_fling: bool,
 ) -> Option<(u32, u32)> {
-    // Single flings get a small settle slack (their own frame can outrun
-    // the pointer update, and the settle loop below re-reads for up to
-    // 120ms until truth catches up); sustained pushes must have the
-    // visible pointer ON the very edge, because the user asked to keep
-    // edge-adjacent buttons clickable and complained that a push "near"
-    // the edge already crossed. The router's integrated cursor can run a
-    // few px ahead of the OS sprite (resync_jump_px telemetry shows ~6px
-    // on scaled displays); a slack of EDGE_PUSH_PX used to let exactly
-    // that lead-through commit a crossing while the visible cursor was
-    // still visibly short of the edge. Zero here means gap == 0, i.e.
-    // the OS pointer sits on the last pixel before the crossing commits.
-    const FLING_TRUTH_SLACK_PX: i64 = 3;
-    const SUSTAINED_TRUTH_SLACK_PX: i64 = 0;
+    // Slack and gap arithmetic live in edge_truth_gap/truth_gap_allows so
+    // the near-edge refusal is unit-tested, not just logged.
     // One 60Hz frame is 16ms; 120ms covers driver/desktop-compositor lag
     // without ever reading as a pause on the refused gesture.
     const SETTLE: Duration = Duration::from_millis(120);
     const POLL: Duration = Duration::from_millis(20);
-    let slack = if single_fling {
-        FLING_TRUTH_SLACK_PX
-    } else {
-        SUSTAINED_TRUTH_SLACK_PX
-    };
     // Truth must come from the desktop that receives input; a Session-0
     // process would read a headless pointer and veto every crossing.
     #[cfg(target_os = "windows")]
@@ -6430,23 +6448,13 @@ async fn handoff_truth_veto(
         return None;
     }
     let screen = router.layout().screen(from)?;
-    let gap_for = |truth_x: u32, truth_y: u32| match edge {
-        kvm_core::Edge::Left => i64::from(truth_x),
-        kvm_core::Edge::Right => {
-            i64::from(screen.width.saturating_sub(1)).saturating_sub(i64::from(truth_x))
-        }
-        kvm_core::Edge::Top => i64::from(truth_y),
-        kvm_core::Edge::Bottom => {
-            i64::from(screen.height.saturating_sub(1)).saturating_sub(i64::from(truth_y))
-        }
-    };
     let deadline = std::time::Instant::now() + if single_fling { SETTLE } else { Duration::ZERO };
     loop {
         let Ok(Some((truth_x, truth_y))) = kvm_platform::capture::current_cursor_position() else {
             return None;
         };
-        let gap = gap_for(truth_x, truth_y);
-        if gap <= slack {
+        let gap = edge_truth_gap(edge, screen.width, screen.height, truth_x, truth_y);
+        if truth_gap_allows(gap, single_fling) {
             return None;
         }
         if std::time::Instant::now() >= deadline {
@@ -16683,6 +16691,31 @@ unsafe extern "system" fn windows_service_main(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edge_gate_requires_the_very_edge() {
+        use super::{edge_truth_gap, truth_gap_allows};
+        use kvm_core::Edge;
+        let (w, h) = (1536u32, 960u32);
+        // 0 = visible pointer on the last pixel; 1 = one pixel short.
+        assert_eq!(edge_truth_gap(Edge::Left, w, h, 0, 480), 0);
+        assert_eq!(edge_truth_gap(Edge::Left, w, h, 1, 480), 1);
+        assert_eq!(edge_truth_gap(Edge::Right, w, h, w - 1, 480), 0);
+        assert_eq!(edge_truth_gap(Edge::Right, w, h, w - 2, 480), 1);
+        assert_eq!(edge_truth_gap(Edge::Top, w, h, 400, 0), 0);
+        assert_eq!(edge_truth_gap(Edge::Top, w, h, 400, 1), 1);
+        assert_eq!(edge_truth_gap(Edge::Bottom, w, h, 400, h - 1), 0);
+        assert_eq!(edge_truth_gap(Edge::Bottom, w, h, 400, h - 2), 1);
+        // Sustained push: only gap 0 commits, every pixel short is refused.
+        assert!(truth_gap_allows(0, false));
+        assert!(!truth_gap_allows(1, false));
+        assert!(!truth_gap_allows(144, false));
+        // Fling: 3px settle allowance, still refusing a visibly short
+        // pointer (the live 144px phantom is far outside it).
+        assert!(truth_gap_allows(3, true));
+        assert!(!truth_gap_allows(4, true));
+        assert!(!truth_gap_allows(144, true));
+    }
+
     #[test]
     fn files_assembly_stages_then_applies_once() {
         use base64::Engine as _;
