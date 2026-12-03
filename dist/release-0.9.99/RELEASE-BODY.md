@@ -111,3 +111,21 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
   `clipboard-relay`, CLIPBOARD has an owner, and TARGETS lists text/uri-list
   and x-special/gnome-copied-files, both serving the file URI. The reverse
   direction lands as CF_HDROP on Windows (`applied peer files paste`).
+
+### Pass 19 (shipped)
+- Status lights: a peer this machine is driving is now purple; a peer that
+  is linked but idle is green.
+- The 10-second idle auto-home is off by default (config schema revision 1
+  migrates the old default to 0), so reading on the peer screen never yanks
+  the cursor home. The effective value shows in `kvm-daemon status`.
+- Edge crossings now require the visible pointer on the very edge.
+- Dual-scroll hardening on both the Windows precision-touchpad path and the
+  Linux own-injector echo filter.
+
+### New Android controller (Java + XML Views + Material 3 + Rust core via JNI)
+- `TheKVM-Android-Material3.apk`
+  (`531463a33f863ca84b604d485fc34079dc4ea19c7eb92e21b5e1e64ba65361a6`):
+  a rewritten Android controller with a Material 3 UI in Java/XML over the
+  same Rust QUIC core reached by JNI. Smaller JVM footprint (no Compose), same
+  gestures and pairing. Verified end-to-end on an emulator: discovery, QUIC
+  pairing, and live input to a Windows desktop.
