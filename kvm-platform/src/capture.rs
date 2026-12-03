@@ -730,8 +730,12 @@ mod win32_hooks {
     static WARNED_PTP_NOLEGACY: AtomicBool = AtomicBool::new(false);
     static WARNED_CONSUMER_NOLEGACY: AtomicBool = AtomicBool::new(false);
     static WARNED_GUARD_PIXEL: AtomicBool = AtomicBool::new(false);
-    /// Private thread message (WM_APP range): wparam != 0 enables RawInput
-    /// legacy suppression while driving, 0 restores normal delivery.
+    /// Private thread message (WM_APP range): "re-read the local suppression
+    /// state now." The payload is deliberately ignored: this message is
+    /// posted from drive start, teardown and watchdog threads, and the queue
+    /// can reorder them. Applying a stale payload would re-arm suppression
+    /// after a release (or clear it after an arm); BLOCK_LOCAL, written under
+    /// SUPPRESSION_LOCK, is the single source of truth.
     const WM_THEKVM_NOLEGACY: u32 = 0x8000 + 11;
     /// Guard-pixel-only retry (see request_guard_pixel_retry). Kept
     /// separate from WM_THEKVM_NOLEGACY: a retry queued just before a
@@ -821,13 +825,7 @@ mod win32_hooks {
         let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
         if thread_id != 0 {
             unsafe {
-                if PostThreadMessageW(
-                    thread_id,
-                    WM_THEKVM_NOLEGACY,
-                    WPARAM(exclusive as usize),
-                    LPARAM(0),
-                )
-                .is_err()
+                if PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(0), LPARAM(0)).is_err()
                 {
                     tracing::warn!(
                         exclusive,
@@ -1045,10 +1043,19 @@ mod win32_hooks {
             if result.0 <= 0 {
                 break;
             }
-            // Thread message from set_exclusive: toggle RawInput legacy
-            // suppression on the thread that owns the RawInput window.
+            // Thread message from set_exclusive: apply the CURRENT local
+            // suppression state on the thread that owns the RawInput
+            // window. Never trust a payload here: cross-thread posts can
+            // arrive out of order, and the live journal caught an arm line
+            // reading `block_local=false` right after a drive start (the
+            // capture loop's stale re-assert). BLOCK_LOCAL under the lock is
+            // the authority; a message is only a wake-up.
             if message.hwnd.0.is_null() && message.message == WM_THEKVM_NOLEGACY {
-                apply_raw_legacy_suppression(message.wParam.0 != 0);
+                let suppress = {
+                    let _state = lock_suppression();
+                    BLOCK_LOCAL.load(Ordering::Acquire)
+                };
+                apply_raw_legacy_suppression(suppress);
                 continue;
             }
             // Guard-only retry: never re-arms suppression, and skips even
