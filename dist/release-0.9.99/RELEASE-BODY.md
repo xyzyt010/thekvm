@@ -1,11 +1,11 @@
 # TheKVM v0.9.99 — Final
 
-One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly four assets: one Windows zip, one Linux tarball, one `.deb`, one Android `.apk`.
+One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five assets: one Windows zip, one Linux tarball, one `.deb`, and two Android `.apk` builds (the Material 3 controller and the original).
 
 ## Downloads
 - **Windows** — `TheKVM-Windows-x86_64.zip` (`kvm-ui.exe`, `kvm-daemon.exe`, service install script).
 - **Linux** — `TheKVM-Linux-x86_64.tar.gz` (binaries + installer + systemd units), or `thekvm_0.9.99_amd64.deb` for Mint/Ubuntu.
-- **Android** — `TheKVM-Android.apk`. The only Android artifact; no `.aab`, no duplicates.
+- **Android** — `TheKVM-Android-Material3.apk` (Java/XML Material 3 controller) or `TheKVM-Android.apk` (original controller). No `.aab`.
 
 ## What's in this build
 - **Cross-device control**: gapped grid columns now resolve to the nearest neighbour, and a saved arrangement whose self slot is named by fingerprint is repaired at startup so both Mirror facing edges lead to the linked peer instead of a stale offline machine. A handoff that names the real device (e.g. Mint → Windows) lands instead of being rejected as an unknown screen.
@@ -14,14 +14,15 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 - **GUI**: uniform +1px type scale, larger outline-only home gear, aligned Settings back arrow, larger 3-dot glyph in allowed-connection rows, and the scrollbar pinned to the right window edge with a clear content gutter on every page.
 - **Instant switching**: `Ctrl+Shift+1` returns control here, `Ctrl+Shift+2…` drives that computer (Devices order). Toggle in Settings.
 - **Pre-login**: opt-in control of the Windows lock screen and Mint greeter in both directions, respecting both machines' modes and both opt-in flags. At the Mint login edge the daemon now keeps the pre-login link until the desktop app adopts its epoch — the app arms on that same epoch instead of minting a competing one, so the peer never sees a drop.
-- **Driving indicator**: Computers rows and the multi-node grid show a yellow dot when linked and a green dot only while this computer is actively driving that peer.
+- **Driving indicator**: Computers rows and the multi-node grid show a green dot when linked but idle and a purple dot on the peer this computer is actively driving.
 
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `2f60f2131518f74cef2afe71a72fcbe984ab23f6b4c3a3e35ff036a08d865cac` |
+| TheKVM-Windows-x86_64.zip | `0054e2aeaef778d5718f294700d42edf14489d6a06f2a92cf7cc14fdc930e49d` |
 | TheKVM-Linux-x86_64.tar.gz | `985de255f100fd6a0b132bc2bb7186cd37e37d4ac327c261932d4242a157dce6` |
 | thekvm_0.9.99_amd64.deb | `472522938ca9a5325584c755e43f6272be864236e5bbd47ff32a44760c4f85b8` |
+| TheKVM-Android-Material3.apk | `531463a33f863ca84b604d485fc34079dc4ea19c7eb92e21b5e1e64ba65361a6` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
@@ -121,6 +122,12 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Exactly
 - Edge crossings now require the visible pointer on the very edge.
 - Dual-scroll hardening on both the Windows precision-touchpad path and the
   Linux own-injector echo filter.
+- Windows suppression is race-free across drive/return transitions: the
+  wake-up re-reads the atomic state under a lock instead of trusting its
+  payload, so a reordered post can no longer leave the hooks forwarding one
+  input while also delivering it locally (the live 250 ms dual scroll/click
+  window). The guard-pixel retry also has its own message, so a retry queued
+  before a return-home cannot park the scroll guard after control returned.
 
 ### New Android controller (Java + XML Views + Material 3 + Rust core via JNI)
 - `TheKVM-Android-Material3.apk`

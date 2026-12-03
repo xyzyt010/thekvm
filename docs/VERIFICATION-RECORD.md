@@ -833,3 +833,39 @@ driving (`X11 local suppression engaged`, `GrabKind::Core`), so local wheel
 and button events go to the grab window instead of local apps. No
 Mint-sender drive occurred in the last 30 days of journal, so a physical
 retest from the Mint side is still pending.
+
+### Pass 19d - the suppression race behind "sometimes dual scroll"
+
+Auditing every arm line in the live Windows journal found exactly one that
+reported a non-blocking state while a drive was armed:
+
+- 04:37:18.737 return home; 04:37:18.741 release applied
+  (`suppress=false`); 04:37:18.747441 the next drive parked; 04:37:18.747611
+  the arm line read `block_local=false raw_nolegacy=true guard_pixel=true`.
+- Cause: the capture loop re-asserted `BLOCK_LOCAL` from an unlocked read
+  of `(exclusive, force-release)`. An iteration that loaded the old pair
+  could store `false` after `set_exclusive(true)` stored `true`. With the
+  hooks forwarding on `false`, that is input both to the peer and to the
+  local app - the reported intermittent dual scroll/click. The window can
+  last one 250 ms recv timeout when the loop was idle.
+- Fixes:
+  - `9aeffba` serializes every writer under `SUPPRESSION_LOCK`
+    (`set_exclusive`, watchdog force-release, capture-loop re-assert).
+  - `acc7e60` makes the wake-up message stateless: the handler re-reads
+    `BLOCK_LOCAL` under the lock instead of trusting a payload that
+    cross-thread posting can reorder.
+  - `68d0eb6` gives the guard-pixel retry its own message, so a retry
+    posted before a return-home cannot re-arm or re-park the guard.
+  - `fresh_arm_wins_over_the_release_latch` pins the latch/arm behavior;
+    `edge_gate_requires_the_very_edge` remains green.
+
+Deployed Windows daemon (12:17 IST): `15fe6217...` (was `9694e667...`);
+service Running, link re-established (`active_session_count: 1`),
+`idle_home_secs: 0`, both lock-screen opt-ins true. The rebuilt release zip
+is `0054e2ae...`; the uploaded asset was downloaded back and matched.
+
+Linux/Mint is unchanged: the lock and guard retry live in the Windows
+capture module. The Mint-sender X11 grab observation remains open until a
+Mint-to-Windows drive (see Pass 19c). The first post-deploy arm line is
+still pending the physical retest; no drive occurred in the 60 s after the
+service restart.
