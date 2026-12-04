@@ -876,3 +876,33 @@ recorded 2,699 input events from this desktop. Right/Bottom pushes at
 23:16 were held as `unlinked edge (no peer arranged there)` because the
 saved edge mode is Single; that is configuration, not a suppression
 failure.
+
+### Pass 20 - single-edge return, priority, quieter telemetry, allowed-connection UI
+
+Single-edge return (the reported glitch): in Single mode the return now
+lands on the FACING local edge. Live Windows journal after deployment,
+returning out of the peer's Right edge: `topology edge return ... edge=Right
+entry_edge=Some(Right) armed=true x=8` at 00:32:41, 00:32:53, 00:33:11 and
+00:41:34 UTC. x=8 is RETURN_INSET_PX on the LEFT edge; before the fix the
+same return landed at the far right (x=1527). Unit coverage:
+`single_mode_returns_through_the_facing_edge` (plus the updated Single peer
+report case); all 77 kvm-core tests pass.
+
+Priority under load: the daemon takes the OS high-priority class
+(Windows `HIGH_PRIORITY_CLASS`, hook thread `THREAD_PRIORITY_HIGHEST`;
+Mint `Nice=-5`, `OOMScoreAdjust=-500`, verified with `systemctl show`).
+Stuck-edge telemetry is rate-limited by `(reason, edge)` instead of cursor
+position: the pre-fix log wrote ~140 INFO lines/second while a push was
+held; post-deploy it wrote 54 lines over ~20 minutes.
+
+Devices UI (verified by screenshot on Mint): both headings read "Connected
+Computers"; Scan/+ are on the "Allowed connections" heading; allowed rows
+are vertically centred and show the green dot immediately after the IP for
+a connected peer. Android: release APK
+`d7643361...` (6,881,113 bytes, signer CN=TheKVM) adds `This controller ·
+<LAN IP>` on Devices and the last connected address on remembered rows.
+
+Deployed: Windows daemon `682d1ea6...`, UI `31176494...`; Mint daemon
+`9ad46cfe...`, UI `81bf2659...`. Release assets refreshed and re-downloaded
+from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
+`263ac9e8...`, deb `e6ba62d0...`, Material3 APK `d7643361...`.
