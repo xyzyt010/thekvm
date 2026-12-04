@@ -366,7 +366,7 @@ impl Controller {
                     name: device.name.clone(),
                     fingerprint: device.fingerprint.clone(),
                     connected: sessions.contains_key(&device.fingerprint),
-                    address: device.address.clone(),
+                    address: (!device.address.is_empty()).then(|| device.address.clone()),
                 })
                 .collect()
         };
