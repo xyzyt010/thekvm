@@ -165,6 +165,9 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    // The input path is latency-critical: take the OS's high-priority
+    // class before any work starts (see kvm_platform::process).
+    kvm_platform::process::raise_priority();
     // The Windows SCM discards service stderr, so the service has always
     // been log-blind: every Mint→Windows receive-side line (warp
     // outcomes, session ends, rejections) vanished at birth. Service mode

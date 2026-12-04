@@ -966,6 +966,9 @@ mod win32_hooks {
     }
 
     fn hook_thread(tx: Sender<InputEvent>, ready: mpsc::SyncSender<Result<u32, String>>) {
+        // The low-level hook runs on this thread; keep it ahead of
+        // ordinary work so motion never waits behind a background task.
+        crate::process::raise_current_thread_priority();
         if let Ok(mut guard) = sender().lock() {
             *guard = Some(tx);
         }

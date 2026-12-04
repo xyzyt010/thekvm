@@ -1615,8 +1615,10 @@ impl EdgeRouter {
     /// drive left through (out the peer's left comes home through the
     /// local right, and vice versa) — exactly like entry mapping in
     /// reverse, so the cursor travels edge to edge instead of landing
-    /// back at the old exit pixel. single mode lands on the
-    /// same edge. A fling exit saves mid-screen, so the plain restore
+    /// back at the old exit pixel. Single mode uses the same facing-edge
+    /// landing for horizontal returns (the peer edge that faces home is
+    /// opposite the local edge that faces the peer). A fling exit saves
+    /// mid-screen, so the plain restore
     /// can land mid-screen — and a mid-screen landing both reads as a
     /// teleport and defeats the post-return refractory (it clears on the
     /// first inside event). Also arms the refractory on the landing
@@ -1643,18 +1645,15 @@ impl EdgeRouter {
             .screen(from)
             .map(|remote| (remote.width, remote.height))
             .unwrap_or((width, height));
-        // Mirror landing (Double inverse on a horizontal edge): the
-        // return mirrors the exit, exactly like the entry did. Exit
-        // Left entered the peer at its Right edge, so pushing out the
-        // peer's Left edge comes home through the LOCAL Right edge (and
-        // vice versa) — the cursor travels Right-to-Left or
-        // Left-to-Right automatically, with the along axis mapped
-        // proportionally. Landing on the same edge instead reads as
-        // "back at the old position". Single mode keeps the
-        // same-edge landing.
-        let landing = if self.edge_mode == EdgeMode::Double
-            && self.double_style == DoubleEdgeStyle::Mirror
-            && matches!(edge, Edge::Left | Edge::Right)
+        // Landing edge: the local edge FACING the peer. Exiting local
+        // Right enters the peer's Left, so a return out of the peer's
+        // Left must land on the local Right edge (and vice versa). In
+        // Double Mirror this is the same mirror rule as entry; Single
+        // mode must mirror too, or the return teleports across the
+        // local screen to the far edge (the reported single-edge
+        // glitch). Vertical edges keep their existing mapping.
+        let landing = if matches!(edge, Edge::Left | Edge::Right)
+            && (self.edge_mode == EdgeMode::Single || self.double_style == DoubleEdgeStyle::Mirror)
         {
             edge.opposite()
         } else {
@@ -1713,8 +1712,9 @@ impl EdgeRouter {
     /// and this peer-request path) indistinguishable, which is the mirror
     /// contract:
     /// 1. the landing is computed by the SAME rules as the controller-side
-    ///    restore — Double+Mirror lands on the LOCAL edge OPPOSITE the peer
-    ///    edge the drive left through, single mode lands same-edge;
+    ///    restore — horizontal returns land on the LOCAL edge OPPOSITE the
+    ///    peer edge the drive left through (Double Mirror and Single
+    ///    alike);
     /// 2. the landing arms the post-return refractory on the edge the cursor
     ///    now sits at, so the in-flight outward shove clamps at the border
     ///    instead of re-opening the crossing and bouncing the cursor back
@@ -2965,6 +2965,40 @@ mod tests {
     }
 
     #[test]
+    fn single_mode_returns_through_the_facing_edge() {
+        // The live single-edge desk: peer on the right. Exit local Right
+        // (enter the peer's Left), settle inside, then push back out the
+        // peer's Left. The return must land on the local Right edge
+        // (facing the peer), never teleport to the far Left edge.
+        let layout = Layout::pair_default("me", "peer", &"ab".repeat(32));
+        let mut router = EdgeRouter::new(layout).unwrap();
+        router.set_edge_mode(EdgeMode::Single);
+        router.place_local_cursor(1900, 540).unwrap();
+        assert!(matches!(
+            router.route(InputEvent::MouseMove { dx: 5000, dy: 0 }),
+            RoutedEvent::Handoff {
+                edge: Edge::Right,
+                ..
+            }
+        ));
+        // Settle inside so the entry edge arms.
+        assert!(matches!(
+            router.route(InputEvent::MouseMove { dx: 100, dy: 0 }),
+            RoutedEvent::Forward { .. }
+        ));
+        let back = router.route(InputEvent::MouseMove { dx: -5000, dy: 0 });
+        assert!(matches!(
+            back,
+            RoutedEvent::ReturnHome {
+                edge: Edge::Left,
+                ..
+            }
+        ));
+        assert_eq!(router.active_remote(), None);
+        assert_eq!(router.cursor_position().0, 1920 - 1 - RETURN_INSET_PX);
+    }
+
+    #[test]
     fn lone_peer_far_edge_clamps_without_returning() {
         // Two-machine link in Single mode, driving the peer: pushing past
         // the FAR side has nowhere arranged to go, so it pins at the
@@ -3932,7 +3966,9 @@ mod tests {
         assert_eq!(landed.1, 300);
         assert_eq!(router.post_return_edge, Some(Edge::Right));
 
-        // Single mode lands on the SAME edge (no mirror) and refracts it.
+        // Single mode lands on the FACING local edge: exiting local
+        // Right entered the peer's Left, so a return out of the peer's
+        // Left must land on the local Right edge (not the far Left).
         let mut router = EdgeRouter::new(layout).unwrap();
         router.set_edge_mode(EdgeMode::Single);
         router.place_local_cursor(1910, 540).unwrap();
@@ -3948,7 +3984,7 @@ mod tests {
             router.route(InputEvent::MouseMove { dx: 500, dy: 0 }),
             RoutedEvent::Forward { .. }
         ));
-        let landed = router.return_from_peer_report(remote, (9, 0)).unwrap();
+        let landed = router.return_from_peer_report(remote, (-9, 0)).unwrap();
         assert_eq!(landed.0, 1920 - 1 - RETURN_INSET_PX);
         assert_eq!(router.post_return_edge, Some(Edge::Right));
         // The held rightward shove cannot bounce back into the peer.

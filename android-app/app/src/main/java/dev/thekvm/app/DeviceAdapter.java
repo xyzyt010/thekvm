@@ -64,7 +64,9 @@ public final class DeviceAdapter extends RecyclerView.Adapter<DeviceAdapter.Hold
         void bind(Device device, Callbacks callbacks) {
             binding.name.setText(device.name.isEmpty() ? "Unknown computer" : device.name);
             String subtitle = device.isOffline()
-                    ? "Paired · not nearby"
+                    ? (device.lastAddress.isEmpty()
+                        ? "Paired · not nearby"
+                        : "Paired · last " + device.lastAddress)
                     : device.address + (device.known ? " · paired" : "");
             binding.subtitle.setText(subtitle);
 

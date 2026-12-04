@@ -18,6 +18,7 @@ pub mod inject;
 pub mod mt_pinch;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub mod prefs;
+pub mod process;
 #[cfg(target_os = "linux")]
 pub mod wayland_capture;
 #[cfg(target_os = "linux")]

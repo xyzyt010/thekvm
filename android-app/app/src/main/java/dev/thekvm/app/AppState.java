@@ -98,7 +98,8 @@ public final class AppState {
                     withAddress ? item.optString("address", "") : "",
                     item.optString("fingerprint", ""),
                     item.optBoolean("known", true),
-                    item.optBoolean("connected", false)));
+                    item.optBoolean("connected", false),
+                    withAddress ? "" : item.optString("address", "")));
         }
         return out;
     }

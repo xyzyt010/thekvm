@@ -21,6 +21,14 @@
         android:textColor="@color/muted"
         android:textSize="13sp" />
 
+    <TextView
+        android:id="@+id/controller_address"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:textColor="@color/muted"
+        android:textSize="13sp" />
+
     <com.google.android.material.card.MaterialCardView
         style="@style/Widget.TheKVM.Card"
         android:layout_width="match_parent"

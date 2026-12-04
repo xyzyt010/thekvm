@@ -6688,7 +6688,11 @@ fn event_passes_barrier(
 /// and lock-free enough for the per-event path: a poisoned or contended
 /// lock only skips one report, never input.
 struct StuckEdgeLog {
-    clamp: Option<(ClampReason, kvm_core::Edge, u32, u32)>,
+    // Keyed by (reason, edge) only: a held push moves x/y every event,
+    // and keying on the position turned the 10s rate limit into one
+    // INFO line per event (observed ~140/s while pushing an unlinked
+    // edge) - log I/O on the input path is exactly the lag to avoid.
+    clamp: Option<(ClampReason, kvm_core::Edge)>,
     resync: Option<(u32, u32, u32)>,
     at: Option<std::time::Instant>,
 }
@@ -6740,7 +6744,7 @@ fn report_stuck_edge(router: &EdgeRouter) {
         return;
     };
     let now = std::time::Instant::now();
-    let clamp_key = clamp.map(|(reason, edge, x, y, _)| (reason, edge, x, y));
+    let clamp_key = clamp.map(|(reason, edge, _, _, _)| (reason, edge));
     let fresh_clamp = clamp_key.is_some_and(|key| Some(key) != slot.clamp);
     let fresh_resync = resync.is_some_and(|reset| Some(reset) != slot.resync);
     let due = slot

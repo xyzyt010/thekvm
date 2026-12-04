@@ -7,6 +7,7 @@
 
     <string name="devices_title">Computers</string>
     <string name="devices_subtitle">Control a Windows or Linux computer running TheKVM</string>
+    <string name="controller_address">This controller · %1$s</string>
     <string name="devices_empty">No computers found yet.\nMake sure TheKVM is running on the other machine and both are on the same network.</string>
     <string name="add_address">Add by address</string>
     <string name="address_hint">Host or IP (e.g. 192.168.1.10)</string>

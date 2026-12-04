@@ -27,6 +27,13 @@ public class DevicesFragment extends Fragment implements NativeBridge.Listener,
     public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
                              @Nullable Bundle savedInstanceState) {
         binding = FragmentDevicesBinding.inflate(inflater, container, false);
+        String controllerAddress = LanAddress.ipv4();
+        if (controllerAddress.isEmpty()) {
+            binding.controllerAddress.setVisibility(View.GONE);
+        } else {
+            binding.controllerAddress.setText(
+                    getString(R.string.controller_address, controllerAddress));
+        }
         adapter = new DeviceAdapter(this);
         binding.deviceList.setLayoutManager(new LinearLayoutManager(requireContext()));
         binding.deviceList.setAdapter(adapter);

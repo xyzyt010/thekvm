@@ -3694,6 +3694,9 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             address: SharedString::from(peer.address.clone().unwrap_or_default()),
             fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
             is_android: peer.kind == kvm_core::ClientKind::Android,
+            // Live state is filled by refresh_roster, which runs right
+            // after this and on every link change.
+            connected: false,
         });
     }
     set_roster_peers(&roster_cache);
@@ -6756,6 +6759,19 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .filter(|(_, state)| *state == "Android · Live")
         .map(|(name, _)| SharedString::from(name.clone()))
         .collect();
+    // Same rows as the Settings list, but with the live-link flag the
+    // allowed-connection green dot reads. Rebuilt only on roster/link
+    // changes (see the call sites), never per frame.
+    let trusted_models: Vec<TrustedPeer> = trusted
+        .iter()
+        .map(|(name, addr, fp, android)| TrustedPeer {
+            name: SharedString::from(name.clone()),
+            address: SharedString::from(addr.clone()),
+            fingerprint: SharedString::from(fp.clone()),
+            is_android: *android,
+            connected: verified && !linked_addr.is_empty() && *addr == linked_addr,
+        })
+        .collect();
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
@@ -6763,6 +6779,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
                 ui.set_android_live_count(android_live);
                 ui.set_connected_peers(ModelRc::new(VecModel::from(connected_peers)));
                 ui.set_connected_androids(ModelRc::new(VecModel::from(connected_androids)));
+                ui.set_trusted_peers(ModelRc::new(VecModel::from(trusted_models)));
                 // ModelRc is built on the UI thread (Rc is not Send).
                 let to_model = |values: Vec<String>| -> slint::ModelRc<slint::SharedString> {
                     slint::ModelRc::new(slint::VecModel::from(

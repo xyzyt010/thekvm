@@ -148,6 +148,9 @@ struct TrustedPeer {
     // Android controllers are not computers: the Connect page lists
     // them separately (and only while connected).
     is-android: bool,
+    // True while this peer has a live verified link: the allowed-row
+    // green dot after the address.
+    connected: bool,
 }
 
 // One CONNECTED desktop computer for the Connect list: only live,
@@ -2610,7 +2613,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         vertical-stretch: 0;
-                        text: "Computers";
+                        text: "Connected Computers";
                         color: Theme.text;
                         font-size: 17px;
                         font-weight: 700;
@@ -3098,22 +3101,13 @@ export component AppWindow inherits Window {
                         height: 36px;
                         spacing: 8px;
                         Text {
-                            text: "Computers";
+                            text: "Connected Computers";
                             color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
-                        ScanButton {
-                            scanning: root.discovery-scanning;
-                            tick: root.spinner-tick;
-                            clicked => { discover-lan(); }
-                        }
-                        IconButton {
-                            glyph: "+";
-                            clicked => { open-discovery(); }
-                        }
                     }
                     for peer[i] in root.connected-peers : HorizontalLayout {
                         vertical-stretch: 0;
@@ -3220,16 +3214,25 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         vertical-stretch: 0;
-                        height: 30px;
+                        height: 36px;
                         spacing: 8px;
                         Text {
                             text: "Allowed connections";
                             color: Theme.text-2;
-                            font-size: 15px;
+                            font-size: 17px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Rectangle { horizontal-stretch: 1; }
+                        ScanButton {
+                            scanning: root.discovery-scanning;
+                            tick: root.spinner-tick;
+                            clicked => { discover-lan(); }
+                        }
+                        IconButton {
+                            glyph: "+";
+                            clicked => { open-discovery(); }
+                        }
                     }
                     // SET-02/03/04/06: left-to-right anatomy — index; name;
                     // 1px VERTICAL separator; IP; fixed gap; 3-dot overflow
@@ -3254,6 +3257,7 @@ export component AppWindow inherits Window {
                                 height: 48px;
                                 row-hover := TouchArea { mouse-cursor: pointer; }
                                 HorizontalLayout {
+                            height: parent.height;
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
@@ -3318,15 +3322,32 @@ export component AppWindow inherits Window {
                                     background: #5b6675;
                                 }
                             }
-                            Text {
+                            HorizontalLayout {
                                 horizontal-stretch: 1;
                                 height: parent.height;
-                                text: peer.address == "" ? "—" : peer.address;
-                                color: Theme.text-2;
-                                font-size: 16px;
-                                overflow: elide;
-                                horizontal-alignment: left;
-                                vertical-alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    height: parent.height;
+                                    text: peer.address == "" ? "—" : peer.address;
+                                    color: Theme.text-2;
+                                    font-size: 16px;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    vertical-alignment: center;
+                                }
+                                // Live-link dot: green only while this
+                                // allowed peer is connected right now.
+                                if peer.connected : Rectangle {
+                                    width: 8px;
+                                    height: parent.height;
+                                    Rectangle {
+                                        y: (parent.height - 8px) / 2;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: #22c55e;
+                                    }
+                                }
                             }
                             // Fixed breathing gap before the overflow menu; the
                             // stretched IP column keeps the 3-dot pinned to the right edge.
@@ -4135,6 +4156,7 @@ export component AppWindow inherits Window {
                                 height: 48px;
                                 row-hover-g := TouchArea { mouse-cursor: pointer; }
                                 HorizontalLayout {
+                            height: parent.height;
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
@@ -4199,15 +4221,32 @@ export component AppWindow inherits Window {
                                     background: #5b6675;
                                 }
                             }
-                            Text {
+                            HorizontalLayout {
                                 horizontal-stretch: 1;
                                 height: parent.height;
-                                text: peer.address == "" ? "—" : peer.address;
-                                color: Theme.text-2;
-                                font-size: 16px;
-                                overflow: elide;
-                                horizontal-alignment: left;
-                                vertical-alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    height: parent.height;
+                                    text: peer.address == "" ? "—" : peer.address;
+                                    color: Theme.text-2;
+                                    font-size: 16px;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                    vertical-alignment: center;
+                                }
+                                // Live-link dot: green only while this
+                                // allowed peer is connected right now.
+                                if peer.connected : Rectangle {
+                                    width: 8px;
+                                    height: parent.height;
+                                    Rectangle {
+                                        y: (parent.height - 8px) / 2;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: #22c55e;
+                                    }
+                                }
                             }
                             // Fixed breathing gap before the overflow menu; the
                             // stretched IP column keeps the 3-dot pinned to the right edge.

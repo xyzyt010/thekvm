@@ -153,6 +153,9 @@ struct RememberedDto {
     name: String,
     fingerprint: String,
     connected: bool,
+    /// Last connected address, shown as history even when the device is
+    /// not currently discoverable (never used to dial).
+    address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -326,8 +329,10 @@ impl Controller {
                         continue;
                     };
                     let sequence = pump.next_sequence.fetch_add(1, Ordering::Relaxed);
-                    if !session.queue(WireMessage::Input(kvm_core::InputPacket { sequence, event }))
-                    {
+                    if !session.queue(WireMessage::Input(kvm_core::InputPacket {
+                        sequence,
+                        event,
+                    })) {
                         pump.on_session_lost(&fingerprint, &session);
                     }
                 }
@@ -361,6 +366,7 @@ impl Controller {
                     name: device.name.clone(),
                     fingerprint: device.fingerprint.clone(),
                     connected: sessions.contains_key(&device.fingerprint),
+                    address: device.address.clone(),
                 })
                 .collect()
         };
@@ -970,7 +976,8 @@ impl Controller {
                     store.save(&self.data_dir);
                 }
                 self.reconnecting.store(false, Ordering::Relaxed);
-                *self.connected_name.lock().unwrap() = format!("{} · {}", name, short_fp(&fingerprint));
+                *self.connected_name.lock().unwrap() =
+                    format!("{} · {}", name, short_fp(&fingerprint));
                 *self.phase.lock().unwrap() = "control".into();
                 *self.status.lock().unwrap() = format!(
                     "Live · Controlling {name} · {} connected",
@@ -1238,9 +1245,7 @@ fn controller() -> Option<Arc<Controller>> {
 }
 
 fn jstring(env: &mut JNIEnv, value: JString) -> String {
-    env.get_string(&value)
-        .map(|s| s.into())
-        .unwrap_or_default()
+    env.get_string(&value).map(|s| s.into()).unwrap_or_default()
 }
 
 /// `Native.nativeInit(dataDir, bridge)` — create the engine and bind the
@@ -1405,7 +1410,10 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetNaturalScroll(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_thekvm_app_Native_nativeCycleRotation(_env: JNIEnv, _class: JClass) {
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeCycleRotation(
+    _env: JNIEnv,
+    _class: JClass,
+) {
     if let Some(controller) = controller() {
         controller.cycle_rotation();
     }
