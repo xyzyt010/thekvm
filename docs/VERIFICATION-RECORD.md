@@ -906,3 +906,26 @@ Deployed: Windows daemon `682d1ea6...`, UI `31176494...`; Mint daemon
 `9ad46cfe...`, UI `81bf2659...`. Release assets refreshed and re-downloaded
 from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
 `263ac9e8...`, deb `e6ba62d0...`, Material3 APK `d7643361...`.
+
+### Pass 21 - scroll shield, Devices cleanup, Android input
+
+- Windows scroll shield: `scroll_shield_covers_the_screen_and_lifts` passed.
+  It creates the full-virtual-screen layered shield, asserts the shield is
+  the topmost window returned by `WindowFromPoint` under the cursor, then
+  lifts it and asserts the hwnd/flag are cleared. The shield is deployed in
+  the Windows daemon (`597eaa5e...`). A separate `kvm-daemon capture` probe
+  could not arm a drive (the CLI peer book is not the service's: "peer is
+  not paired"), so PTP-scroll isolation still needs one physical drive.
+- Devices UI, verified by screenshot on Mint after deploying
+  `b2b13a30...`: the duplicate Connected Computers block is gone, the
+  allowed-connection text is larger, the green dot sits immediately after
+  the connected peer's IP, and the arrangement chevrons are at the mesh
+  edges, vertically centred, with no boxes. The three-dot menu is wrapped
+  in the shared PageScroll (its overlay scrollbar appears when content
+  overflows).
+- Android: release APK `11a53217...` (6,880,929 bytes, signer CN=TheKVM)
+  installed on the `android-36` emulator. The Devices header renders
+  `This controller · 10.0.2.16`; the emulator's saved pairing was rejected
+  (`peer is not paired`), so live Trackpad input was not re-verified this
+  pass. The APK was published to v0.9.99 and downloaded back with a
+  matching SHA-256. The legacy `TheKVM-Android.apk` asset was deleted.

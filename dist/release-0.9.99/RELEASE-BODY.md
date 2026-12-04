@@ -1,11 +1,11 @@
 # TheKVM v0.9.99 — Final
 
-One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five assets: one Windows zip, one Linux tarball, one `.deb`, and two Android `.apk` builds (the Material 3 controller and the original).
+One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four assets: one Windows zip, one Linux tarball, one `.deb`, and the Android controller `.apk`.
 
 ## Downloads
 - **Windows** — `TheKVM-Windows-x86_64.zip` (`kvm-ui.exe`, `kvm-daemon.exe`, service install script).
 - **Linux** — `TheKVM-Linux-x86_64.tar.gz` (binaries + installer + systemd units), or `thekvm_0.9.99_amd64.deb` for Mint/Ubuntu.
-- **Android** — `TheKVM-Android-Material3.apk` (Java/XML Material 3 controller) or `TheKVM-Android.apk` (original controller). No `.aab`.
+- **Android** — `TheKVM-Android-Material3.apk` (Java/XML Material 3 controller). No `.aab`.
 
 ## What's in this build
 - **Cross-device control**: gapped grid columns now resolve to the nearest neighbour, and a saved arrangement whose self slot is named by fingerprint is repaired at startup so both Mirror facing edges lead to the linked peer instead of a stale offline machine. A handoff that names the real device (e.g. Mint → Windows) lands instead of being rejected as an unknown screen.
@@ -22,8 +22,7 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five as
 | TheKVM-Windows-x86_64.zip | `b572d8e313c8103f0acbc3bba222aaa1293fd62dcf7b86583884803b37c4c08b` |
 | TheKVM-Linux-x86_64.tar.gz | `263ac9e8879de5ba06744ef963a805e34428d734a6f23117956d75b90c4efcf7` |
 | thekvm_0.9.99_amd64.deb | `e6ba62d01d3b8833a016ba1b3bc0e9dcab6ff11af70bb35c8861b6db1e0b3569` |
-| TheKVM-Android-Material3.apk | `d76433614ebcb90503d98fa8fba4db9b4437a6dfb0b339bb3fcb41445e1095d7` |
-| TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
+| TheKVM-Android-Material3.apk | `11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899` |
 
 ## Notes
 - Only this release and the previous Android-controller release remain. Older releases and stale assets were removed.
@@ -147,9 +146,25 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five as
   and remembered rows show their last connected address. The list still
   prefers a discovered LAN address over a saved loopback address.
 
+### Pass 21 (shipped)
+- Windows local scroll is now caught by a full-virtual-screen layered
+  shield while driving, not a 1x1 pixel under the cursor: PTP translation is
+  swallowed anywhere on the desktop, and the shield dies with the drive or
+  the process. `scroll_shield_covers_the_screen_and_lifts` proves the
+  coverage and cleanup.
+- Devices settings: the duplicate Connected Computers block is gone; the
+  allowed-connection text is larger; its rows are optically centred
+  vertically; the arrangement chevrons have no boxes and are centred; the
+  three-dot menus use the same overlay scrollbar as the pages.
+- Android controller: a two-finger gesture becomes a pinch only after a 15%
+  span change, so scrolling no longer zooms webpages; text entry disables
+  IME autocorrect/capitalisation and hides the keyboard after Send; every
+  batched touch sample is delivered; the trackpad is larger and keeps its
+  size while typing (`adjustPan`); the pinch span is floored.
+
 ### New Android controller (Java + XML Views + Material 3 + Rust core via JNI)
 - `TheKVM-Android-Material3.apk`
-  (`d76433614ebcb90503d98fa8fba4db9b4437a6dfb0b339bb3fcb41445e1095d7`):
+  (`11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899`):
   a rewritten Android controller with a Material 3 UI in Java/XML over the
   same Rust QUIC core reached by JNI. Smaller JVM footprint (no Compose), same
   gestures and pairing. Verified end-to-end on an emulator: discovery, QUIC
