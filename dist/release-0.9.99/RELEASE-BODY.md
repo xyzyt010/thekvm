@@ -19,10 +19,10 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `0054e2aeaef778d5718f294700d42edf14489d6a06f2a92cf7cc14fdc930e49d` |
-| TheKVM-Linux-x86_64.tar.gz | `985de255f100fd6a0b132bc2bb7186cd37e37d4ac327c261932d4242a157dce6` |
-| thekvm_0.9.99_amd64.deb | `472522938ca9a5325584c755e43f6272be864236e5bbd47ff32a44760c4f85b8` |
-| TheKVM-Android-Material3.apk | `531463a33f863ca84b604d485fc34079dc4ea19c7eb92e21b5e1e64ba65361a6` |
+| TheKVM-Windows-x86_64.zip | `b572d8e313c8103f0acbc3bba222aaa1293fd62dcf7b86583884803b37c4c08b` |
+| TheKVM-Linux-x86_64.tar.gz | `263ac9e8879de5ba06744ef963a805e34428d734a6f23117956d75b90c4efcf7` |
+| thekvm_0.9.99_amd64.deb | `e6ba62d01d3b8833a016ba1b3bc0e9dcab6ff11af70bb35c8861b6db1e0b3569` |
+| TheKVM-Android-Material3.apk | `d76433614ebcb90503d98fa8fba4db9b4437a6dfb0b339bb3fcb41445e1095d7` |
 | TheKVM-Android.apk | `13e7a117d7ca4e397670bdf9ae3dbf45fd3cba74088a5bf6c21346870b83224b` |
 
 ## Notes
@@ -129,9 +129,27 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five as
   window). The guard-pixel retry also has its own message, so a retry queued
   before a return-home cannot park the scroll guard after control returned.
 
+### Pass 20 (shipped)
+- Single-edge return lands on the FACING local edge: exiting local Right
+  enters the peer's Left, so returning out of the peer's Left comes home to
+  the local Right instead of teleporting to the far edge (the reported
+  single-side glitch). Covered by
+  `single_mode_returns_through_the_facing_edge`.
+- Input latency: the daemon runs in the OS high-priority class (Windows
+  `HIGH_PRIORITY_CLASS` plus the hook thread at `THREAD_PRIORITY_HIGHEST`;
+  Mint `Nice=-5`, `OOMScoreAdjust=-500`). Stuck-edge telemetry is now
+  rate-limited by `(reason, edge)`, not cursor position: a held push used to
+  write ~140 INFO lines per second on the input path.
+- Devices UI: both section titles read "Connected Computers"; Scan and +
+  sit on the "Allowed connections" heading; allowed rows are vertically
+  centered and show a green dot beside the IP while that peer is connected.
+- Android controller: the Devices header shows `This controller · <LAN IP>`
+  and remembered rows show their last connected address. The list still
+  prefers a discovered LAN address over a saved loopback address.
+
 ### New Android controller (Java + XML Views + Material 3 + Rust core via JNI)
 - `TheKVM-Android-Material3.apk`
-  (`531463a33f863ca84b604d485fc34079dc4ea19c7eb92e21b5e1e64ba65361a6`):
+  (`d76433614ebcb90503d98fa8fba4db9b4437a6dfb0b339bb3fcb41445e1095d7`):
   a rewritten Android controller with a Material 3 UI in Java/XML over the
   same Rust QUIC core reached by JNI. Smaller JVM footprint (no Compose), same
   gestures and pairing. Verified end-to-end on an emulator: discovery, QUIC

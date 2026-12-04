@@ -39,6 +39,10 @@ SupplementaryGroups=input
 ExecStart=/usr/bin/kvm-daemon serve
 Restart=always
 RestartSec=1
+# Input latency is the product: keep the daemon ahead of background work
+# and protect it from the OOM reaper under memory pressure.
+Nice=-5
+OOMScoreAdjust=-500
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/thekvm
