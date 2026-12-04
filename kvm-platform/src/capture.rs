@@ -627,7 +627,7 @@ mod win32_hooks {
     use std::sync::{Mutex, OnceLock};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
@@ -641,15 +641,17 @@ mod win32_hooks {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetCursorPos, GetMessageW, GetWindowThreadProcessId, LoadCursorW, PeekMessageW,
-        PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos, SetWindowPos,
-        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
-        HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, MSG,
-        MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, LoadCursorW,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
+        SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
+        IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
     };
 
@@ -697,8 +699,12 @@ mod win32_hooks {
     static RAW_NOLEGACY: AtomicBool = AtomicBool::new(false);
     static PTP_NOLEGACY: AtomicBool = AtomicBool::new(false);
     static CONSUMER_NOLEGACY: AtomicBool = AtomicBool::new(false);
-    /// Scroll-guard pixel window (see scroll_guard_pixel): 0 when absent.
+    /// Scroll-guard window (see scroll_guard_pixel): 0 when absent.
     static GUARD_PIXEL: AtomicIsize = AtomicIsize::new(0);
+    /// True when the guard is the full-virtual-screen shield rather than
+    /// the legacy 1x1 pixel. The shield catches PTP translation aimed
+    /// ANYWHERE, so reparking is unnecessary.
+    static GUARD_SHIELD: AtomicBool = AtomicBool::new(false);
     /// Last packed `(x, y)` coordinate passed to `SetWindowPos` for the
     /// guard pixel (`u64::MAX` when unplaced), avoiding redundant DWM calls.
     static GUARD_POS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1583,10 +1589,17 @@ mod win32_hooks {
                 }
                 return LRESULT(1);
             }
+            // The shield is the PTP translation target for the whole
+            // desktop while driving: swallow every wheel it receives so
+            // no local window can scroll behind the drive.
+            if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
+                return LRESULT(0);
+            }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         unsafe {
             if !show {
+                GUARD_SHIELD.store(false, Ordering::Release);
                 let raw = GUARD_PIXEL.swap(0, Ordering::AcqRel);
                 if raw != 0 {
                     let _ = DestroyWindow(HWND(raw as *mut std::ffi::c_void));
@@ -1626,15 +1639,19 @@ mod win32_hooks {
                 ..Default::default()
             });
             const GUARD_NAME: &[u16] = &[0];
+            let shield_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let shield_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let shield_w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let shield_h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 PCWSTR(GUARD_CLASS.as_ptr()),
                 PCWSTR(GUARD_NAME.as_ptr()),
                 WS_POPUP,
-                point.x,
-                point.y,
-                1,
-                1,
+                shield_x,
+                shield_y,
+                shield_w,
+                shield_h,
                 HWND::default(),
                 HMENU::default(),
                 instance,
@@ -1642,21 +1659,26 @@ mod win32_hooks {
             );
             match hwnd {
                 Ok(window) => {
+                    // Alpha 1: invisible to the user, still hit-testable
+                    // (alpha 0 would make the window click-through and the
+                    // PTP translation would land in the local app again).
+                    let _ = SetLayeredWindowAttributes(window, COLORREF(0), 1, LWA_ALPHA);
                     let _ = SetWindowPos(
                         window,
                         HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        shield_x,
+                        shield_y,
+                        shield_w,
+                        shield_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                     let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-                    GUARD_POS.store(packed_point, Ordering::Release);
+                    GUARD_POS.store(u64::MAX, Ordering::Release);
                     GUARD_PIXEL.store(window.0 as isize, Ordering::Release);
+                    GUARD_SHIELD.store(true, Ordering::Release);
                     PARK_VALID.store(true, Ordering::Release);
                     log_park_window(point);
-                    tracing::debug!("scroll-guard pixel parked under the held cursor");
+                    tracing::debug!("scroll-guard shield covering the virtual screen");
                     true
                 }
                 Err(error) => {
@@ -1718,6 +1740,11 @@ mod win32_hooks {
     /// syscall): the leak window closes after a single tick instead of
     /// staying open. No-op when the pixel was never parked.
     fn repark_guard_pixel(point: POINT) {
+        if GUARD_SHIELD.load(Ordering::Acquire) {
+            // The shield covers the whole virtual screen: there is no
+            // under-cursor target to chase.
+            return;
+        }
         let raw = GUARD_PIXEL.load(Ordering::Acquire);
         if raw == 0 {
             return;
@@ -1750,6 +1777,9 @@ mod win32_hooks {
     fn repark_guard_pixel_at_cursor() {
         static LAST_MS: AtomicU64 = AtomicU64::new(0);
         static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        if GUARD_SHIELD.load(Ordering::Acquire) {
+            return;
+        }
         if GUARD_PIXEL.load(Ordering::Acquire) == 0 {
             return;
         }

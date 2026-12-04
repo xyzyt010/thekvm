@@ -63,6 +63,15 @@ public class TrackpadView extends View {
                     Native.nativeGestureUpdate(centerX(event), centerY(event),
                             span(event) / startSpan);
                 } else if (event.getPointerCount() == 1) {
+                    // Deliver every batched sample, not just the last one:
+                    // a 120Hz touch panel packs several moves into one
+                    // MotionEvent, and dropping the history loses both
+                    // distance and shape (the "input doesn't go properly"
+                    // feel on fast drags).
+                    for (int h = 0; h < event.getHistorySize(); h++) {
+                        Native.nativeTrackpad(2, event.getHistoricalX(0, h),
+                                event.getHistoricalY(0, h), event.getPointerId(0));
+                    }
                     Native.nativeTrackpad(2, event.getX(0), event.getY(0), event.getPointerId(0));
                 }
                 break;

@@ -8,6 +8,8 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.content.Context;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -54,6 +56,14 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
         if (!text.isEmpty()) {
             Native.nativeSendText(text);
             binding.textInput.setText("");
+            // Give the trackpad its space back: the keyboard is not needed
+            // once the text is on the wire.
+            binding.textInput.clearFocus();
+            InputMethodManager imm = (InputMethodManager) requireContext()
+                    .getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(binding.textInput.getWindowToken(), 0);
+            }
         }
     }
 

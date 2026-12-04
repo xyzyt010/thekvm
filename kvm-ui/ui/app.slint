@@ -890,9 +890,10 @@ component ChevronButton inherits Rectangle {
     width: 38px;
     height: 38px;
     border-radius: 9px;
-    background: root.flash ? Theme.accent-panel : (hit.has-hover && enabled ? Theme.border : transparent);
-    border-width: 1px;
-    border-color: root.flash ? #22c55e : Theme.border;
+    // No box around the arrows: the chevron itself is the control. The
+    // press flash only recolours the glyph.
+    background: transparent;
+    border-width: 0px;
     opacity: enabled ? 1 : 0.4;
     hit := TouchArea {
         mouse-cursor: pointer;
@@ -1064,6 +1065,7 @@ component ArrangementMesh inherits Rectangle {
         width: root.inner-w;
         height: root.card-h;
         spacing: 6px;
+        alignment: center;
         ChevronButton {
             width: 38px;
             height: 38px;
@@ -3101,125 +3103,9 @@ export component AppWindow inherits Window {
                         height: 36px;
                         spacing: 8px;
                         Text {
-                            text: "Connected Computers";
-                            color: Theme.text;
-                            font-size: 17px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    for peer[i] in root.connected-peers : HorizontalLayout {
-                        vertical-stretch: 0;
-                        height: 40px;
-                        spacing: 4px;
-                        alignment: start;
-                        Rectangle {
-                            width: 20px;
-                            height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                // Purple while driving this peer, green when
-                                // linked but idle (matches the Connect rows).
-                                background: peer.driving ? #a855f7 : #22c55e;
-                            }
-                        }
-                        Text {
-                            width: 28px;
-                            height: parent.height;
-                            text: (i + 1) + ".";
-                            color: Theme.muted;
-                            font-size: 20px;
-                            font-weight: 700;
-                            horizontal-alignment: left;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            height: parent.height;
-                            text: peer.name == "" ? "Unnamed computer" : peer.name;
-                            color: Theme.text;
-                            font-size: 16px;
-                            font-weight: 700;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            height: parent.height;
-                            text: peer.address;
-                            color: Theme.faint;
-                            font-size: 14px;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                        }
-                    }
-                    if root.connected-peers.length == 0 : Text {
-                        vertical-stretch: 0;
-                        text: "No computers connected.";
-                        color: Theme.faint;
-                        font-size: 13px;
-                    }
-                    if root.android-live-count > 0 : VerticalLayout {
-                        vertical-stretch: 0;
-                        spacing: 4px;
-                        Text {
-                            vertical-stretch: 0;
-                            text: "Android controllers";
-                            color: Theme.text;
-                            font-size: 15px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            horizontal-alignment: left;
-                        }
-                        for name in root.connected-androids : HorizontalLayout {
-                            vertical-stretch: 0;
-                            height: 30px;
-                            spacing: 4px;
-                            alignment: start;
-                            Rectangle {
-                                width: 20px;
-                                height: 30px;
-                                Rectangle {
-                                    x: 0px;
-                                    y: 10px;
-                                    width: 10px;
-                                    height: 10px;
-                                    border-radius: 5px;
-                                    background: #facc15;
-                                }
-                            }
-                            Text {
-                                height: parent.height;
-                                text: name;
-                                color: Theme.text-2;
-                                font-size: 14px;
-                                font-weight: 600;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                height: parent.height;
-                                text: "Android controller";
-                                color: Theme.faint;
-                                font-size: 13px;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        vertical-stretch: 0;
-                        height: 36px;
-                        spacing: 8px;
-                        Text {
                             text: "Allowed connections";
                             color: Theme.text-2;
-                            font-size: 17px;
+                            font-size: 18px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
@@ -3258,6 +3144,10 @@ export component AppWindow inherits Window {
                                 row-hover := TouchArea { mouse-cursor: pointer; }
                                 HorizontalLayout {
                             height: parent.height;
+                            // Optical centring: the font's descender makes
+                            // the glyphs sit high in the line box, so a
+                            // small top inset centres the visible text.
+                            padding-top: 3px;
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
@@ -3280,7 +3170,7 @@ export component AppWindow inherits Window {
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 20px;
+                                font-size: 22px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -3301,7 +3191,7 @@ export component AppWindow inherits Window {
                                 max-width: parent.width - 300px;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 16px;
+                                font-size: 17px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -3330,7 +3220,7 @@ export component AppWindow inherits Window {
                                     height: parent.height;
                                     text: peer.address == "" ? "—" : peer.address;
                                     color: Theme.text-2;
-                                    font-size: 16px;
+                                    font-size: 17px;
                                     overflow: elide;
                                     horizontal-alignment: left;
                                     vertical-alignment: center;
@@ -3399,7 +3289,7 @@ export component AppWindow inherits Window {
                                     x: parent.width - 220px;
                                     y: 40px;
                                     width: 220px;
-                                    height: 5 * 36px + 8px;
+                                    height: min(5 * 36px + 4 * 2px + 8px, root.height - 120px);
                                     close-policy: close-on-click-outside;
                                     Rectangle {
                                         width: 100%;
@@ -3409,8 +3299,12 @@ export component AppWindow inherits Window {
                                         border-width: 1px;
                                         border-color: Theme.border;
                                         clip: true;
-                                        VerticalLayout {
+                                        PageScroll {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            VerticalLayout {
                                             padding: 4px;
+                                            padding-right: 12px;
                                             spacing: 2px;
                                             alignment: start;
                                             RowMenuAction {
@@ -3442,6 +3336,7 @@ export component AppWindow inherits Window {
                                                 fg: #f87171;
                                                 acted => { over-popup.close(); root.pending-delete = peer.fingerprint; root.pending-delete-name = peer.name == "" ? "Unnamed computer" : peer.name; }
                                                 escape-closed => { over-popup.close(); }
+                                            }
                                             }
                                         }
                                     }
@@ -4158,6 +4053,10 @@ export component AppWindow inherits Window {
                                 row-hover-g := TouchArea { mouse-cursor: pointer; }
                                 HorizontalLayout {
                             height: parent.height;
+                            // Optical centring: the font's descender makes
+                            // the glyphs sit high in the line box, so a
+                            // small top inset centres the visible text.
+                            padding-top: 3px;
                             padding-left: 12px;
                             // The 3-dot is the row's last element and sits
                             // on the right edge itself, not inset by a gap.
@@ -4180,7 +4079,7 @@ export component AppWindow inherits Window {
                                 // fixed column so every name starts on the
                                 // same edge. Muted, never name-coloured.
                                 color: Theme.muted;
-                                font-size: 20px;
+                                font-size: 22px;
                                 font-weight: 700;
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
@@ -4201,7 +4100,7 @@ export component AppWindow inherits Window {
                                 max-width: parent.width - 300px;
                                 text: peer.name == "" ? "Unnamed computer" : peer.name;
                                 color: Theme.text;
-                                font-size: 16px;
+                                font-size: 17px;
                                 font-weight: 600;
                                 overflow: elide;
                                 horizontal-alignment: left;
@@ -4230,7 +4129,7 @@ export component AppWindow inherits Window {
                                     height: parent.height;
                                     text: peer.address == "" ? "—" : peer.address;
                                     color: Theme.text-2;
-                                    font-size: 16px;
+                                    font-size: 17px;
                                     overflow: elide;
                                     horizontal-alignment: left;
                                     vertical-alignment: center;
@@ -4299,7 +4198,7 @@ export component AppWindow inherits Window {
                                     x: parent.width - 220px;
                                     y: 40px;
                                     width: 220px;
-                                    height: 5 * 36px + 8px;
+                                    height: min(5 * 36px + 4 * 2px + 8px, root.height - 120px);
                                     close-policy: close-on-click-outside;
                                     Rectangle {
                                         width: 100%;
@@ -4309,8 +4208,12 @@ export component AppWindow inherits Window {
                                         border-width: 1px;
                                         border-color: Theme.border;
                                         clip: true;
-                                        VerticalLayout {
+                                        PageScroll {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            VerticalLayout {
                                             padding: 4px;
+                                            padding-right: 12px;
                                             spacing: 2px;
                                             alignment: start;
                                             RowMenuAction {
@@ -4342,6 +4245,7 @@ export component AppWindow inherits Window {
                                                 fg: #f87171;
                                                 acted => { over-popup-g.close(); root.pending-delete = peer.fingerprint; root.pending-delete-name = peer.name == "" ? "Unnamed computer" : peer.name; }
                                                 escape-closed => { over-popup-g.close(); }
+                                            }
                                             }
                                         }
                                     }

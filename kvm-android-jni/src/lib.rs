@@ -41,6 +41,10 @@ const DRAG_HOLD_MS: u64 = 300;
 /// Short guard before a tap's click is emitted, so a two-finger gesture
 /// starting right after never leaves a stray left click behind.
 const CLICK_GUARD_MS: u64 = 70;
+/// A two-finger span change must exceed this fraction before the gesture
+/// becomes a pinch. Smaller changes are scroll jitter: treating them as
+/// pinch is what zoomed webpages while scrolling.
+const PINCH_ENTER_SCALE: f32 = 0.15;
 
 // ---------------------------------------------------------------------------
 // Bridge to Java: one JSON snapshot per update.
@@ -227,6 +231,12 @@ struct GestureState {
     active: bool,
     last_center: (f32, f32),
     last_scale: f32,
+    // A two-finger gesture is EITHER a scroll or a pinch. Span jitter
+    // during a scroll used to emit Pinch frames, which the desktop
+    // expands into Ctrl+wheel and webpages zoom instead of scroll. Pinch
+    // mode starts only after a deliberate span change and lasts to the
+    // end of the gesture.
+    pinch_mode: bool,
     started_at: Instant,
     moved: f32,
     frac_x: f32,
@@ -239,6 +249,7 @@ impl Default for GestureState {
             active: false,
             last_center: (0.0, 0.0),
             last_scale: 1.0,
+            pinch_mode: false,
             started_at: Instant::now(),
             moved: 0.0,
             frac_x: 0.0,
@@ -682,6 +693,7 @@ impl Controller {
         g.active = true;
         g.last_center = (x, y);
         g.last_scale = 1.0;
+        g.pinch_mode = false;
         g.started_at = Instant::now();
         g.moved = 0.0;
         g.frac_x = 0.0;
@@ -691,7 +703,7 @@ impl Controller {
     }
 
     fn gesture_update(&self, x: f32, y: f32, scale: f32) {
-        let (dx, dy, zoom) = {
+        let (dx, dy, zoom, pinch_mode) = {
             let mut g = self.gesture.lock().unwrap();
             if !g.active {
                 return;
@@ -700,9 +712,13 @@ impl Controller {
             let dy = y - g.last_center.1;
             g.moved += dx.abs() + dy.abs();
             g.last_center = (x, y);
-            let zoom = (scale - g.last_scale) * 240.0;
+            let raw_zoom = (scale - g.last_scale) * 240.0;
             g.last_scale = scale;
-            (dx, dy, zoom)
+            if !g.pinch_mode && (scale - 1.0).abs() >= PINCH_ENTER_SCALE {
+                g.pinch_mode = true;
+            }
+            let zoom = if g.pinch_mode { raw_zoom } else { 0.0 };
+            (dx, dy, zoom, g.pinch_mode)
         };
         let (rx, ry) = self.rotate(dx, dy);
         let gain = self.scroll_gain();
@@ -719,16 +735,16 @@ impl Controller {
             g.frac_y = wy - sy as f32;
             (sx, sy)
         };
-        if sx != 0 || sy != 0 {
+        if !pinch_mode && (sx != 0 || sy != 0) {
             let _ = self.events.send(InputEvent::SmoothWheel { x: sx, y: sy });
         }
-        if zoom.abs() >= 1.0 {
+        if pinch_mode && zoom.abs() >= 1.0 {
             let _ = self.events.send(InputEvent::Pinch { delta: zoom as i32 });
         }
     }
 
     fn gesture_end(&self) {
-        let (quick, still) = {
+        let (quick, still, pinch_mode) = {
             let mut g = self.gesture.lock().unwrap();
             if !g.active {
                 return;
@@ -737,9 +753,10 @@ impl Controller {
             (
                 g.started_at.elapsed() < Duration::from_millis(320),
                 g.moved < 16.0,
+                g.pinch_mode,
             )
         };
-        if quick && still {
+        if quick && still && !pinch_mode {
             let _ = self.events.send(InputEvent::MouseButton {
                 button: MouseButton::Right,
                 pressed: true,
@@ -749,7 +766,9 @@ impl Controller {
                 pressed: false,
             });
         }
-        let _ = self.events.send(InputEvent::PinchEnd);
+        if pinch_mode {
+            let _ = self.events.send(InputEvent::PinchEnd);
+        }
     }
 
     // ---- Connection --------------------------------------------------------
