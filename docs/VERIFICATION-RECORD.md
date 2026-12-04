@@ -929,3 +929,10 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   (`peer is not paired`), so live Trackpad input was not re-verified this
   pass. The APK was published to v0.9.99 and downloaded back with a
   matching SHA-256. The legacy `TheKVM-Android.apk` asset was deleted.
+- Live service drive (synthetic, untagged SendInput through the real
+  edge router): while driving, `WindowFromPoint` at (0,0), (768,480),
+  (1535,0), (0,959), (1535,959), (400,300) and (1200,700) all returned
+  class `TheKvmGuard` with rect (0,0)-(1536,960) in kvm-daemon. Ctrl+Shift+1
+  returned control: the shield was gone, normal windows were under the
+  points again, and status showed `driving: false`. The physical PTP
+  scroll gesture still needs one real trackpad test.
