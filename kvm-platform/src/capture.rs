@@ -4315,6 +4315,35 @@ mod win32_hooks {
         use crate::capture::win32_hooks::consumer_to_hid;
 
         #[test]
+        fn scroll_shield_covers_the_screen_and_lifts() {
+            use super::{
+                scroll_guard_pixel, GetCursorPos, WindowFromPoint, GUARD_PIXEL, GUARD_SHIELD,
+                POINT,
+            };
+            use std::sync::atomic::Ordering;
+            // No interactive desktop (headless CI): nothing to verify.
+            if !scroll_guard_pixel(true) {
+                return;
+            }
+            let raw = GUARD_PIXEL.load(Ordering::Acquire);
+            assert_ne!(raw, 0, "shield hwnd must be published");
+            assert!(GUARD_SHIELD.load(Ordering::Acquire), "full-screen shield expected");
+            let mut point = POINT::default();
+            // SAFETY: plain Win32 queries on the test's own desktop.
+            unsafe {
+                GetCursorPos(&mut point).unwrap();
+                let under = WindowFromPoint(point);
+                assert_eq!(
+                    under.0 as isize, raw,
+                    "the shield must be the topmost window under the cursor"
+                );
+            }
+            assert!(scroll_guard_pixel(false));
+            assert_eq!(GUARD_PIXEL.load(Ordering::Acquire), 0);
+            assert!(!GUARD_SHIELD.load(Ordering::Acquire));
+        }
+
+        #[test]
         fn fresh_arm_wins_over_the_release_latch() {
             use super::{
                 force_release_local_input, set_exclusive, BLOCK_LOCAL, SUPPRESSION_FORCE_RELEASE,
