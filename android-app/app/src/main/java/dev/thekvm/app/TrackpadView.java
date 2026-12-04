@@ -53,7 +53,9 @@ public class TrackpadView extends View {
                         event.getPointerId(index));
                 if (event.getPointerCount() == 2) {
                     twoFinger = true;
-                    startSpan = Math.max(1f, span(event));
+                    // A tiny initial span turns normal finger jitter into a
+                    // huge scale change; floor it so pinch starts smooth.
+                    startSpan = Math.max(40f, span(event));
                     Native.nativeGestureStart(centerX(event), centerY(event));
                 }
                 break;

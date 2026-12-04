@@ -1065,25 +1065,32 @@ component ArrangementMesh inherits Rectangle {
         width: root.inner-w;
         height: root.card-h;
         spacing: 6px;
-        alignment: center;
-        ChevronButton {
+        Rectangle {
             width: 38px;
-            height: 38px;
-            vertical-stretch: 0;
-            points-left: true;
-            flash: root.flash-side == 0;
-            enabled: root.enabled;
-            clicked => { root.press_side(0); }
+            height: parent.height;
+            ChevronButton {
+                y: (parent.height - 38px) / 2;
+                width: 38px;
+                height: 38px;
+                points-left: true;
+                flash: root.flash-side == 0;
+                enabled: root.enabled;
+                clicked => { root.press_side(0); }
+            }
         }
         Rectangle { horizontal-stretch: 1; }
-        ChevronButton {
+        Rectangle {
             width: 38px;
-            height: 38px;
-            vertical-stretch: 0;
-            points-left: false;
-            flash: root.flash-side == 1;
-            enabled: root.enabled;
-            clicked => { root.press_side(1); }
+            height: parent.height;
+            ChevronButton {
+                y: (parent.height - 38px) / 2;
+                width: 38px;
+                height: 38px;
+                points-left: false;
+                flash: root.flash-side == 1;
+                enabled: root.enabled;
+                clicked => { root.press_side(1); }
+            }
         }
     }
 
