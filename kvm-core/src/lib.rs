@@ -9,6 +9,7 @@ pub use config::{Config, EdgeMode, Mode, TransportProtocol, MAX_DEVICE_NAME_BYTE
 pub use event::{HidUsage, InputEvent, InputPacket, InputState, KeyEvent, MouseButton, WheelDelta};
 pub use kind::ClientKind;
 pub use layout::{
-    edge_overflow, ClampReason, ClampStamp, DoubleEdgeStyle, Edge, EdgeHandoff, EdgeRouter, Layout,
-    ResyncReset, RoutedEvent, Screen, ScreenId, EDGE_PUSH_PX, FIRST_PEER_SCREEN_ID, SELF_SCREEN_ID,
+    clamp_step, edge_overflow, ClampReason, ClampStamp, DoubleEdgeStyle, Edge, EdgeHandoff,
+    EdgeRouter, Layout, ResyncReset, RoutedEvent, Screen, ScreenId, EDGE_PUSH_PX,
+    FIRST_PEER_SCREEN_ID, SELF_SCREEN_ID,
 };

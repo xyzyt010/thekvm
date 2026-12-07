@@ -4185,7 +4185,27 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
 
     tracing::info!(screen = ?router.current_screen(), version = env!("CARGO_PKG_VERSION"), "topology capture ready; move to a configured screen edge");
     eprintln!("THEKVM_STATUS edge-ready");
+    // Hot-path stall detector: one Instant per iteration, a warning only
+    // when a drive iteration took longer than any healthy one should
+    // (blocking helper write, wedged control socket, runtime starvation).
+    // Without it a periodic stall reads as "smoothness glitch" with no
+    // evidence of which await held the loop.
+    let mut hot_stamp = std::time::Instant::now();
     loop {
+        if active.is_some() {
+            let now = std::time::Instant::now();
+            let stalled = now.saturating_duration_since(hot_stamp);
+            if stalled >= Duration::from_millis(100) {
+                tracing::warn!(
+                    stalled_ms = stalled.as_millis().min(u128::from(u64::MAX)) as u64,
+                    "drive loop stalled; input was delayed"
+                );
+            }
+            hot_stamp = now;
+        } else {
+            hot_stamp = std::time::Instant::now();
+        }
+
         let drive_is_active = active.is_some();
         if inbound_poller_active.swap(drive_is_active, std::sync::atomic::Ordering::Relaxed)
             != drive_is_active
@@ -13083,7 +13103,25 @@ async fn handle_connection(
             }
             let mut lease_check = tokio::time::interval(Duration::from_secs(5));
             lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Hot-path stall detector for the receiver: a blocking injector
+            // write or a wedged clipboard apply shows up as a gap between
+            // loop iterations, logged with its size instead of being felt
+            // as an unexplained periodic glitch.
+            let mut hot_stamp = Instant::now();
             let session_result: Result<()> = loop {
+                if !remote_idle {
+                    let now = Instant::now();
+                    let stalled = now.saturating_duration_since(hot_stamp);
+                    if stalled >= Duration::from_millis(100) {
+                        tracing::warn!(
+                            stalled_ms = stalled.as_millis().min(u128::from(u64::MAX)) as u64,
+                            "receiver input loop stalled; injected input was delayed"
+                        );
+                    }
+                    hot_stamp = now;
+                } else {
+                    hot_stamp = Instant::now();
+                }
                 tokio::select! {
                     message = read_frame(&mut recv) => {
                         let Some(message) = message.inspect_err(|error| {
@@ -13320,26 +13358,19 @@ async fn handle_connection(
                                 // drive. (0,0) disables instead of lying.
                                 #[cfg(target_os = "windows")]
                                 {
-                                    let (size, source) = remote_truth_for_announce(
-                                        &config.layout,
-                                        &peer_fingerprint,
-                                        &peer_screen_geometry,
-                                    );
-                                    // Arm absolute mode unconditionally: UDP
-                                    // motion now arrives in THIS episode's
-                                    // loop and rides this same injector, so
-                                    // there is no second helper to split
-                                    // cursor state with. Keeping the helper
-                                    // relative (the old UDP workaround)
-                                    // re-enabled pointer acceleration and
-                                    // let tracked and visible cursors drift.
+                                    // The fallback integration runs in THIS
+                                    // machine's logical space, exactly like
+                                    // the daemon's tracked cursor: the old
+                                    // peer-dims announce mapped a fraction
+                                    // and let the helper's accumulator
+                                    // diverge from the daemon's 1:1 one.
                                     tracing::info!(
-                                        width = size.0,
-                                        height = size.1,
-                                        source,
-                                        "announcing drive target size to helpers",
+                                        width = truthful.width,
+                                        height = truthful.height,
+                                        "announcing local drive space to the injector",
                                     );
-                                    injector.set_target_size(size.0, size.1);
+                                    injector
+                                        .set_target_size(truthful.width, truthful.height);
                                 }
                                 #[cfg(target_os = "linux")]
                                 kvm_platform::capture::note_screen_size(
@@ -14605,11 +14636,14 @@ async fn process_remote_input(
         // Sub-threshold overflow lands here too: the tracked cursor pins
         // at the border (never past it) and the episode keeps driving.
         if let Some(screen) = config.layout.screen(screen_id) {
-            let next_x =
-                (i64::from(x) + i64::from(dx)).clamp(0, i64::from(screen.width - 1)) as u32;
-            let next_y =
-                (i64::from(y) + i64::from(dy)).clamp(0, i64::from(screen.height - 1)) as u32;
-            *remote_cursor = Some((next_x, next_y));
+            *remote_cursor = Some(kvm_core::clamp_step(
+                screen.width,
+                screen.height,
+                x,
+                y,
+                dx,
+                dy,
+            ));
         }
     }
     // The value probe records what actually reaches the OS injector
@@ -14618,6 +14652,21 @@ async fn process_remote_input(
     // values is a different bug than a passing injector fed zeros.
     if let InputEvent::MouseMove { dx, dy } = packet.event {
         applied.record(dx, dy);
+    }
+    // Absolute placement first: the tracked cursor IS the visible cursor
+    // then, so pointer acceleration can never make the two disagree (the
+    // mid-screen stop and early-switch class). Relative send remains the
+    // fallback for receivers without an honest absolute mapping.
+    let mut placed = false;
+    if matches!(packet.event, InputEvent::MouseMove { .. }) {
+        if let (Some(screen_id), Some((x, y))) = (*remote_screen, *remote_cursor) {
+            if let Some(screen) = config.layout.screen(screen_id) {
+                placed = injector.place_motion(x, y, screen.width, screen.height);
+            }
+        }
+    }
+    if placed {
+        return Ok(false);
     }
     if let Err(error) = injector
         .send(packet.event)
@@ -14826,6 +14875,18 @@ impl ReceiverInjector {
         }
     }
 
+    /// Place one motion step at the tracked local point with an absolute
+    /// device, bypassing pointer acceleration. False means this receiver
+    /// cannot map the point honestly; the caller sends the event relative
+    /// exactly as before.
+    fn place_motion(&mut self, x: u32, y: u32, width: u32, height: u32) -> bool {
+        match self {
+            Self::Native(injector) => injector.place_absolute(x, y, width, height),
+            #[cfg(target_os = "windows")]
+            Self::Service(proxy) => proxy.place_absolute(x, y, width, height),
+        }
+    }
+
     fn send_text(&mut self, text: &str, paste: bool, display: Option<&str>) -> Result<()> {
         match self {
             Self::Native(injector) => injector.send_text(text, paste, display).map_err(Into::into),
@@ -14888,14 +14949,16 @@ impl ReceiverInjector {
         }
     }
 
-    /// Announce the drive target's dims for ballistics-proof absolute
-    /// motion (Windows-service bridge only; native injectors keep
-    /// relative motion). Best-effort: helpers that never hear it stay
-    /// relative, which is today's behavior.
+    /// Announce the drive-target dims for ballistics-proof absolute
+    /// motion. Both the helper bridge and the native Windows injector
+    /// integrate in this space as a fallback when live placement is not
+    /// available; the dims are LOCAL logical pixels so the integration
+    /// matches the daemon's tracked cursor exactly.
     #[cfg(target_os = "windows")]
     fn set_target_size(&mut self, width: u32, height: u32) {
-        if let Self::Service(proxy) = self {
-            proxy.set_target_size(width, height);
+        match self {
+            Self::Service(proxy) => proxy.set_target_size(width, height),
+            Self::Native(injector) => injector.set_absolute_target(width, height),
         }
     }
 
@@ -16109,6 +16172,7 @@ fn pick_geometry(
 /// `Accepted`, which only the Windows sender builds. Kept out of other
 /// targets (rather than left dead) so -D warnings stays clean everywhere.
 #[cfg(target_os = "windows")]
+#[cfg(test)]
 fn remote_truth_for_announce(
     layout: &kvm_core::Layout,
     peer_fingerprint: &str,

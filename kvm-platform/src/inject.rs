@@ -149,6 +149,14 @@ mod linux_uinput {
             result
         }
 
+        /// Place the visible cursor at an exact screen point through the
+        /// kernel-level absolute pointer, bypassing every libinput
+        /// acceleration profile. Returns false when the device is
+        /// unavailable so the caller can fall back to relative motion.
+        pub fn place_absolute(&mut self, x: u32, y: u32, width: u32, height: u32) -> bool {
+            place_cursor_uinput(x, y, width, height).is_ok()
+        }
+
         pub fn send_text(
             &mut self,
             text: &str,
@@ -1008,7 +1016,12 @@ mod linux_uinput {
 
     /// Map a pixel coordinate `0..span` onto `0..=65535` with rounding.
     fn abs_pointer_unit(value: u32, span: u32) -> i32 {
-        let max_coord = i64::from(span.saturating_sub(1).max(1));
+        if span <= 1 {
+            // A one-pixel space has exactly one addressable point: the
+            // origin. (The old `.max(1)` mapped it to 65535, the far end.)
+            return 0;
+        }
+        let max_coord = i64::from(span - 1);
         let clamped = i64::from(value).clamp(0, max_coord);
         ((clamped * ABS_POINTER_MAX + max_coord / 2) / max_coord).clamp(0, ABS_POINTER_MAX) as i32
     }
@@ -1114,6 +1127,20 @@ mod linux_uinput {
             }
             self.file.write_all(&buf).map_err(io_error)
         }
+
+        /// Absolute placement for live motion: one SYN frame while the
+        /// position actually changes, the pre-nudged two-frame warp only
+        /// when it repeats (the kernel's duplicate-value filter would
+        /// otherwise swallow a second edge placement). Half the hot-path
+        /// writes of always-warpping.
+        fn place(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), PlatformError> {
+            let ax = abs_pointer_unit(x, width);
+            let ay = abs_pointer_unit(y, height);
+            if self.last_sync == Some((ax, ay)) {
+                return self.warp(x, y, width, height);
+            }
+            self.sync(x, y, width, height)
+        }
     }
 
     impl Drop for UinputAbsPointer {
@@ -1163,6 +1190,36 @@ mod linux_uinput {
             .as_mut()
             .expect("just initialized")
             .warp(x, y, width, height);
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
+    /// Place the visible cursor for one live motion step (see
+    /// [`UinputAbsPointer::place`]): same device and mapping as the entry
+    /// warp, one frame per distinct position.
+    pub fn place_cursor_uinput(
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::Uinput(
+                "empty screen dims for abs place".into(),
+            ));
+        }
+        let mut slot = abs_pointer_slot()
+            .lock()
+            .map_err(|_| PlatformError::Uinput("abs pointer lock poisoned".into()))?;
+        if slot.is_none() {
+            *slot = Some(UinputAbsPointer::create()?);
+        }
+        let result = slot
+            .as_mut()
+            .expect("just initialized")
+            .place(x, y, width, height);
         if result.is_err() {
             *slot = None;
         }
@@ -1456,6 +1513,24 @@ mod linux_uinput {
         }
 
         #[test]
+        fn abs_pointer_units_span_the_full_range_exactly() {
+            use super::abs_pointer_unit;
+            // The absolute placement device must reach both extreme pixels
+            // (an off-by-one leaves the last pixel unreachable and the
+            // visible cursor perpetually short of the edge).
+            assert_eq!(abs_pointer_unit(0, 1536), 0);
+            assert_eq!(abs_pointer_unit(1535, 1536), 65535);
+            // Past the edge clamps, never wraps.
+            assert_eq!(abs_pointer_unit(99_999, 1536), 65535);
+            // Midpoint is rounded into range, not truncated outside it.
+            let middle = abs_pointer_unit(768, 1536);
+            assert!((32_700..=32_850).contains(&middle), "middle={middle}");
+            // Degenerate spans map to the origin instead of dividing by 0.
+            assert_eq!(abs_pointer_unit(100, 0), 0);
+            assert_eq!(abs_pointer_unit(100, 1), 0);
+        }
+
+        #[test]
         fn abs_setup_packs_code_min_max_for_the_kernel() {
             // uinput_abs_setup: u16 code LE, 2 pad bytes, then value/min/
             // max/fuzz/flat/resolution as s32 LE. The kernel reads min/max
@@ -1526,7 +1601,8 @@ mod linux_uinput {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use linux_uinput::{
-    prewarm_abs_pointer, sync_cursor_uinput, warp_cursor_uinput, UinputDevice as Injector,
+    place_cursor_uinput, prewarm_abs_pointer, sync_cursor_uinput, warp_cursor_uinput,
+    UinputDevice as Injector,
 };
 
 #[cfg(target_os = "windows")]
@@ -1605,6 +1681,39 @@ mod win32_inject {
         ((pos.clamp(0, span) * 65535) / span).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
+    /// One absolute mouse-move INPUT for a logical point inside a
+    /// `target`-sized screen. Windows maps 0..65535 onto the primary
+    /// monitor's physical pixels, so DPI scaling cancels: the logical
+    /// point lands on the same logical pixel regardless of scale.
+    fn absolute_move_input(pos: (i64, i64), target: (u32, u32)) -> INPUT {
+        let span_x = i64::from(target.0) - 1;
+        let span_y = i64::from(target.1) - 1;
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: absolute_units(pos.0, span_x),
+                    dy: absolute_units(pos.1, span_y),
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: crate::ECHO_TAG,
+                },
+            },
+        }
+    }
+
+    /// Explicit opt-out for every absolute-motion path
+    /// (`THEKVM_ABSOLUTE_MOTION=0`). The default is absolute: the tracked
+    /// cursor and the visible one must agree, or edge truth, return
+    /// timing, and speed all drift with the receiver's ballistics curve.
+    fn absolute_disabled() -> bool {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DISABLED.get_or_init(|| {
+            std::env::var("THEKVM_ABSOLUTE_MOTION").is_ok_and(|value| value == "0")
+        })
+    }
+
     /// Map a coordinate across pixel spaces, edges preserved (0 maps to
     /// 0, last source pixel to last target pixel). Pure for tests.
     fn map_span(value: u32, from_span: u32, to_span: u32) -> u32 {
@@ -1678,16 +1787,16 @@ mod win32_inject {
         *SINGLE.get_or_init(|| unsafe { GetSystemMetrics(SM_CMONITORS) } == 1)
     }
 
-    /// True when absolute injection is meaningful on this machine: one
-    /// monitor and a sane announced REMOTE target, AND the operator opted
-    /// in with THEKVM_ABSOLUTE_MOTION=1. Default OFF since 0.9.95: the
-    /// absolute path clamps Windows to [0,65535]->primary through the
-    /// primary monitor in a way that, on at least one machine here
-    /// (LAPTOP-A1JUOKI0), left injected input working only inside a single
-    /// foreground window — relative motion (classic SendInput MULTIPLIER,
-    /// exactly what the local mouse produces) works everywhere and is the
-    /// default; a future build can re-enable the scaled variant after the
-    /// mapping is verified against a real desktop.
+    /// True when the LEGACY relative-Input integration may ride absolute
+    /// injection on this machine: one monitor and a sane announced target,
+    /// AND the operator opted in with THEKVM_ABSOLUTE_MOTION=1. Live motion
+    /// no longer depends on this: the receiver places the tracked cursor
+    /// explicitly (see place_absolute), and this integration is only the
+    /// fallback for a helper that cannot place. Kept opt-in because the
+    /// proportional mapping historically left injected input working only
+    /// inside one foreground window on at least one machine
+    /// (LAPTOP-A1JUOKI0); the explicit placement path is verified
+    /// separately.
     fn absolute_eligible(target: (u32, u32)) -> bool {
         static OPTED_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let opted_in = *OPTED_IN.get_or_init(|| {
@@ -2091,22 +2200,7 @@ mod win32_inject {
                     guard.pos.0 += i64::from(dx);
                     guard.pos.1 += i64::from(dy);
                     guard.last_absolute = true;
-                    let span_x = i64::from(target.0) - 1;
-                    let span_y = i64::from(target.1) - 1;
-                    let input = INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: absolute_units(guard.pos.0, span_x),
-                                dy: absolute_units(guard.pos.1, span_y),
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
-                                time: 0,
-                                dwExtraInfo: crate::ECHO_TAG,
-                            },
-                        },
-                    };
-                    return Some(input);
+                    return Some(absolute_move_input(guard.pos, target));
                 }
                 // Armed but not exact on this machine (multi-monitor or
                 // dims drift): relative, exactly as before.
@@ -2125,6 +2219,34 @@ mod win32_inject {
                     },
                 },
             })
+        }
+
+        /// Place the visible cursor at an exact LOCAL-logical point with
+        /// absolute SendInput. Absolute motion is immune to pointer
+        /// acceleration, so the receiver's visible cursor lands exactly on
+        /// the position the daemon tracks instead of drifting with the
+        /// ballistics curve. Returns false when this machine cannot map the
+        /// point honestly (multi-monitor absolute space is primary-only
+        /// here; an explicit `THEKVM_ABSOLUTE_MOTION=0` opts out), and the
+        /// caller falls back to relative injection.
+        pub fn place_absolute(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
+            if width < 2 || height < 2 || !single_monitor() || absolute_disabled() {
+                return false;
+            }
+            let Ok(mut guard) = self.absolute.lock() else {
+                return false;
+            };
+            let target = (width, height);
+            guard.target = Some(target);
+            guard.pos = (
+                i64::from(x.min(width - 1)),
+                i64::from(y.min(height - 1)),
+            );
+            guard.last_absolute = true;
+            let input = absolute_move_input(guard.pos, target);
+            drop(guard);
+            let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            sent == 1
         }
 
         pub fn send(&self, event: InputEvent) -> Result<(), PlatformError> {
@@ -2200,7 +2322,14 @@ mod win32_inject {
                         .lock()
                         .map(|pressed| pressed.contains(&key.usage))
                         .unwrap_or(false);
-                    key_inputs_for(virtual_key, scan_code, extended, key.pressed, held)
+                    key_inputs_for(
+                        virtual_key,
+                        scan_code,
+                        extended,
+                        key.pressed,
+                        held,
+                        key.repeat,
+                    )
                 }
             };
             if inputs.is_empty() {
@@ -2458,14 +2587,24 @@ mod win32_inject {
     /// unbroken to async-state readers (games) and modifiers. Needed
     /// because Windows never auto-repeats an injected hold (proven: a
     /// 3s injected hold deletes one char).
+    ///
+    /// A press that is NOT marked repeat while the key is already held is
+    /// a duplicate, not a second keystroke (a capture glitch or a lost
+    /// release): re-tapping it would type an extra character, so it is
+    /// ignored. Genuine re-presses after a loss are restored by the
+    /// release reconcile (StateSync releases everything first).
     fn key_inputs_for(
         virtual_key: u16,
         scan_code: u16,
         extended: bool,
         pressed: bool,
         held: bool,
+        repeat: bool,
     ) -> Vec<INPUT> {
         if pressed && held {
+            if !repeat {
+                return Vec::new();
+            }
             vec![
                 keybd_input(virtual_key, scan_code, extended, false),
                 keybd_input(virtual_key, scan_code, extended, true),
@@ -2811,20 +2950,78 @@ mod win32_inject {
             // Fresh presses hold (one DOWN, modifiers/shortcuts intact),
             // releases lift (one UP), and repeats on held keys re-tap
             // (UP then DOWN): Windows never auto-repeats an injected
-            // hold, so each repeat must carry its own transition.
+            // hold, so each repeat must carry its own transition. A
+            // duplicate press that is NOT a repeat types nothing.
             use super::key_inputs_for;
             use super::{KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE};
             let flags = |input: &super::INPUT| unsafe { input.Anonymous.ki.dwFlags };
-            let fresh = key_inputs_for(0, 0x1e, false, true, false);
+            let fresh = key_inputs_for(0, 0x1e, false, true, false, false);
             assert_eq!(fresh.len(), 1);
             assert_eq!(flags(&fresh[0]), KEYEVENTF_SCANCODE);
-            let retap = key_inputs_for(0, 0x1e, false, true, true);
+            let retap = key_inputs_for(0, 0x1e, false, true, true, true);
             assert_eq!(retap.len(), 2);
             assert_eq!(flags(&retap[0]), KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
             assert_eq!(flags(&retap[1]), KEYEVENTF_SCANCODE);
-            let release = key_inputs_for(0, 0x1e, false, false, true);
+            let duplicate = key_inputs_for(0, 0x1e, false, true, true, false);
+            assert!(duplicate.is_empty());
+            let release = key_inputs_for(0, 0x1e, false, false, true, false);
             assert_eq!(release.len(), 1);
             assert_eq!(flags(&release[0]), KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+        }
+
+        /// Live proof that absolute SendInput reaches the WHOLE primary
+        /// screen, not just the foreground window (the old opt-in
+        /// failure). Ignored by default because it moves the real cursor;
+        /// run it only while no TheKVM drive is active (a live drive glues
+        /// the cursor to its park point and every placement reads back
+        /// there): `cargo test -p kvm-platform -- --ignored
+        /// live_absolute_placement`.
+        #[test]
+        #[ignore = "moves the real cursor; run on an interactive desktop"]
+        fn live_absolute_placement_reaches_every_corner() {
+            use super::{
+                display_dpi, display_logical_dims, scale_warp_to_physical, Win32Injector,
+            };
+            use windows::Win32::UI::HiDpi::{
+                SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            };
+            // The helper is per-monitor aware in production; match it so
+            // cursor read-back is in the same physical space.
+            let _ = unsafe {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+            let Some((width, height)) = display_logical_dims() else {
+                return;
+            };
+            let dpi = display_dpi();
+            let injector = Win32Injector::create().unwrap();
+            let saved = crate::capture::current_cursor_position()
+                .unwrap()
+                .unwrap_or((0, 0));
+            let points = [
+                (0, 0),
+                (width - 1, 0),
+                (0, height - 1),
+                (width - 1, height - 1),
+                (width / 2, height / 2),
+            ];
+            for (x, y) in points {
+                assert!(
+                    injector.place_absolute(x, y, width, height),
+                    "absolute placement refused at {x},{y}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let actual = crate::capture::current_cursor_position()
+                    .unwrap()
+                    .expect("interactive cursor read-back");
+                let expected = scale_warp_to_physical(x, y, dpi);
+                assert!(
+                    (actual.0 as i32 - expected.0).abs() <= 2
+                        && (actual.1 as i32 - expected.1).abs() <= 2,
+                    "asked {x},{y} (physical {expected:?}), cursor at {actual:?}"
+                );
+            }
+            let _ = crate::capture::warp_cursor(saved.0, saved.1);
         }
     }
 }

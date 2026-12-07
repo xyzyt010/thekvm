@@ -34,13 +34,26 @@ enum HelperMessage {
         x: u32,
         y: u32,
     },
-    /// Service-to-helper drive-target announce: the REMOTE (driver-side)
-    /// logical screen dims in px. The helper tracks the remote cursor in
-    /// this space and injects the same fraction locally (proportional
-    /// absolute motion, ballistics-proof on any DPI or peer size — see
-    /// Win32Injector). Unknown to pre-absolute helpers, which drop the
-    /// frame and stay relative — mixed-version safe.
+    /// Service-to-helper fallback-target announce: the dims of the screen
+    /// this helper injects into (LOCAL logical pixels). The helper's
+    /// accumulator integrates the same deltas as the daemon's tracked
+    /// cursor in the same space, so a helper that cannot place absolutely
+    /// still lands proportionally. Unknown to pre-absolute helpers, which
+    /// drop the frame and stay relative.
     SetTargetSize {
+        width: u32,
+        height: u32,
+    },
+    /// Service-to-helper live motion placement: put the visible cursor at
+    /// this LOCAL-logical point (inside `width`x`height`) with absolute
+    /// SendInput. Absolute motion is acceleration-proof, so the receiver's
+    /// visible cursor stays exactly on the daemon's tracked cursor instead
+    /// of drifting with the pointer ballistics curve. Unknown to older
+    /// helpers, which drop the frame; the service then falls back to
+    /// relative Input for them (see WarpDone `absolute_placement`).
+    PlaceAbsolute {
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
     },
@@ -69,6 +82,11 @@ enum HelperMessage {
     WarpDone {
         placed: bool,
         detail: String,
+        /// This helper understands PlaceAbsolute. Absent/false on older
+        /// helpers, which keep the relative Input path (with the legacy
+        /// SetTargetSize integration still armed).
+        #[serde(default)]
+        absolute_placement: bool,
     },
     /// Service-to-helper request at input-session teardown: report what
     /// happened to the Input messages since the last request. The
@@ -128,6 +146,13 @@ struct PooledInputProxy {
 
 static POOLED_INPUT_PROXIES: std::sync::OnceLock<std::sync::Mutex<Vec<PooledInputProxy>>> =
     std::sync::OnceLock::new();
+
+/// Whether the connected helpers understand `PlaceAbsolute` (reported in
+/// their `WarpDone`). Sticky: helpers are spawned from this same
+/// executable, so one positive answer describes the fleet. Legacy helpers
+/// leave it false and the receiver keeps relative injection.
+static HELPER_ABSOLUTE_PLACEMENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn pooled_input_proxies() -> &'static std::sync::Mutex<Vec<PooledInputProxy>> {
     POOLED_INPUT_PROXIES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -248,6 +273,13 @@ impl ServiceInputProxy {
                     stream.set_nonblocking(false)?;
                     stream.set_nodelay(true)?;
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    // A backed-up helper must never wedge the input hot
+                    // path: with no write timeout one stuck SendInput
+                    // consumer turns every motion event into a multi-second
+                    // block (the periodic input stall). On timeout the
+                    // write fails, fan_out drops that stream, and the drive
+                    // continues on the healthy ones.
+                    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
                     let received =
                         read_ipc_frame(&mut stream).context("read helper authentication frame")?;
                     if received != token.as_bytes() {
@@ -337,6 +369,31 @@ impl ServiceInputProxy {
             &message,
         )?;
         collect_warp_acks(&mut self.streams, x, y)
+    }
+
+    /// Place live motion absolutely in the helpers (see
+    /// `HelperMessage::PlaceAbsolute`). False when the helpers predate the
+    /// message or the frame cannot be delivered; the caller then falls
+    /// back to relative injection, which is exactly the old behavior.
+    pub fn place_absolute(&mut self, x: u32, y: u32, width: u32, height: u32) -> bool {
+        if !HELPER_ABSOLUTE_PLACEMENT.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        if self.ensure_session().is_err() {
+            return false;
+        }
+        let Ok(message) =
+            serde_json::to_vec(&HelperMessage::PlaceAbsolute { x, y, width, height })
+        else {
+            return false;
+        };
+        fan_out(
+            &mut self.streams,
+            &mut self.desktops,
+            "place absolute motion in Windows helper",
+            &message,
+        )
+        .is_ok()
     }
 
     /// Announce the drive target's dims so helpers can inject absolute
@@ -440,9 +497,16 @@ fn collect_warp_acks(streams: &mut Vec<TcpStream>, x: u32, y: u32) -> Result<()>
             .and_then(|frame| serde_json::from_slice::<HelperMessage>(&frame).ok());
         let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
         match reply {
-            Some(HelperMessage::WarpDone { placed: ok, detail }) => {
+            Some(HelperMessage::WarpDone {
+                placed: ok,
+                detail,
+                absolute_placement,
+            }) => {
                 answered = true;
                 placed |= ok;
+                if absolute_placement {
+                    HELPER_ABSOLUTE_PLACEMENT.store(true, std::sync::atomic::Ordering::Release);
+                }
                 details.push(detail);
                 true
             }
@@ -1078,10 +1142,34 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                         format!("cannot identify active Windows input desktop: {error:#}"),
                     ),
                 };
-                if let Ok(reply) = serde_json::to_vec(&HelperMessage::WarpDone { placed, detail }) {
+                if let Ok(reply) = serde_json::to_vec(&HelperMessage::WarpDone {
+                    placed,
+                    detail,
+                    absolute_placement: true,
+                }) {
                     // Fire-and-forget: if the service is gone the next
                     // read ends this helper anyway.
                     let _ = write_ipc_frame(&mut stream, &reply);
+                }
+            }
+            // Live absolute placement: put the visible cursor exactly where
+            // the daemon tracks it. Absolute SendInput is immune to pointer
+            // acceleration, so the receiver can never drift from the
+            // tracked cursor. The desktop gate is the same one WarpCursor
+            // uses: an idle helper must not steal the cursor from the
+            // desktop that owns input.
+            HelperMessage::PlaceAbsolute {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let placed = matches!(current_desktop_is_input(), Ok(true))
+                    && injector.place_absolute(x, y, width, height);
+                if placed {
+                    receipt_absolute();
+                } else {
+                    receipt_skipped();
                 }
             }
             // Service-to-helper only in reverse: never arrives here.
@@ -1293,6 +1381,22 @@ fn current_desktop_is_input() -> Result<bool> {
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
+    // Desktop ownership flips only on lock/unlock/secure-desktop
+    // transitions, but this query is a win32k round trip on EVERY
+    // injected input event (1000Hz). A short per-thread cache removes
+    // that from the hot path; a stale answer around a transition costs
+    // at most a few events, while the un-cached cost was paid forever.
+    // Per-thread because desktops are per-thread, never per-process.
+    thread_local! {
+        static OWNERSHIP_CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((at, owns)) = OWNERSHIP_CACHE.with(std::cell::Cell::get) {
+        if at.elapsed() < Duration::from_millis(50) {
+            return Ok(owns);
+        }
+    }
+
     let desktop =
         unsafe { GetThreadDesktop(GetCurrentThreadId()) }.context("get helper desktop")?;
     let mut receives_input = BOOL::default();
@@ -1335,6 +1439,7 @@ fn current_desktop_is_input() -> Result<bool> {
         };
         tracing::info!(desktop = %desktop_name, owns_input = owns, "Windows helper desktop ownership");
     }
+    OWNERSHIP_CACHE.with(|cache| cache.set(Some((std::time::Instant::now(), owns))));
     Ok(owns)
 }
 
@@ -1649,6 +1754,7 @@ mod tests {
         let reply = serde_json::to_vec(&HelperMessage::WarpDone {
             placed,
             detail: "test helper".to_owned(),
+            absolute_placement: true,
         })
         .unwrap();
         write_ipc_frame(helper_side, &reply).unwrap();

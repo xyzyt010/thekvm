@@ -936,3 +936,38 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   returned control: the shield was gone, normal windows were under the
   points again, and status showed `driving: false`. The physical PTP
   scroll gesture still needs one real trackpad test.
+
+### Pass 22 - acceleration-proof placement, post-acceleration sampling, repeat guard
+
+- Receiver motion is now placed ABSOLUTELY at the daemon's tracked cursor:
+  Windows helpers inject `MOUSEEVENTF_ABSOLUTE` at the local-logical point
+  (single-monitor primary), and Linux uses the kernel `TheKVM Virtual
+  AbsMouse` device. Pointer acceleration can no longer make the visible
+  cursor disagree with the tracked one, which is the mid-screen stop and
+  early-switch class: the tracked cursor reached the edge while the
+  accelerated visible one was elsewhere.
+- Sender motion is now sampled from the real OS cursor offset after the
+  pointer ballistics ran (the local cursor is parked at screen CENTER, not
+  at the edge, so outward motion never clips), then glued home. Remote
+  speed now follows the same curve as local speed instead of raw
+  pre-acceleration counts. Deskflow does the same (post-acceleration
+  deltas plus a recenter warp).
+- Windows key injection ignores a press that is not marked `repeat` while
+  the key is already held: that is a duplicate, and re-tapping it typed an
+  extra character.
+- Hot-path diagnostics: both drive loops log a warning when one iteration
+  takes >=100ms, naming the stall size instead of leaving it as an
+  unexplained glitch. Helper command streams have a 250ms write timeout so
+  a backed-up helper is dropped instead of wedging input, and the desktop
+  ownership query is cached per thread for 50ms instead of running a
+  win32k round trip on every 1000Hz event.
+- Unit evidence: Windows kvm-core 78, kvm-daemon 103, kvm-platform 51 (+1
+  ignored live test), kvm-protocol 54. Mint kvm-core 78, kvm-protocol 54,
+  kvm-platform 53 (+1 ignored), kvm-daemon 88, from a worktree at
+  /tmp/thekvm-verify with the same patch (Linux cfg code compiles).
+  `clamp_step` and `parked_delta` pin the fling/edge arithmetic;
+  `abs_pointer_units_span_the_full_range_exactly` pins the Linux mapping.
+- PENDING live validation (hardware in use): drive Windows<->Mint with the
+  new daemon and judge speed/edge feel, keyboard repeats, and PTP scroll.
+  Deployment was not performed this pass: the running drive must not be
+  interrupted, and Mint deployment needs sudo.

@@ -2039,6 +2039,20 @@ pub fn edge_overflow(
     }
 }
 
+/// Clamp one motion step into a screen: the receiver's tracked cursor is
+/// always a real addressable pixel, never past an edge and never wrapped
+/// by an `i64` -> `u32` cast. Fast flings pin at the border (they do not
+/// stop mid-screen and do not wrap to the opposite side), which is the
+/// point the absolute placement then puts the visible cursor on.
+pub fn clamp_step(width: u32, height: u32, x: u32, y: u32, dx: i32, dy: i32) -> (u32, u32) {
+    let max_x = i64::from(width.saturating_sub(1));
+    let max_y = i64::from(height.saturating_sub(1));
+    (
+        (i64::from(x) + i64::from(dx)).clamp(0, max_x) as u32,
+        (i64::from(y) + i64::from(dy)).clamp(0, max_y) as u32,
+    )
+}
+
 /// Pixels between a cursor position and one screen edge (inward distance).
 fn distance_from_edge(edge: Edge, x: u32, y: u32, width: u32, height: u32) -> u32 {
     match edge {
@@ -2792,6 +2806,27 @@ mod tests {
             edge_overflow(1920, 1080, 400, 1079, 0, 2),
             Some((Edge::Bottom, 2))
         );
+    }
+
+    #[test]
+    fn clamp_step_pins_flings_at_the_border_and_never_wraps() {
+        // A fast fling lands on the last addressable pixel, not past it
+        // and never wrapped to the opposite side by a u32 cast.
+        assert_eq!(clamp_step(1920, 1080, 1910, 500, 5000, 0), (1919, 500));
+        assert_eq!(clamp_step(1920, 1080, 10, 500, -5000, 0), (0, 500));
+        assert_eq!(clamp_step(1920, 1080, 500, 1070, 0, 5000), (500, 1079));
+        assert_eq!(clamp_step(1920, 1080, 500, 10, 0, -5000), (500, 0));
+        // Extreme i32 deltas stay inside on both axes.
+        assert_eq!(
+            clamp_step(1920, 1080, 960, 540, i32::MAX, i32::MAX),
+            (1919, 1079)
+        );
+        assert_eq!(
+            clamp_step(1920, 1080, 960, 540, i32::MIN, i32::MIN),
+            (0, 0)
+        );
+        // Ordinary steps are exact.
+        assert_eq!(clamp_step(1920, 1080, 100, 200, 7, -9), (107, 191));
     }
 
     #[test]
