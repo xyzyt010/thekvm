@@ -11013,11 +11013,14 @@ struct CapturedState {
     last_repeat: std::collections::HashMap<HidUsage, std::time::Instant>,
 }
 
-/// Fastest typematic rate any OS produces (~30/s on Windows): repeats
-/// inside this window of the last recorded one are the same finger, and
-/// the receiver already holds the key — dropping them here keeps the
-/// bounded channel shallow so releases never queue behind a flood.
-const REPEAT_THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(33);
+/// Repeat throttle: two repeats for the same key inside this window are
+/// treated as one (the bounded channel must stay shallow so a release
+/// never queues behind a flood of its own repeats). It must stay BELOW
+/// the fastest genuine typematic interval (~32ms at 31/s on Windows):
+/// at 33ms the throttle sat exactly on the OS rate and dropped every
+/// other real repeat, which reads as a glitchy hold. 16ms leaves the
+/// fastest hardware untouched while still capping a runaway at 62/s.
+const REPEAT_THROTTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl CapturedState {
     /// Fresh event id for unrecorded pass-through events (raw `Pinch` on
