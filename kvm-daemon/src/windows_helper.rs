@@ -276,10 +276,11 @@ impl ServiceInputProxy {
                     // A backed-up helper must never wedge the input hot
                     // path: with no write timeout one stuck SendInput
                     // consumer turns every motion event into a multi-second
-                    // block (the periodic input stall). On timeout the
-                    // write fails, fan_out drops that stream, and the drive
-                    // continues on the healthy ones.
-                    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+                    // block (the periodic input stall). One second still
+                    // absorbs a scheduling hiccup; past it the helper is
+                    // genuinely wedged, the write fails, fan_out drops that
+                    // stream, and the drive continues on the healthy ones.
+                    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
                     let received =
                         read_ipc_frame(&mut stream).context("read helper authentication frame")?;
                     if received != token.as_bytes() {
@@ -1381,22 +1382,6 @@ fn current_desktop_is_input() -> Result<bool> {
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
-    // Desktop ownership flips only on lock/unlock/secure-desktop
-    // transitions, but this query is a win32k round trip on EVERY
-    // injected input event (1000Hz). A short per-thread cache removes
-    // that from the hot path; a stale answer around a transition costs
-    // at most a few events, while the un-cached cost was paid forever.
-    // Per-thread because desktops are per-thread, never per-process.
-    thread_local! {
-        static OWNERSHIP_CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
-            const { std::cell::Cell::new(None) };
-    }
-    if let Some((at, owns)) = OWNERSHIP_CACHE.with(std::cell::Cell::get) {
-        if at.elapsed() < Duration::from_millis(50) {
-            return Ok(owns);
-        }
-    }
-
     let desktop =
         unsafe { GetThreadDesktop(GetCurrentThreadId()) }.context("get helper desktop")?;
     let mut receives_input = BOOL::default();
@@ -1439,7 +1424,6 @@ fn current_desktop_is_input() -> Result<bool> {
         };
         tracing::info!(desktop = %desktop_name, owns_input = owns, "Windows helper desktop ownership");
     }
-    OWNERSHIP_CACHE.with(|cache| cache.set(Some((std::time::Instant::now(), owns))));
     Ok(owns)
 }
 

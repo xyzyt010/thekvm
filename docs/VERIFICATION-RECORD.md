@@ -957,10 +957,8 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   extra character.
 - Hot-path diagnostics: both drive loops log a warning when one iteration
   takes >=100ms, naming the stall size instead of leaving it as an
-  unexplained glitch. Helper command streams have a 250ms write timeout so
-  a backed-up helper is dropped instead of wedging input, and the desktop
-  ownership query is cached per thread for 50ms instead of running a
-  win32k round trip on every 1000Hz event.
+  unexplained glitch. Helper command streams have a 1s write timeout so
+  a backed-up helper is dropped instead of wedging input.
 - Unit evidence: Windows kvm-core 78, kvm-daemon 103, kvm-platform 51 (+1
   ignored live test), kvm-protocol 54. Mint kvm-core 78, kvm-protocol 54,
   kvm-platform 53 (+1 ignored), kvm-daemon 88, from a worktree at
