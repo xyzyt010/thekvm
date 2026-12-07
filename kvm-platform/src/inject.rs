@@ -2279,6 +2279,16 @@ mod win32_inject {
             })
         }
 
+        /// Whether this machine can map an absolute placement honestly:
+        /// one monitor (the normalized space covers the primary only) and
+        /// no explicit opt-out. Read by the helper when it advertises
+        /// `PlaceAbsolute` support, so the service never sends placements
+        /// a multi-monitor receiver would refuse (which would silently
+        /// drop motion).
+        pub fn absolute_placement_supported(&self) -> bool {
+            single_monitor() && !absolute_disabled()
+        }
+
         /// Place the visible cursor at an exact LOCAL-logical point with
         /// absolute SendInput. Absolute motion is immune to pointer
         /// acceleration, so the receiver's visible cursor lands exactly on
@@ -2288,7 +2298,7 @@ mod win32_inject {
         /// here; an explicit `THEKVM_ABSOLUTE_MOTION=0` opts out), and the
         /// caller falls back to relative injection.
         pub fn place_absolute(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
-            if width < 2 || height < 2 || !single_monitor() || absolute_disabled() {
+            if width < 2 || height < 2 || !self.absolute_placement_supported() {
                 return false;
             }
             let Ok(mut guard) = self.absolute.lock() else {

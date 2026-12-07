@@ -1146,7 +1146,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                 if let Ok(reply) = serde_json::to_vec(&HelperMessage::WarpDone {
                     placed,
                     detail,
-                    absolute_placement: true,
+                    absolute_placement: injector.absolute_placement_supported(),
                 }) {
                     // Fire-and-forget: if the service is gone the next
                     // read ends this helper anyway.
