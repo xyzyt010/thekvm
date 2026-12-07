@@ -1553,6 +1553,64 @@ mod linux_uinput {
             );
         }
 
+        /// Live proof that the kernel absolute pointer reaches the WHOLE X
+        /// screen, not just part of it. Ignored by default because it moves
+        /// the real cursor; run on an idle desktop with
+        /// `DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority cargo test -p
+        /// kvm-platform -- --ignored live_abs_pointer`.
+        #[test]
+        #[ignore = "moves the real cursor; run with DISPLAY/XAUTHORITY on an idle desktop"]
+        fn live_abs_pointer_reaches_every_corner() {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::ConnectionExt;
+            let Ok((connection, screen_number)) = x11rb::connect(None) else {
+                return;
+            };
+            let screen = &connection.setup().roots[screen_number];
+            let root = screen.root;
+            let width = u32::from(screen.width_in_pixels);
+            let height = u32::from(screen.height_in_pixels);
+            if width < 2 || height < 2 {
+                return;
+            }
+            let saved = connection
+                .query_pointer(root)
+                .expect("query pointer")
+                .reply()
+                .expect("pointer reply");
+            let points = [
+                (0, 0),
+                (width - 1, 0),
+                (0, height - 1),
+                (width - 1, height - 1),
+                (width / 2, height / 2),
+            ];
+            let mut failure = None;
+            for (x, y) in points {
+                super::warp_cursor_uinput(x, y, width, height).expect("abs warp");
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let pointer = connection
+                    .query_pointer(root)
+                    .expect("query pointer")
+                    .reply()
+                    .expect("pointer reply");
+                let actual = (i64::from(pointer.root_x), i64::from(pointer.root_y));
+                if (actual.0 - i64::from(x)).abs() > 2 || (actual.1 - i64::from(y)).abs() > 2 {
+                    failure = Some((x, y, actual));
+                    break;
+                }
+            }
+            let _ = super::warp_cursor_uinput(
+                saved.root_x.max(0) as u32,
+                saved.root_y.max(0) as u32,
+                width,
+                height,
+            );
+            if let Some((x, y, actual)) = failure {
+                panic!("asked {x},{y}: cursor at {actual:?}");
+            }
+        }
+
         #[test]
         fn touch_separation_mirrors_the_windows_gain() {
             // Same contract as the Windows touch renderer: one 120 detent

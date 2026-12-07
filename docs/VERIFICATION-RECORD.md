@@ -961,10 +961,19 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   a backed-up helper is dropped instead of wedging input.
 - Unit evidence: Windows kvm-core 78, kvm-daemon 103, kvm-platform 51 (+1
   ignored live test), kvm-protocol 54. Mint kvm-core 78, kvm-protocol 54,
-  kvm-platform 53 (+1 ignored), kvm-daemon 88, from a worktree at
-  /tmp/thekvm-verify with the same patch (Linux cfg code compiles).
+  kvm-platform 54 (+2 ignored live tests), kvm-daemon 88, from a worktree
+  at /tmp/thekvm-verify with the same patch (Linux cfg code compiles).
   `clamp_step` and `parked_delta` pin the fling/edge arithmetic;
   `abs_pointer_units_span_the_full_range_exactly` pins the Linux mapping.
+- PROVEN live (ignored cursor tests, real desktop):
+  `live_absolute_placement_reaches_every_corner` passed on Windows at
+  125% DPI / single monitor: absolute SendInput reached all four corners
+  and the center within 2px, so the old "works only in one foreground
+  window" failure does not reproduce with explicit placement.
+  `live_abs_pointer_reaches_every_corner` passed on Mint (DISPLAY=:0):
+  the kernel AbsMouse reached all four corners and the center within
+  2px. Its first run was disturbed by live pointer use (a corner read
+  back at 1470,21) and passed on the second, idle run.
 - PENDING live validation (hardware in use): drive Windows<->Mint with the
   new daemon and judge speed/edge feel, keyboard repeats, and PTP scroll.
   Deployment was not performed this pass: the running drive must not be
