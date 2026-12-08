@@ -1027,3 +1027,36 @@ Reverted: sample_parked_motion and its hook/raw/slow-tick call sites, and
 the center-park move (the park stays at the cursor, as before: the daemon's
 return path re-pins to OS truth, and a centered park made that truth read
 center instead of the landing edge).
+
+### Pass 24 - post-acceleration sender sampling (Deskflow parity) + honest stall meter
+
+The "too fast, imprecise, exits before the cursor reaches the edge" class
+came from forwarding raw HID counts as if they were logical pixels. Raw
+counts are device units (a 1000-DPI mouse sends ~10x the pixels per inch)
+and Windows applies its pointer speed/acceleration curve on top; the router
+integrated them into a virtual cursor that ran far ahead of the visible
+one. Deskflow never does this: MSWindowsComputer::onMouseMove differences
+GetCursorPos (post-acceleration, logical), parks the cursor at the screen
+center, and the client warps its cursor to the resulting absolute position.
+
+Implemented the same loop for Windows drives:
+- Park at the CENTER of the virtual desktop at drive start (Deskflow
+  warpCursor(m_xCenter, m_yCenter)); center gives headroom on every axis.
+- Sample GetCursorPos - park under SAMPLE_LOCK from both the hook proc and
+  the raw-input proc (same hook thread), warp home, and forward the
+  accelerated offset exactly once. No hint fallback (the old warp-echo
+  duplicate: a queued pre-warp event re-forwarded the same delta).
+- Bounded drain (3 reads) closes the read/warp race where an OS update
+  between read and warp would be overwritten unseen.
+- Bogus-zone (Deskflow bogusZoneSize): a half-desktop delta is a warp-race
+  artefact and is dropped, never injected as phantom reverse motion.
+- Homecoming keeps the park out of desktop truth: take_park_hint() lets the
+  daemon warp to the router's landing point instead of adopting the center
+  as the home position.
+
+Stall meter: the loop-top timer counted idle waits (99.97% of 38,934
+warnings were the 100-300ms probe interval). ArmTimer now wraps processing
+scopes only (route 100ms, signal 500ms) and logs the stage.
+
+Tests: kvm-platform 51 (+1 bogus-zone/arithmetic), kvm-core 78,
+kvm-protocol 54, kvm-daemon 103.

@@ -4185,27 +4185,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
 
     tracing::info!(screen = ?router.current_screen(), version = env!("CARGO_PKG_VERSION"), "topology capture ready; move to a configured screen edge");
     eprintln!("THEKVM_STATUS edge-ready");
-    // Hot-path stall detector: one Instant per iteration, a warning only
-    // when a drive iteration took longer than any healthy one should
-    // (blocking helper write, wedged control socket, runtime starvation).
-    // Without it a periodic stall reads as "smoothness glitch" with no
-    // evidence of which await held the loop.
-    let mut hot_stamp = std::time::Instant::now();
     loop {
-        if active.is_some() {
-            let now = std::time::Instant::now();
-            let stalled = now.saturating_duration_since(hot_stamp);
-            if stalled >= Duration::from_millis(100) {
-                tracing::warn!(
-                    stalled_ms = stalled.as_millis().min(u128::from(u64::MAX)) as u64,
-                    "drive loop stalled; input was delayed"
-                );
-            }
-            hot_stamp = now;
-        } else {
-            hot_stamp = std::time::Instant::now();
-        }
-
         let drive_is_active = active.is_some();
         if inbound_poller_active.swap(drive_is_active, std::sync::atomic::Ordering::Relaxed)
             != drive_is_active
@@ -4230,6 +4210,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                 }
                 std::future::pending().await
             } => {
+                let _arm = ArmTimer::new("signal", Duration::from_millis(500));
                 let (from_active, signal) = signal;
                 match signal {
                     Some(RemoteSignal::Handoff(handoff)) if from_active => {
@@ -5790,6 +5771,40 @@ fn peek_live_remote(fingerprint: &str) -> Option<String> {
     Some(warm.connection.remote_address().to_string())
 }
 
+/// RAII timer for one hot-path scope: warns only when PROCESSING took long
+/// enough to be felt. The old loop-top check measured the wait between
+/// iterations too, so the 300ms probe interval alone wrote 38k "stall"
+/// warnings on one machine and buried the handful of real freezes. Drop runs
+/// at scope end, including every `continue`/`return` inside the arm.
+struct ArmTimer {
+    started: std::time::Instant,
+    stage: &'static str,
+    limit: Duration,
+}
+
+impl ArmTimer {
+    fn new(stage: &'static str, limit: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            stage,
+            limit,
+        }
+    }
+}
+
+impl Drop for ArmTimer {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        if elapsed >= self.limit {
+            tracing::warn!(
+                stalled_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+                stage = self.stage,
+                "drive arm stalled; input was delayed"
+            );
+        }
+    }
+}
+
 /// Re-pin the virtual cursor to OS pointer truth synchronously on every
 /// homecoming (yield, edge return, refused/failed push, teardown).
 /// restore_local revives the SAVED edge pixel, but the OS truth may have
@@ -5800,6 +5815,22 @@ fn peek_live_remote(fingerprint: &str) -> Option<String> {
 /// here (best-effort; unqueryable platforms skip silently) makes the
 /// next push accumulate from truth, identically on both machines.
 fn resync_home_to_truth(router: &mut EdgeRouter) {
+    // A cursor still sitting on the drive park is not desktop truth: the
+    // park is the screen center while driving, while the router already
+    // knows where control landed. Every caller warps to
+    // router.cursor_position() right after this, so skip the resync (and
+    // pre-warp) instead of adopting the park as the home position.
+    if let Some((park_x, park_y)) = kvm_platform::capture::take_park_hint() {
+        if let Ok(Some((x, y))) = kvm_platform::capture::current_cursor_position() {
+            let at_park = (i64::from(x) - i64::from(park_x)).abs() <= 2
+                && (i64::from(y) - i64::from(park_y)).abs() <= 2;
+            if at_park {
+                let (landing_x, landing_y) = router.cursor_position();
+                let _ = kvm_platform::capture::warp_cursor(landing_x, landing_y);
+                return;
+            }
+        }
+    }
     if let Ok(Some((x, y))) = kvm_platform::capture::current_cursor_position() {
         router.resync_if_local(x, y);
     }
@@ -7208,6 +7239,7 @@ async fn handle_topology_event(
             return Ok(());
         }
     }
+    let _arm = ArmTimer::new("route", Duration::from_millis(100));
     let routed = router.route(captured.event);
     match routed {
         RoutedEvent::Local(event) => {

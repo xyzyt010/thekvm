@@ -97,6 +97,21 @@ pub fn force_release_local_input() {
 #[cfg(not(target_os = "windows"))]
 pub fn force_release_local_input() {}
 
+/// One-shot homecoming hint from the Windows drive park: the point the
+/// cursor was glued to while driving, valid only while the cursor is still
+/// there. The daemon consumes it to avoid adopting the park as desktop
+/// truth (the park is the screen center while driving, not where control
+/// landed). Always None on other platforms, where no park exists.
+#[cfg(target_os = "windows")]
+pub fn take_park_hint() -> Option<(i32, i32)> {
+    win32_hooks::take_park_hint()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_park_hint() -> Option<(i32, i32)> {
+    None
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn set_exclusive(_exclusive: bool) {
     #[cfg(target_os = "linux")]
@@ -730,6 +745,19 @@ mod win32_hooks {
     /// it: no park yet (or lifted) means no glue.
     static PARK_POINT: AtomicU64 = AtomicU64::new(0);
     static PARK_VALID: AtomicBool = AtomicBool::new(false);
+    /// Serializes position sampling between the hook proc and the raw-input
+    /// window proc: both may observe the same moved cursor, and without the
+    /// lock each would forward it (double motion). Inside the lock the
+    /// cursor is read, the delta taken, and the cursor warped home - so the
+    /// second caller always reads the park point and forwards nothing.
+    static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
+    /// The park point of the drive that just ended, kept after PARK_VALID is
+    /// cleared. Homecoming re-pins the router to OS truth, but a cursor
+    /// still sitting on the park is NOT desktop truth (the park is the
+    /// center of the screen while driving) - the daemon checks this hint and
+    /// warps to its own landing point instead of adopting the park.
+    static LAST_PARK: AtomicU64 = AtomicU64::new(0);
+    static LAST_PARK_VALID: AtomicBool = AtomicBool::new(false);
     /// One-shot journal verdicts (see apply_raw_legacy_suppression and
     /// scroll_guard_pixel): deterministic platform refusals log once per
     /// process instead of hiding at debug or spamming per drive.
@@ -1246,20 +1274,27 @@ mod win32_hooks {
                 let message = wparam.0 as u32;
                 match message {
                     WM_MOUSEMOVE => {
-                        if RAW_INPUT_ACTIVE.load(Ordering::Acquire) {
-                            if BLOCK_LOCAL.load(Ordering::Acquire) {
-                                // Swallowed delivery does not stop the OS
-                                // cursor itself from wandering (absolute
-                                // devices move it past the hook): keep the
-                                // pixel glued and snap the cursor home so
-                                // PTP-direct translation cannot escape the
-                                // pixel mid-drive (see glue_cursor_to_park).
+                        if BLOCK_LOCAL.load(Ordering::Acquire) {
+                            if PARK_VALID.load(Ordering::Acquire) {
+                                // Driving: forward the OS-accelerated offset
+                                // from the park point, then hold the cursor
+                                // home (see sample_parked_motion). The raw
+                                // arm runs the same sampler under the same
+                                // lock, so whichever channel sees the motion
+                                // first forwards it exactly once.
+                                if let Some((dx, dy)) = sample_parked_motion() {
+                                    HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
+                                    send(InputEvent::MouseMove { dx, dy });
+                                }
+                                glue_cursor_to_park(info.pt);
                                 if let Some(park) = park_point() {
-                                    glue_cursor_to_park(info.pt);
                                     repark_guard_pixel(park);
                                 }
                                 return LRESULT(1);
                             }
+                            // No guard pixel (creation failed): drive unplaced
+                            // through the ordinary channel instead of freezing.
+                        } else if RAW_INPUT_ACTIVE.load(Ordering::Acquire) {
                             return CallNextHookEx(None, code, wparam, lparam);
                         }
                         let point = info.pt;
@@ -1274,16 +1309,6 @@ mod win32_hooks {
                                 }
                             }
                             *guard = Some(point);
-                            if BLOCK_LOCAL.load(Ordering::Acquire) {
-                                // Same glue as the RawInput motion arm
-                                // above: the fallback path moves the real
-                                // cursor too, and must not escape the pixel.
-                                if let Some(park) = park_point() {
-                                    glue_cursor_to_park(point);
-                                    repark_guard_pixel(park);
-                                }
-                                return LRESULT(1);
-                            }
                         }
                     }
                     WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -1626,20 +1651,38 @@ mod win32_hooks {
                     let _ = DestroyWindow(HWND(raw as *mut std::ffi::c_void));
                 }
                 GUARD_POS.store(u64::MAX, Ordering::Release);
+                // Publish the park as a one-shot homecoming hint before the
+                // validity gate drops (see LAST_PARK): a resync that runs on
+                // the next line must not adopt the park as desktop truth.
+                LAST_PARK.store(PARK_POINT.load(Ordering::Acquire), Ordering::Release);
+                LAST_PARK_VALID.store(PARK_VALID.load(Ordering::Acquire), Ordering::Release);
                 PARK_VALID.store(false, Ordering::Release);
+                // The next local hook event must seed the delta baseline
+                // instead of differencing against the park (a stale baseline
+                // is one phantom jump after every drive).
+                if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
+                    *last = None;
+                }
                 return true;
             }
             if GUARD_PIXEL.load(Ordering::Acquire) != 0 {
                 return true;
             }
-            let mut point = POINT::default();
-            if GetCursorPos(&mut point).is_err() {
-                // Cannot place the pixel without the cursor: keep PARK_VALID
-                // false (no blind glue) and let slow_glue_tick retry.
-                if !WARNED_GUARD_PIXEL.swap(true, Ordering::AcqRel) {
-                    tracing::warn!("scroll-guard pixel: GetCursorPos failed; precision-touchpad scroll may apply locally while driving");
-                }
-                return false;
+            // Park at the CENTER of the virtual desktop. Deskflow does the
+            // same (warpCursor(m_xCenter, m_yCenter)): while this machine is
+            // being driven from elsewhere, the local cursor is glued to the
+            // park, and every physical move is sampled as a displacement
+            // from it (see sample_parked_motion). An edge-adjacent park has
+            // no headroom in the outward direction - the cursor clips there
+            // and exactly the deltas that continue a crossing are lost.
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let point = POINT {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN) + width / 2,
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN) + height / 2,
+            };
+            unsafe {
+                let _ = SetCursorPos(point.x, point.y);
             }
             // The park point doubles as the cursor glue below (see
             // glue_cursor_to_park). PARK_VALID is set only after the window is
@@ -1647,6 +1690,9 @@ mod win32_hooks {
             // catches the PTP translation.
             let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
             PARK_POINT.store(packed_point, Ordering::Release);
+            if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
+                *last = Some(point);
+            }
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             const GUARD_CLASS: &[u16] = &[
                 'T' as u16, 'h' as u16, 'e' as u16, 'K' as u16, 'v' as u16, 'm' as u16, 'G' as u16,
@@ -1856,6 +1902,108 @@ mod win32_hooks {
             x: packed as u32 as i32,
             y: (packed >> 32) as u32 as i32,
         })
+    }
+
+    /// Displacement from the park point, or None when the cursor is home.
+    /// Pure so the sampling arithmetic (including negative offsets on a
+    /// multi-monitor desktop) is unit-tested away from the OS.
+    fn parked_delta(point: (i32, i32), park: (i32, i32)) -> Option<(i32, i32)> {
+        let dx = point.0.saturating_sub(park.0);
+        let dy = point.1.saturating_sub(park.1);
+        (dx != 0 || dy != 0).then_some((dx, dy))
+    }
+
+    /// Deskflow bogus-zone: a delta of roughly half the desktop is a
+    /// warp-race artefact (a queued pre-warp position delivered after the
+    /// warp), never a real mouse displacement. Pure for tests.
+    fn is_bogus_delta(dx: i32, dy: i32, width: i32, height: i32) -> bool {
+        let half_w = (width / 2 - 10).max(1);
+        let half_h = (height / 2 - 10).max(1);
+        dx.abs() > half_w || dy.abs() > half_h
+    }
+
+    /// Deskflow-parity motion sampling while driving: read the OS-ACCELERATED
+    /// cursor offset from the park point, forward it, and warp the cursor
+    /// home. The local cursor is glued to the park, so after the OS applies
+    /// its pointer ballistics the visible offset from park IS the
+    /// displacement the user's hand travelled - exactly what Deskflow's
+    /// `onMouseMove` computes from `GetCursorPos`. Forwarding raw HID counts
+    /// instead sends device units, not pixels: on a 125% display with
+    /// pointer acceleration they run ahead of (or behind) the visible
+    /// cursor, which is the "too fast and imprecise" feel and why the
+    /// virtual edge was reached before the cursor visibly got there.
+    ///
+    /// Called from both the hook proc and the raw-input window proc, but the
+    /// SAMPLE_LOCK plus the post-sample warp makes it exactly-once: the
+    /// first caller consumes the displacement, the second reads the park
+    /// and forwards nothing. A warp-race event (a queued pre-warp position
+    /// delivered after the warp) is rejected by the bogus-zone check, the
+    /// same guard Deskflow applies in `onMouseMove`.
+    fn sample_parked_motion() -> Option<(i32, i32)> {
+        if !BLOCK_LOCAL.load(Ordering::Acquire) {
+            return None;
+        }
+        let _serial = SAMPLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let park = park_point()?;
+        // Bounded drain: read the displacement, warp home, and re-read. A
+        // cursor update applied between a read and the warp would be
+        // overwritten unseen; the next read still sees it and adds it. Three
+        // rounds absorb every realistic burst, and anything later remains as
+        // a fresh offset from park for the next event - nothing is lost.
+        let mut total_x: i64 = 0;
+        let mut total_y: i64 = 0;
+        for _ in 0..3 {
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) }.is_err() {
+                break;
+            }
+            let Some((step_x, step_y)) = parked_delta((point.x, point.y), (park.x, park.y)) else {
+                break;
+            };
+            total_x += i64::from(step_x);
+            total_y += i64::from(step_y);
+            unsafe {
+                let _ = SetCursorPos(park.x, park.y);
+            }
+        }
+        let dx = total_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let dy = total_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        // Bogus-zone: a stale event from before the last warp reads as a
+        // jump of roughly half the desktop. Deskflow drops those too
+        // (bogusZoneSize) instead of injecting a phantom reverse motion.
+        let (width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let bogus = is_bogus_delta(dx, dy, width, height);
+        if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
+            *last = Some(park);
+        }
+        if bogus {
+            return None;
+        }
+        // Own-echo filter (see MotionEcho): the peer's injection during a
+        // dual drive moves this cursor away from park too, and must not be
+        // forwarded back to it.
+        let now = std::time::Instant::now();
+        let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
+        (dx != 0 || dy != 0).then_some((dx, dy))
+    }
+
+    /// Consume the homecoming park hint (see LAST_PARK).
+    pub(super) fn take_park_hint() -> Option<(i32, i32)> {
+        if !LAST_PARK_VALID.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let packed = LAST_PARK.load(Ordering::Acquire);
+        Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
     }
 
     /// Slow-path glue tick: the hook fast path above only sees motion the
@@ -2243,14 +2391,27 @@ mod win32_hooks {
             }
         }
         if let Some((dx, dy)) = decode_raw_mouse_motion(&buffer[..result as usize]) {
-            // Own-echo filter (see MotionEcho): injected deltas arrive
-            // here untagged and must die, or every drive re-drives its
-            // peer within a second. Genuine take-back motion passes.
-            let now = std::time::Instant::now();
-            let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
-            if dx != 0 || dy != 0 {
-                RAW_MOVE.fetch_add(1, Ordering::Relaxed);
-                send(InputEvent::MouseMove { dx, dy });
+            if BLOCK_LOCAL.load(Ordering::Acquire) && PARK_VALID.load(Ordering::Acquire) {
+                // Driving: forward the OS-accelerated offset from the park
+                // (see sample_parked_motion), exactly like the hook arm.
+                // The raw device delta is pre-acceleration and in device
+                // units - forwarding it is what made the peer cursor move at
+                // the wrong speed. Under the shared sample lock this arm and
+                // the hook arm forward each displacement exactly once.
+                if let Some((dx, dy)) = sample_parked_motion() {
+                    RAW_MOVE.fetch_add(1, Ordering::Relaxed);
+                    send(InputEvent::MouseMove { dx, dy });
+                }
+            } else {
+                // Own-echo filter (see MotionEcho): injected deltas arrive
+                // here untagged and must die, or every drive re-drives its
+                // peer within a second. Genuine take-back motion passes.
+                let now = std::time::Instant::now();
+                let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
+                if dx != 0 || dy != 0 {
+                    RAW_MOVE.fetch_add(1, Ordering::Relaxed);
+                    send(InputEvent::MouseMove { dx, dy });
+                }
             }
         }
         // HID wheel channel (the trackpad fix): precision touchpads report
@@ -4401,6 +4562,29 @@ mod win32_hooks {
             unsafe {
                 let _ = super::SetCursorPos(saved.x, saved.y);
             }
+        }
+
+        #[test]
+        fn parked_sampling_arithmetic_and_bogus_zone() {
+            use super::{is_bogus_delta, parked_delta};
+            // At home: nothing to forward.
+            assert_eq!(parked_delta((100, 200), (100, 200)), None);
+            // Any direction, including the negative half-space of a
+            // multi-monitor desktop: exact displacement, never clamped.
+            assert_eq!(parked_delta((105, 197), (100, 200)), Some((5, -3)));
+            assert_eq!(parked_delta((-40, 10), (100, 200)), Some((-140, -190)));
+            // Extreme values saturate instead of panicking.
+            assert_eq!(
+                parked_delta((i32::MAX, i32::MIN), (i32::MIN, i32::MAX)),
+                Some((i32::MAX, i32::MIN))
+            );
+            // A real fling on a 1536x960 desktop stays.
+            assert!(!is_bogus_delta(400, -220, 1536, 960));
+            // Half-desktop jumps are warp races, not motion.
+            assert!(is_bogus_delta(760, 0, 1536, 960));
+            assert!(is_bogus_delta(0, -480, 1536, 960));
+            // Degenerate dims never reject every delta.
+            assert!(!is_bogus_delta(1, 1, 0, 0));
         }
 
         #[test]
