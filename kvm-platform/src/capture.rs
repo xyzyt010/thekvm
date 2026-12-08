@@ -646,8 +646,7 @@ mod win32_hooks {
         SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
         IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        SM_CXVIRTUALSCREEN, SM_CXSCREEN, SM_CYVIRTUALSCREEN, SM_CYSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -731,10 +730,6 @@ mod win32_hooks {
     /// it: no park yet (or lifted) means no glue.
     static PARK_POINT: AtomicU64 = AtomicU64::new(0);
     static PARK_VALID: AtomicBool = AtomicBool::new(false);
-    /// Serializes position sampling between the hook thread and the
-    /// capture-loop glue tick: both may observe the same moved cursor, and
-    /// without the lock each would forward it (double motion).
-    static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
     /// One-shot journal verdicts (see apply_raw_legacy_suppression and
     /// scroll_guard_pixel): deterministic platform refusals log once per
     /// process instead of hiding at debug or spamming per drive.
@@ -1251,34 +1246,21 @@ mod win32_hooks {
                 let message = wparam.0 as u32;
                 match message {
                     WM_MOUSEMOVE => {
-                        if BLOCK_LOCAL.load(Ordering::Acquire) {
-                            // Driving: forward the OS-accelerated offset
-                            // from the park point (sample_parked_motion),
-                            // then hold cursor and guard pixel home. This
-                            // runs before the raw arm for the same packet;
-                            // whichever samples first wins and the other
-                            // sees zero offset.
-                            if let Some((dx, dy)) =
-                                sample_parked_motion(Some((info.pt.x, info.pt.y)))
-                            {
-                                HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
-                                send(InputEvent::MouseMove { dx, dy });
-                            }
-                            if let Some(park) = park_point() {
-                                glue_cursor_to_park(info.pt);
-                                repark_guard_pixel(park);
+                        if RAW_INPUT_ACTIVE.load(Ordering::Acquire) {
+                            if BLOCK_LOCAL.load(Ordering::Acquire) {
+                                // Swallowed delivery does not stop the OS
+                                // cursor itself from wandering (absolute
+                                // devices move it past the hook): keep the
+                                // pixel glued and snap the cursor home so
+                                // PTP-direct translation cannot escape the
+                                // pixel mid-drive (see glue_cursor_to_park).
+                                if let Some(park) = park_point() {
+                                    glue_cursor_to_park(info.pt);
+                                    repark_guard_pixel(park);
+                                }
                                 return LRESULT(1);
                             }
-                            // No park point (guard creation failed): fall
-                            // through so motion still forwards, while the
-                            // returns below keep local delivery swallowed.
-                        }
-                        if RAW_INPUT_ACTIVE.load(Ordering::Acquire) {
-                            return if BLOCK_LOCAL.load(Ordering::Acquire) {
-                                LRESULT(1)
-                            } else {
-                                CallNextHookEx(None, code, wparam, lparam)
-                            };
+                            return CallNextHookEx(None, code, wparam, lparam);
                         }
                         let point = info.pt;
                         let last = LAST_POINT.get_or_init(|| Mutex::new(None));
@@ -1292,9 +1274,16 @@ mod win32_hooks {
                                 }
                             }
                             *guard = Some(point);
-                        }
-                        if BLOCK_LOCAL.load(Ordering::Acquire) {
-                            return LRESULT(1);
+                            if BLOCK_LOCAL.load(Ordering::Acquire) {
+                                // Same glue as the RawInput motion arm
+                                // above: the fallback path moves the real
+                                // cursor too, and must not escape the pixel.
+                                if let Some(park) = park_point() {
+                                    glue_cursor_to_park(point);
+                                    repark_guard_pixel(park);
+                                }
+                                return LRESULT(1);
+                            }
                         }
                     }
                     WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -1643,29 +1632,10 @@ mod win32_hooks {
             if GUARD_PIXEL.load(Ordering::Acquire) != 0 {
                 return true;
             }
-            // Park at the CENTER of the primary screen, not wherever the
-            // cursor happened to be. A crossing starts at an edge by
-            // definition, and a park point on the edge has no room to
-            // sample motion in the outward direction: the cursor clips
-            // and the drive loses exactly the deltas that continue into
-            // (or return from) the peer. Center leaves half a screen of
-            // headroom on every axis, which is what makes position-based
-            // sampling (see sample_parked_motion) exact. Deskflow does the
-            // same (warpCursor(m_xCenter, m_yCenter)).
-            let width = GetSystemMetrics(SM_CXSCREEN);
-            let height = GetSystemMetrics(SM_CYSCREEN);
-            let mut original = POINT::default();
-            let have_original = GetCursorPos(&mut original).is_ok();
-            let point = POINT {
-                x: width / 2,
-                y: height / 2,
-            };
-            if width > 1 && height > 1 {
-                let _ = SetCursorPos(point.x, point.y);
-            } else if !have_original {
-                // Cannot place the pixel without a cursor position: keep
-                // PARK_VALID false (no blind glue) and let slow_glue_tick
-                // retry.
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() {
+                // Cannot place the pixel without the cursor: keep PARK_VALID
+                // false (no blind glue) and let slow_glue_tick retry.
                 if !WARNED_GUARD_PIXEL.swap(true, Ordering::AcqRel) {
                     tracing::warn!("scroll-guard pixel: GetCursorPos failed; precision-touchpad scroll may apply locally while driving");
                 }
@@ -1728,7 +1698,7 @@ mod win32_hooks {
                     GUARD_PIXEL.store(window.0 as isize, Ordering::Release);
                     GUARD_SHIELD.store(true, Ordering::Release);
                     PARK_VALID.store(true, Ordering::Release);
-                    log_park_window(if have_original { original } else { point });
+                    log_park_window(point);
                     tracing::debug!("scroll-guard shield covering the virtual screen");
                     true
                 }
@@ -1876,7 +1846,7 @@ mod win32_hooks {
     }
 
     /// Current park point, when one is parked. Read-only: used by the
-    /// sampling below and by the guard-pixel repark after a sampled tick.
+    /// cursor glue and the guard-pixel repark.
     fn park_point() -> Option<POINT> {
         if !PARK_VALID.load(Ordering::Acquire) {
             return None;
@@ -1886,60 +1856,6 @@ mod win32_hooks {
             x: packed as u32 as i32,
             y: (packed >> 32) as u32 as i32,
         })
-    }
-
-    /// Displacement from the park point, or None when the cursor is home.
-    /// Pure so the sampling arithmetic (including negative offsets on a
-    /// multi-monitor desktop) is unit-tested away from the OS.
-    fn parked_delta(point: (i32, i32), park: (i32, i32)) -> Option<(i32, i32)> {
-        let dx = point.0.saturating_sub(park.0);
-        let dy = point.1.saturating_sub(park.1);
-        (dx != 0 || dy != 0).then_some((dx, dy))
-    }
-
-    /// While driving, forward the OS-ACCELERATED motion instead of raw
-    /// (pre-acceleration) HID counts. The local cursor is glued to the park
-    /// point, so after the OS applies its pointer ballistics the visible
-    /// offset from park IS the displacement the user's cursor would have
-    /// travelled locally. Sample it, forward it, and glue the cursor home.
-    ///
-    /// Both the low-level hook and the raw-input arm call this; whichever
-    /// sees the moved cursor first forwards it, and the second call reads
-    /// zero offset. That keeps exactly one event per physical packet while
-    /// using raw input's high-rate delivery as a safety net. `hint` is the
-    /// hook's own event point: on machines without Raw Input, GetCursorPos
-    /// can lag the hook by one event, and the hook point is then the only
-    /// post-acceleration truth. Own-echo (peer injection during a dual
-    /// drive) is filtered by the same MotionEcho oracle as the raw
-    /// channel, so a remote drive can never loop back as local motion.
-    fn sample_parked_motion(hint: Option<(i32, i32)>) -> Option<(i32, i32)> {
-        if !BLOCK_LOCAL.load(Ordering::Acquire) {
-            return None;
-        }
-        let _serial = SAMPLE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let park = park_point()?;
-        let mut point = POINT::default();
-        let cursor = unsafe { GetCursorPos(&mut point) }.ok().map(|()| (point.x, point.y));
-        let sample = match cursor {
-            Some(point) if parked_delta(point, (park.x, park.y)).is_some() => point,
-            _ => hint?,
-        };
-        let (dx, dy) = parked_delta(sample, (park.x, park.y))?;
-        unsafe {
-            let _ = SetCursorPos(park.x, park.y);
-        }
-        // The echo oracle differences successive tagged positions: after
-        // our warp the next tagged arrival must be measured from park,
-        // not from the pre-warp point, or its delta reads zero and the
-        // following raw echo is mistaken for genuine local motion.
-        if let Ok(mut guard) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
-            *guard = Some(park);
-        }
-        let now = std::time::Instant::now();
-        let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
-        (dx != 0 || dy != 0).then_some((dx, dy))
     }
 
     /// Slow-path glue tick: the hook fast path above only sees motion the
@@ -1956,15 +1872,20 @@ mod win32_hooks {
         if !BLOCK_LOCAL.load(Ordering::Acquire) || !PARK_VALID.load(Ordering::Acquire) {
             return;
         }
-        // Same sample-and-forward rule as the hook/raw arms: an escape the
-        // hook never saw (touchscreen jump, absolute device, peer echo) is
-        // still real post-acceleration displacement. Forwarding it keeps
-        // the peer cursor honest; the MotionEcho filter drops our own echo.
-        if let Some((dx, dy)) = sample_parked_motion(None) {
-            HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
-            send(InputEvent::MouseMove { dx, dy });
-        }
-        if let Some(park) = park_point() {
+        let Some(park) = park_point() else {
+            return;
+        };
+        unsafe {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() {
+                return;
+            }
+            if point.x != park.x || point.y != park.y {
+                let _ = SetCursorPos(park.x, park.y);
+            }
+            // Pixel back to the park point (not the cursor): the cursor
+            // is being pulled home, and the translation target must be
+            // the pixel, never the wandered position.
             repark_guard_pixel(park);
         }
     }
@@ -2321,16 +2242,7 @@ mod win32_hooks {
                 return;
             }
         }
-        if BLOCK_LOCAL.load(Ordering::Acquire) && PARK_VALID.load(Ordering::Acquire) {
-            // Driving: the hook arm already forwards the OS-accelerated
-            // offset from the park point; this is the high-rate safety net
-            // for packets the hook missed, with the same one-sample rule
-            // (see sample_parked_motion).
-            if let Some((dx, dy)) = sample_parked_motion(None) {
-                RAW_MOVE.fetch_add(1, Ordering::Relaxed);
-                send(InputEvent::MouseMove { dx, dy });
-            }
-        } else if let Some((dx, dy)) = decode_raw_mouse_motion(&buffer[..result as usize]) {
+        if let Some((dx, dy)) = decode_raw_mouse_motion(&buffer[..result as usize]) {
             // Own-echo filter (see MotionEcho): injected deltas arrive
             // here untagged and must die, or every drive re-drives its
             // peer within a second. Genuine take-back motion passes.
@@ -4489,23 +4401,6 @@ mod win32_hooks {
             unsafe {
                 let _ = super::SetCursorPos(saved.x, saved.y);
             }
-        }
-
-        #[test]
-        fn parked_delta_is_the_post_acceleration_offset() {
-            use super::parked_delta;
-            // At home: nothing to forward.
-            assert_eq!(parked_delta((100, 200), (100, 200)), None);
-            // Any direction, including the negative half-space of a
-            // multi-monitor desktop: exact displacement, never clamped to
-            // the primary.
-            assert_eq!(parked_delta((105, 197), (100, 200)), Some((5, -3)));
-            assert_eq!(parked_delta((-40, 10), (100, 200)), Some((-140, -190)));
-            // Extreme values saturate instead of panicking.
-            assert_eq!(
-                parked_delta((i32::MAX, i32::MIN), (i32::MIN, i32::MAX)),
-                Some((i32::MAX, i32::MIN))
-            );
         }
 
         #[test]

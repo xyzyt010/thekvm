@@ -1002,3 +1002,28 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   themes show the same green/grey pair in the Allowed connections rows.
 - PENDING: install the new UI and confirm the light theme and title bar
   on the live desktop.
+
+### Pass 23b - revert the post-acceleration sender sampling
+
+Live Mint<->Windows test after Pass 22/23 deploys showed crossings that
+opened and snapped back within 10-200ms in a loop (the cursor never stayed
+on the peer). The Windows journal (link-192.168.1.12) shows repeated
+"edge push reaches router; opening crossing" immediately followed by
+"topology edge return ... armed=true", with positive motion sums while the
+user pushed OUTWARD.
+
+Root cause: the sender sampled post-acceleration cursor offsets from the
+park point. Windows acceleration multiplies fast deltas several-fold, so a
+small pull-back instantly overshot the peer's armed-return budget
+(RETURN_EDGE_PX), and the hook's event point fallback could re-forward a
+packet the raw arm had already forwarded. The receiver's own acceleration
+was the original complaint, and that is now solved on the receiver side by
+absolute placement, so the sender goes back to the proven raw-delta path.
+
+Kept: receiver absolute placement (both OSes, live-tested), duplicate
+key-press guard, 16ms repeat throttle, 1s helper write bound, stall
+diagnostics, cursor-light and theme rework.
+Reverted: sample_parked_motion and its hook/raw/slow-tick call sites, and
+the center-park move (the park stays at the cursor, as before: the daemon's
+return path re-pins to OS truth, and a centered park made that truth read
+center instead of the landing edge).
