@@ -2020,20 +2020,17 @@ mod win32_hooks {
         if !BLOCK_LOCAL.load(Ordering::Acquire) || !PARK_VALID.load(Ordering::Acquire) {
             return;
         }
-        let Some(park) = park_point() else {
-            return;
-        };
-        unsafe {
-            let mut point = POINT::default();
-            if GetCursorPos(&mut point).is_err() {
-                return;
-            }
-            if point.x != park.x || point.y != park.y {
-                let _ = SetCursorPos(park.x, park.y);
-            }
-            // Pixel back to the park point (not the cursor): the cursor
-            // is being pulled home, and the translation target must be
-            // the pixel, never the wandered position.
+        // Forward BEFORE pulling the cursor home. The displacement is the
+        // only copy of that motion: warping first erased every escape the
+        // hook fast path missed, and a live drive captured zero motion for
+        // 92 seconds while this tick ran at capture-loop rate. The sampler
+        // drains and warps under the shared lock, so when the hook already
+        // consumed the movement this reads the park and forwards nothing.
+        if let Some((dx, dy)) = sample_parked_motion() {
+            HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
+            send(InputEvent::MouseMove { dx, dy });
+        }
+        if let Some(park) = park_point() {
             repark_guard_pixel(park);
         }
     }
@@ -4585,6 +4582,47 @@ mod win32_hooks {
             assert!(is_bogus_delta(0, -480, 1536, 960));
             // Degenerate dims never reject every delta.
             assert!(!is_bogus_delta(1, 1, 0, 0));
+        }
+
+        #[test]
+        #[ignore = "live: parks and moves the real cursor"]
+        fn live_slow_tick_forwards_motion_before_gluing() {
+            use super::{
+                park_point, sample_parked_motion, scroll_guard_pixel, set_exclusive, slow_glue_tick,
+            };
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+            let mut saved = POINT::default();
+            let have_saved = unsafe { GetCursorPos(&mut saved) }.is_ok();
+            set_exclusive(true);
+            assert!(scroll_guard_pixel(true), "guard pixel/shield must be created");
+            let park = park_point().expect("park point set by the guard");
+            // An escape the hook missed must become forwarded motion. The
+            // old slow tick warped it away unseen: a live drive captured
+            // zero motion for 92 seconds while it ran at capture-loop rate.
+            unsafe {
+                let _ = SetCursorPos(park.x + 6, park.y + 3);
+            }
+            assert_eq!(
+                sample_parked_motion(),
+                Some((6, 3)),
+                "the accelerated offset must be sampled, not erased"
+            );
+            // Subsequent ticks see a home cursor and forward nothing.
+            slow_glue_tick();
+            let mut after = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut after);
+            }
+            assert_eq!((after.x, after.y), (park.x, park.y));
+            assert_eq!(sample_parked_motion(), None);
+            set_exclusive(false);
+            let _ = scroll_guard_pixel(false);
+            if have_saved {
+                unsafe {
+                    let _ = SetCursorPos(saved.x, saved.y);
+                }
+            }
         }
 
         #[test]

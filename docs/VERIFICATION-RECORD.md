@@ -1060,3 +1060,27 @@ scopes only (route 100ms, signal 500ms) and logs the stage.
 
 Tests: kvm-platform 51 (+1 bogus-zone/arithmetic), kvm-core 78,
 kvm-protocol 54, kvm-daemon 103.
+
+### Pass 24b - live regression: slow glue tick erased every unsampled delta
+
+First live drive on the Pass 24 build captured ZERO motion for 92 seconds
+(link journal: motion_captured=0 motion_forwarded=0 at episode end): the
+Windows cursor stayed glued at the center park, the peer cursor never
+moved, and local input was suppressed, so neither machine could be
+controlled until the peer app was killed.
+
+Cause: slow_glue_tick (capture-loop rate, separate thread from the hook)
+warped the cursor back to the park WITHOUT forwarding the displacement. On
+the old raw-delta path that warp was harmless (the raw counts were
+forwarded independently), but with position sampling the displacement is
+the only copy of the motion - the tick raced the hook and erased it.
+
+Fix: slow_glue_tick now runs the same sample_parked_motion() as the hook and
+raw arms (forward under the shared lock, then warp home), so an escape the
+hook missed becomes forwarded motion with at most one tick of latency, and
+a displacement the hook already consumed reads zero.
+
+Regression test (live, ignored by default): live_slow_tick_forwards_motion_
+before_gluing parks the guard, moves the cursor 6,3 away, asserts the
+sampler returns exactly (6,3), and asserts the next tick leaves the cursor
+home and forwards nothing. Passed on Windows 1536x960 @125%.
