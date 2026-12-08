@@ -239,12 +239,57 @@ impl Drop for UdpMotionSinkGuard {
 
 /// Route one fresh UDP delta to its episode. No sink (parked or absent
 /// session) drops silently: an episode that is not driving must not move
-/// the local cursor.
-fn forward_udp_motion(fingerprint_hex: &str, frame: UdpMotionFrame) {
+/// the local cursor. Returns whether a live episode took it.
+fn forward_udp_motion(fingerprint_hex: &str, frame: UdpMotionFrame) -> bool {
     if let Ok(sinks) = udp_motion_sinks().lock() {
         if let Some(sender) = sinks.get(fingerprint_hex) {
-            let _ = sender.try_send(frame);
+            return sender.try_send(frame).is_ok();
         }
+    }
+    false
+}
+
+/// First four key bytes for the journal: enough to compare the sender's and
+/// receiver's derived session keys across machines without logging the key.
+fn udp_key_prefix(key: &[u8; 32]) -> String {
+    format!("{:02x}{:02x}{:02x}{:02x}", key[0], key[1], key[2], key[3])
+}
+
+/// Per-listener motion census. A dropped datagram used to be completely
+/// silent, so "packets never arrived" and "packets arrived but were
+/// rejected (key mismatch / no sink / stale sequence)" looked identical in
+/// the field - a live drive had a motionless cursor while tcpdump proved
+/// hundreds of packets on the wire. Reported at most every two seconds.
+#[derive(Default)]
+struct UdpMotionCensus {
+    received: u64,
+    decode_failed: u64,
+    stale: u64,
+    no_sink: u64,
+    forwarded: u64,
+    last_key_prefix: String,
+    last_report: Option<std::time::Instant>,
+}
+
+impl UdpMotionCensus {
+    fn report(&mut self) {
+        let due = self
+            .last_report
+            .map(|at| at.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.last_report = Some(std::time::Instant::now());
+        tracing::info!(
+            received = self.received,
+            decode_failed = self.decode_failed,
+            stale = self.stale,
+            no_sink = self.no_sink,
+            forwarded = self.forwarded,
+            key = %self.last_key_prefix,
+            "udp motion census"
+        );
     }
 }
 
@@ -278,6 +323,7 @@ async fn setup_udp_sender(address: &str, key: [u8; 32]) -> Option<UdpMotionSende
     let base = normalize_addr(address).ok()?;
     let peer_addr = std::net::SocketAddr::new(base.ip(), kvm_protocol::udp::udp_port(base.port()));
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    tracing::info!(peer = %peer_addr, key = %udp_key_prefix(&key), "udp motion sender socket ready");
     Some(UdpMotionSender {
         socket: std::sync::Arc::new(socket),
         peer_addr,
@@ -325,7 +371,7 @@ async fn arm_udp_motion_sender(
     match setup_udp_sender(&address, key).await {
         Some(sender) => {
             set_udp_sender(Some(sender));
-            tracing::info!(%address, "udp motion fast path armed");
+            tracing::info!(%address, epoch, key = %udp_key_prefix(&key), "udp motion fast path armed");
         }
         None => tracing::warn!(%address, "udp motion sender unavailable; motion stays on QUIC"),
     }
@@ -12299,6 +12345,7 @@ fn spawn_udp_motion_listener(port: u16) {
         let mut last_seq: std::collections::HashMap<[u8; 32], u64> =
             std::collections::HashMap::new();
         let mut buffer = [0u8; 2048];
+        let mut census = UdpMotionCensus::default();
         loop {
             let (length, _source) = tokio::select! {
                 _ = shutdown_notifier().notified() => return,
@@ -12311,10 +12358,14 @@ fn spawn_udp_motion_listener(port: u16) {
                 },
             };
             let datagram = &buffer[..length];
+            census.received += 1;
             let Some((key, fingerprint_hex, frame)) = decode_udp_motion_from_keyring(datagram)
             else {
+                census.decode_failed += 1;
+                census.report();
                 continue;
             };
+            census.last_key_prefix = udp_key_prefix(&key);
             let seq = frame.sequence;
             // Sequence dedup: UDP is unordered; old or replayed motion is
             // dropped while the next fresh delta still glides the cursor.
@@ -12324,6 +12375,8 @@ fn spawn_udp_motion_listener(port: u16) {
                 Some(last) => seq > *last || (*last > u64::MAX - 4096 && seq < 4096),
             };
             if !accept {
+                census.stale += 1;
+                census.report();
                 continue;
             }
             last_seq.insert(key, seq);
@@ -12337,7 +12390,12 @@ fn spawn_udp_motion_listener(port: u16) {
             // injector and tracks it in remote_cursor/hop state. When no
             // episode is registered (parked, ended, never drove) the
             // delta is dropped: no sink means no authorized drive here.
-            forward_udp_motion(&fingerprint_hex, frame);
+            if forward_udp_motion(&fingerprint_hex, frame) {
+                census.forwarded += 1;
+            } else {
+                census.no_sink += 1;
+            }
+            census.report();
         }
     });
 }
@@ -12984,13 +13042,18 @@ async fn handle_connection(
             // decrypt motion without a second ceremony.
             let udp_motion_active = hello.udp_motion && hello.link_id.is_some();
             if let (true, Some(epoch)) = (hello.udp_motion, hello.link_id) {
-                register_udp_motion_key(
+                let key = register_udp_motion_key(
                     &local_fingerprint,
                     &peer_fingerprint,
                     epoch,
                     lock_screen_enabled,
                 );
-                tracing::info!(peer = %peer_fingerprint, "udp motion key registered");
+                tracing::info!(
+                    peer = %peer_fingerprint,
+                    link = epoch,
+                    key = %udp_key_prefix(&key),
+                    "udp motion key registered"
+                );
             }
             // Every UDP delta for this peer is delivered into THIS
             // episode's loop (see the select arm below), never injected

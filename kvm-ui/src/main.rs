@@ -206,6 +206,11 @@ fn clear_autoconnect_ban(address: &str) {
     }
 }
 
+/// Banner the running instance answers on the single-instance lock port.
+/// The probe requires it, so a stranger holding the same port (dev servers
+/// love 421xx) can never make this UI exit thinking another instance runs.
+const UI_LOCK_GREETING: [u8; 12] = *b"THEKVM-UI-1\n";
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -237,13 +242,23 @@ fn main() -> Result<()> {
     };
     if instance_lock.is_none() {
         // Distinguish "no loopback" from "already running": a connect probe
-        // answers only when a live instance holds the port. The running
-        // instance answers by re-showing its window (see below), so a
-        // second launch from the desktop icon never looks like a no-op now
-        // that closing the window leaves the app in the tray.
-        if std::net::TcpStream::connect(("127.0.0.1", lock_port)).is_ok() {
-            ui_log("second UI instance: the running one re-shows its window");
-            return Ok(());
+        // answers only when a live instance holds the port - and the port may
+        // be taken by an unrelated program (seen live: a Cloudflare workerd
+        // dev server on 42109), which must NOT make the UI exit silently.
+        // The running instance greets with a fixed banner; anything else
+        // means the port is simply busy and we run unguarded (fail-open).
+        use std::io::{Read, Write};
+        if let Ok(mut probe) = std::net::TcpStream::connect(("127.0.0.1", lock_port)) {
+            let _ = probe.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+            let mut greeting = [0u8; 12];
+            let read = probe.read(&mut greeting).unwrap_or(0);
+            if read == UI_LOCK_GREETING.len() && greeting == UI_LOCK_GREETING {
+                ui_log("second UI instance: the running one re-shows its window");
+                return Ok(());
+            }
+            ui_log(&format!(
+                "single-instance lock port {lock_port} is held by another program; running unguarded"
+            ));
         }
     }
 
@@ -270,7 +285,13 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("thekvm-instance-lock".into())
             .spawn(move || {
-                for _ in listener.incoming() {
+                use std::io::Write;
+                for stream in listener.incoming() {
+                    if let Ok(mut stream) = stream {
+                        // Identify ourselves: the probe only treats a
+                        // greeting match as "another instance".
+                        let _ = stream.write_all(&UI_LOCK_GREETING);
+                    }
                     let weak = weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
