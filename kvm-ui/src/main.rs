@@ -1685,6 +1685,7 @@ fn main() -> Result<()> {
             if let Some(ui) = weak.upgrade() {
                 ui.set_dark_mode(dark);
                 Theme::get(&ui).set_dark(dark);
+                crate::tray::apply_window_theme(dark);
             }
         });
         ui_log(&format!("theme: {}", if dark { "dark" } else { "light" }));
@@ -3110,6 +3111,7 @@ fn main() -> Result<()> {
     // keepalive, so hiding the window leaves the loop running until the
     // tray Quit path calls process::exit.
     ui.show()?;
+    crate::tray::apply_window_theme(dark);
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -3697,6 +3699,7 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             // Live state is filled by refresh_roster, which runs right
             // after this and on every link change.
             connected: false,
+            active: false,
         });
     }
     set_roster_peers(&roster_cache);
@@ -6770,6 +6773,9 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
             fingerprint: SharedString::from(fp.clone()),
             is_android: *android,
             connected: verified && !linked_addr.is_empty() && *addr == linked_addr,
+            // The cursor light is the only green dot: driving THIS peer now.
+            active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
+                && session_peer_addr().as_deref() == Some(addr.as_str()),
         })
         .collect();
     let _ = slint::invoke_from_event_loop({

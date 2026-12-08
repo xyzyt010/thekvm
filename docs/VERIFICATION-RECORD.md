@@ -978,3 +978,27 @@ from GitHub with matching SHA-256: Windows zip `b572d8e3...`, Linux tar
   new daemon and judge speed/edge feel, keyboard repeats, and PTP scroll.
   Deployment was not performed this pass: the running drive must not be
   interrupted, and Mint deployment needs sudo.
+
+### Pass 23 - one cursor light everywhere, and a real light theme
+
+- One semantic for every status light: GREEN = the computer that holds the
+  cursor, static GREY = every other computer. It replaces the old
+  purple-driving / green-linked pair in the Connect rows, the Allowed
+  connections rows, the arrangement monitors (LED and border), the 5x3
+  multi-node grid (self included) and both "This computer" lines. Inbound
+  driving lights the local computer, outbound lights the driven peer, and
+  idle lights the local one; the same rule covers Both ways, Server and
+  Client.
+- Theme: the dark canvas is #1c1c1c (was #121212), the light canvas is
+  #f4f5f7 with black text and green accents (was pure white with blue).
+  The two dot colours live in Theme (dot-active / dot-idle) so no section
+  can drift from the rule, and the native Windows title bar follows the
+  in-app theme through DWM.
+- Verified by rendering the real AppWindow with seeded state in a dev
+  harness (kvm-ui theme-preview): dist/theme-light-main.png,
+  theme-dark-main.png, theme-light-settings.png, theme-dark-settings.png,
+  theme-light-grid-normal.png, theme-dark-grid-normal.png. Both grid
+  captures show the self node grey and the driven peer green, and both
+  themes show the same green/grey pair in the Allowed connections rows.
+- PENDING: install the new UI and confirm the light theme and title bar
+  on the live desktop.

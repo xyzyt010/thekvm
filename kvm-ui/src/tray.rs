@@ -608,6 +608,77 @@ const TRAY_SUBCLASS_ID: usize = 0x0BAD_C0DE;
 #[cfg(target_os = "windows")]
 const MENU_WINDOW_SUBCLASS_ID: usize = 0x0BAD_C1A1;
 
+/// Apply the in-app theme to the native title bar. Slint draws the client
+/// area, but Windows paints the caption, and it follows the DWM attribute,
+/// not `Theme.dark`: without this a light UI keeps a black title bar.
+#[cfg(target_os = "windows")]
+pub fn apply_window_theme(dark: bool) {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, param: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != std::process::id() {
+            return true.into();
+        }
+        if unsafe { GetWindowTextLengthW(hwnd) } == 0
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            return true.into();
+        }
+        let slot = unsafe { &mut *(param.0 as *mut Option<HWND>) };
+        if slot.is_none() {
+            *slot = Some(hwnd);
+        }
+        false.into()
+    }
+
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut _ as isize));
+    }
+    let Some(hwnd) = found else {
+        return;
+    };
+    // COLORREF is 0x00BBGGRR.
+    let (caption, text) = if dark {
+        (0x001c_1c1c_u32, 0x00f6_f4f3_u32)
+    } else {
+        (0x00f7_f5f4_u32, 0x000a_0a0a_u32)
+    };
+    let dark_flag: BOOL = dark.into();
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_flag as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_window_theme(_dark: bool) {}
+
 /// Locate the live tray window (tray-icon creates a hidden window with the
 /// class name `tray_icon_app`) and install the dark menu subclass on it.
 /// Called from the tray thread after the tray is built. The enumeration is
