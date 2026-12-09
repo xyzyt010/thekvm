@@ -249,6 +249,36 @@ fn forward_udp_motion(fingerprint_hex: &str, frame: UdpMotionFrame) -> bool {
     false
 }
 
+/// Bounded motion trace after each handoff: the first forwarded deltas with
+/// the virtual cursor before/after, so a phantom jump (or a return fired by
+/// the crossing's own tail) is read from exact numbers instead of inferred
+/// from the return line alone. Zero cost outside the window.
+static MOTION_TRACE_BUDGET: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn arm_motion_trace() {
+    MOTION_TRACE_BUDGET.store(60, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn motion_trace(dx: i32, dy: i32, before: (u32, u32), after: (u32, u32)) {
+    use std::sync::atomic::Ordering;
+    let left = MOTION_TRACE_BUDGET.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    MOTION_TRACE_BUDGET.store(left - 1, Ordering::Relaxed);
+    tracing::info!(
+        dx,
+        dy,
+        before_x = before.0,
+        before_y = before.1,
+        after_x = after.0,
+        after_y = after.1,
+        left,
+        "motion trace"
+    );
+}
+
 /// First four key bytes for the journal: enough to compare the sender's and
 /// receiver's derived session keys across machines without logging the key.
 fn udp_key_prefix(key: &[u8; 32]) -> String {
@@ -7285,8 +7315,16 @@ async fn handle_topology_event(
             return Ok(());
         }
     }
+    let cursor_before = router.cursor_position();
     let _arm = ArmTimer::new("route", Duration::from_millis(100));
     let routed = router.route(captured.event);
+    if let RoutedEvent::Forward {
+        event: InputEvent::MouseMove { dx, dy },
+        ..
+    } = &routed
+    {
+        motion_trace(*dx, *dy, cursor_before, router.cursor_position());
+    }
     match routed {
         RoutedEvent::Local(event) => {
             // Scroll that arrives with nobody driven stays local (scroll
@@ -7936,6 +7974,7 @@ async fn handle_topology_event(
                     session.peer_geometry,
                 );
                 *active = Some(session);
+                arm_motion_trace();
                 // Baseline the inbound-while-driving signal for this
                 // drive: only growth past this point means the peer is
                 // driving us back (see the auto-yield above).

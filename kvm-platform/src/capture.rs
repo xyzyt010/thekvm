@@ -649,6 +649,7 @@ mod win32_hooks {
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, DESKTOPHORZRES};
     use windows::Win32::UI::Input::{
         GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUTDEVICE,
         RAWINPUTHEADER, RAWMOUSE, RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDEV_REMOVE, RID_INPUT,
@@ -661,7 +662,7 @@ mod win32_hooks {
         SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
         IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CXSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -758,6 +759,99 @@ mod win32_hooks {
     /// warps to its own landing point instead of adopting the park.
     static LAST_PARK: AtomicU64 = AtomicU64::new(0);
     static LAST_PARK_VALID: AtomicBool = AtomicBool::new(false);
+    /// Where the cursor was immediately before it was parked (Deskflow's
+    /// PRE_WARP baseline). Hook events queued before the park carry points
+    /// computed from this old position; they are stale and must be
+    /// discarded, never forwarded as phantom motion.
+    static PARKED_FROM: AtomicU64 = AtomicU64::new(0);
+    static PARKED_FROM_VALID: AtomicBool = AtomicBool::new(false);
+
+    /// Runtime-gated, bounded motion diagnostic (set `THEKVM_MOTION_DIAG=1`
+    /// on the daemon). While driving, every motion sample - hook, raw, or
+    /// slow-tick - logs its FULL context: the source, the hook's own message
+    /// point, the live OS cursor, the park point, the delta baseline, and the
+    /// decision (forward/bogus/stale/zero). A phantom jump is then read from
+    /// exact numbers instead of inferred from the downstream trace. Off by
+    /// default; the budget caps a hot drive at a few thousand lines so the
+    /// journal never floods. Also armed by `THEKVM_MOTION_DIAG=all` for an
+    /// unbounded run. Reads the env once per process.
+    static MOTION_DIAG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MOTION_DIAG_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+    fn motion_diag_enabled() -> bool {
+        *MOTION_DIAG_ENABLED.get_or_init(|| {
+            // Toggle from the environment, or a sentinel file in the user
+            // state dir so a shipped build can be put into deep motion
+            // diagnosis without rebuilding or editing service env.
+            let sentinel = std::env::var("APPDATA").ok().map(|base| {
+                std::path::PathBuf::from(base)
+                    .join("TheKVM")
+                    .join("motion-diag.on")
+            });
+            let from_file = sentinel.as_deref().is_some_and(std::path::Path::exists);
+            let from_env = match std::env::var("THEKVM_MOTION_DIAG") {
+                Ok(value) => !value.is_empty() && value != "0",
+                Err(_) => false,
+            };
+            if from_env || from_file {
+                let bounded = std::env::var("THEKVM_MOTION_DIAG").as_deref() != Ok("all");
+                MOTION_DIAG_BUDGET.store(if bounded { 4000 } else { u64::MAX }, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// One diag line per sampled motion event. `parked_from` is included so a
+    /// stale pre-warp rejection is visible, and `last` (the delta baseline
+    /// before this sample) so a compounded baseline reads directly.
+    #[allow(clippy::too_many_arguments)]
+    fn motion_diag(
+        source: &str,
+        info: Option<(i32, i32)>,
+        cursor: Option<(i32, i32)>,
+        park: (i32, i32),
+        last: Option<(i32, i32)>,
+        decision: &str,
+        dx: i32,
+        dy: i32,
+    ) {
+        if !motion_diag_enabled() {
+            return;
+        }
+        let left = MOTION_DIAG_BUDGET.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n > 0).then_some(n - 1)
+        });
+        if left.is_err() {
+            return;
+        }
+        let parked_from = if PARKED_FROM_VALID.load(Ordering::Acquire) {
+            let packed = PARKED_FROM.load(Ordering::Acquire);
+            Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
+        } else {
+            None
+        };
+        tracing::info!(
+            target: "thekvm::motion_diag",
+            source,
+            info_x = info.map(|p| p.0),
+            info_y = info.map(|p| p.1),
+            cursor_x = cursor.map(|p| p.0),
+            cursor_y = cursor.map(|p| p.1),
+            park_x = park.0,
+            park_y = park.1,
+            last_x = last.map(|p| p.0),
+            last_y = last.map(|p| p.1),
+            from_x = parked_from.map(|p| p.0),
+            from_y = parked_from.map(|p| p.1),
+            decision,
+            dx,
+            dy,
+            "motion diag"
+        );
+    }
+
     /// One-shot journal verdicts (see apply_raw_legacy_suppression and
     /// scroll_guard_pixel): deterministic platform refusals log once per
     /// process instead of hiding at debug or spamming per drive.
@@ -1654,6 +1748,7 @@ mod win32_hooks {
                 // the next line must not adopt the park as desktop truth.
                 LAST_PARK.store(PARK_POINT.load(Ordering::Acquire), Ordering::Release);
                 LAST_PARK_VALID.store(PARK_VALID.load(Ordering::Acquire), Ordering::Release);
+                PARKED_FROM_VALID.store(false, Ordering::Release);
                 PARK_VALID.store(false, Ordering::Release);
                 // The next local hook event must seed the delta baseline
                 // instead of differencing against the park (a stale baseline
@@ -1679,6 +1774,18 @@ mod win32_hooks {
                 x: GetSystemMetrics(SM_XVIRTUALSCREEN) + width / 2,
                 y: GetSystemMetrics(SM_YVIRTUALSCREEN) + height / 2,
             };
+            // PRE_WARP baseline (see PARKED_FROM): queued hook events still
+            // carry points computed from this position.
+            let mut from = POINT::default();
+            if unsafe { GetCursorPos(&mut from) }.is_ok() {
+                PARKED_FROM.store(
+                    (from.x as u32 as u64) | ((from.y as u32 as u64) << 32),
+                    Ordering::Release,
+                );
+                PARKED_FROM_VALID.store(true, Ordering::Release);
+            } else {
+                PARKED_FROM_VALID.store(false, Ordering::Release);
+            }
             unsafe {
                 let _ = SetCursorPos(point.x, point.y);
             }
@@ -1688,6 +1795,23 @@ mod win32_hooks {
             // catches the PTP translation.
             let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
             PARK_POINT.store(packed_point, Ordering::Release);
+            if motion_diag_enabled() {
+                let from = if PARKED_FROM_VALID.load(Ordering::Acquire) {
+                    let packed = PARKED_FROM.load(Ordering::Acquire);
+                    Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
+                } else {
+                    None
+                };
+                tracing::info!(
+                    target: "thekvm::motion_diag",
+                    source = "park",
+                    park_x = point.x,
+                    park_y = point.y,
+                    from_x = from.map(|p| p.0),
+                    from_y = from.map(|p| p.1),
+                    "motion diag"
+                );
+            }
             if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
                 *last = Some(point);
             }
@@ -1920,6 +2044,58 @@ mod win32_hooks {
         dx.abs() > half_w || dy.abs() > half_h
     }
 
+    /// Physical/logical scale in percent (96 = 100%) for THIS process.
+    /// The capture process is DPI-unaware, so `GetDpiForSystem` reports 96 -
+    /// but the low-level hook delivers `MSLLHOOKSTRUCT.pt` in PHYSICAL pixels
+    /// while every other coordinate we hold (the park, `GetCursorPos`,
+    /// `SetCursorPos`, `GetSystemMetrics`) is LOGICAL. Measuring
+    /// physical/logical from the desktop caps bridges exactly those two
+    /// spaces (a 1920-physical / 1536-logical primary is 125% -> 120). This
+    /// is the fix for the phantom drift: without it every forwarded delta
+    /// carried the park's DPI offset (e.g. +192,+120) and walked the peer
+    /// cursor to an edge on its own, returning control instantly.
+    fn capture_dpi() -> u32 {
+        static DPI: OnceLock<u32> = OnceLock::new();
+        *DPI.get_or_init(|| unsafe {
+            let width = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let dc = GetDC(None);
+            if !dc.0.is_null() {
+                let physical = GetDeviceCaps(dc, DESKTOPHORZRES);
+                let _ = ReleaseDC(None, dc);
+                if physical > width {
+                    return ((u64::from(physical as u32) * 96 + u64::from(width as u32) / 2)
+                        / u64::from(width as u32)) as u32;
+                }
+            }
+            // Aware caller (or no device caps): the API is then truthful.
+            let api = windows::Win32::UI::HiDpi::GetDpiForSystem();
+            if api > 96 {
+                api
+            } else {
+                96
+            }
+        })
+    }
+
+    /// Convert a PHYSICAL point (the low-level hook's space) into the
+    /// daemon's LOGICAL pixel space. Identity at 100%.
+    fn physical_to_logical(point: (i32, i32)) -> (i32, i32) {
+        scale_point_to_logical(point, capture_dpi())
+    }
+
+    /// Pure physical->logical conversion for a dpi (96 = 100%), so the
+    /// scaling is unit-tested away from the OS.
+    fn scale_point_to_logical(point: (i32, i32), dpi: u32) -> (i32, i32) {
+        let dpi = i64::from(dpi);
+        if dpi <= 96 {
+            return point;
+        }
+        let scale = |value: i32| -> i32 {
+            (i64::from(value) * 96 / dpi).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        (scale(point.0), scale(point.1))
+    }
+
     /// Deskflow-parity motion sampling while driving: read the OS-ACCELERATED
     /// cursor offset from the park point, forward it, and warp the cursor
     /// home. The local cursor is glued to the park, so after the OS applies
@@ -1937,7 +2113,7 @@ mod win32_hooks {
     /// and forwards nothing. A warp-race event (a queued pre-warp position
     /// delivered after the warp) is rejected by the bogus-zone check, the
     /// same guard Deskflow applies in `onMouseMove`.
-    fn sample_parked_motion() -> Option<(i32, i32)> {
+    fn sample_parked_motion(source: &str) -> Option<(i32, i32)> {
         if !BLOCK_LOCAL.load(Ordering::Acquire) {
             return None;
         }
@@ -1945,6 +2121,17 @@ mod win32_hooks {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let park = park_point()?;
+        let diag = motion_diag_enabled();
+        let last_before = if diag {
+            LAST_POINT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .map(|p| (p.x, p.y))
+        } else {
+            None
+        };
         // Bounded drain: read the displacement, warp home, and re-read. A
         // cursor update applied between a read and the warp would be
         // overwritten unseen; the next read still sees it and adds it. Three
@@ -1969,6 +2156,16 @@ mod win32_hooks {
         let dx = total_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let dy = total_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         if dx == 0 && dy == 0 {
+            motion_diag(
+                source,
+                None,
+                Some((park.x, park.y)),
+                (park.x, park.y),
+                last_before,
+                "zero",
+                0,
+                0,
+            );
             return None;
         }
         // Bogus-zone: a stale event from before the last warp reads as a
@@ -1985,6 +2182,16 @@ mod win32_hooks {
             *last = Some(park);
         }
         if bogus {
+            motion_diag(
+                source,
+                None,
+                Some((dx + park.x, dy + park.y)),
+                (park.x, park.y),
+                last_before,
+                "bogus",
+                dx,
+                dy,
+            );
             return None;
         }
         // Own-echo filter (see MotionEcho): the peer's injection during a
@@ -1992,6 +2199,21 @@ mod win32_hooks {
         // forwarded back to it.
         let now = std::time::Instant::now();
         let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
+        let decision = if dx != 0 || dy != 0 {
+            "forward"
+        } else {
+            "echo"
+        };
+        motion_diag(
+            source,
+            None,
+            Some((dx + park.x, dy + park.y)),
+            (park.x, park.y),
+            last_before,
+            decision,
+            dx,
+            dy,
+        );
         (dx != 0 || dy != 0).then_some((dx, dy))
     }
 
@@ -2010,7 +2232,72 @@ mod win32_hooks {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let park = park_point()?;
-        let (dx, dy) = parked_delta((point.x, point.y), (park.x, park.y))?;
+        let diag = motion_diag_enabled();
+        let (entry_cursor, last_before) = if diag {
+            let mut cursor = POINT::default();
+            let cursor = unsafe { GetCursorPos(&mut cursor) }
+                .ok()
+                .map(|()| (cursor.x, cursor.y));
+            let last = LAST_POINT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .map(|p| (p.x, p.y));
+            (cursor, last)
+        } else {
+            (None, None)
+        };
+        // The low-level hook's `pt` is delivered in PHYSICAL pixels; the
+        // park, GetCursorPos and the daemon's router are all LOGICAL. Convert
+        // before differencing, or every delta carries the park's DPI offset
+        // (the phantom drift that walked the peer cursor to an edge).
+        let logical = physical_to_logical((point.x, point.y));
+        let Some((dx, dy)) = parked_delta(logical, (park.x, park.y)) else {
+            motion_diag(
+                "hook",
+                Some(logical),
+                entry_cursor,
+                (park.x, park.y),
+                last_before,
+                "zero",
+                0,
+                0,
+            );
+            return None;
+        };
+        // Stale pre-warp event (Deskflow's PRE_WARP/POST_WARP discard): a
+        // queued message computed from the position before the park reads
+        // closer to that old point than to the park. Forwarding it injected
+        // hundreds of px of phantom motion right after every handoff, which
+        // walked the virtual cursor to an edge and killed the drive.
+        if PARKED_FROM_VALID.load(Ordering::Acquire) {
+            let packed = PARKED_FROM.load(Ordering::Acquire);
+            let from = POINT {
+                x: packed as u32 as i32,
+                y: (packed >> 32) as u32 as i32,
+            };
+            let to_from = i64::from(logical.0.saturating_sub(from.x).abs())
+                + i64::from(logical.1.saturating_sub(from.y).abs());
+            let to_park = i64::from(logical.0.saturating_sub(park.x).abs())
+                + i64::from(logical.1.saturating_sub(park.y).abs());
+            if to_from + 32 < to_park {
+                motion_diag(
+                    "hook",
+                    Some(logical),
+                    entry_cursor,
+                    (park.x, park.y),
+                    last_before,
+                    "stale",
+                    dx,
+                    dy,
+                );
+                unsafe {
+                    let _ = SetCursorPos(park.x, park.y);
+                }
+                return None;
+            }
+        }
         // Deskflow bogus-zone: a stale pre-warp position reads as a jump of
         // about half the desktop and is dropped, never injected.
         let (width, height) = unsafe {
@@ -2028,12 +2315,37 @@ mod win32_hooks {
             *last = Some(park);
         }
         if is_bogus_delta(dx, dy, width, height) {
+            motion_diag(
+                "hook",
+                Some(logical),
+                entry_cursor,
+                (park.x, park.y),
+                last_before,
+                "bogus",
+                dx,
+                dy,
+            );
             return None;
         }
         // Own-echo filter (see MotionEcho): the peer's injection during a
         // dual drive must not be forwarded back to it.
         let now = std::time::Instant::now();
         let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
+        let decision = if dx != 0 || dy != 0 {
+            "forward"
+        } else {
+            "echo"
+        };
+        motion_diag(
+            "hook",
+            Some(logical),
+            entry_cursor,
+            (park.x, park.y),
+            last_before,
+            decision,
+            dx,
+            dy,
+        );
         (dx != 0 || dy != 0).then_some((dx, dy))
     }
 
@@ -2066,7 +2378,7 @@ mod win32_hooks {
         // 92 seconds while this tick ran at capture-loop rate. The sampler
         // drains and warps under the shared lock, so when the hook already
         // consumed the movement this reads the park and forwards nothing.
-        if let Some((dx, dy)) = sample_parked_motion() {
+        if let Some((dx, dy)) = sample_parked_motion("slow") {
             HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
             send(InputEvent::MouseMove { dx, dy });
         }
@@ -2435,7 +2747,7 @@ mod win32_hooks {
                 // units - forwarding it is what made the peer cursor move at
                 // the wrong speed. Under the shared sample lock this arm and
                 // the hook arm forward each displacement exactly once.
-                if let Some((dx, dy)) = sample_parked_motion() {
+                if let Some((dx, dy)) = sample_parked_motion("raw") {
                     RAW_MOVE.fetch_add(1, Ordering::Relaxed);
                     send(InputEvent::MouseMove { dx, dy });
                 }
@@ -4625,6 +4937,27 @@ mod win32_hooks {
         }
 
         #[test]
+        fn physical_hook_points_scale_into_daemon_logical_space() {
+            use super::{physical_to_logical, scale_point_to_logical};
+            // The live bug: a 1920-physical / 1536-logical primary (125%)
+            // delivered hook points in physical px, so a park at logical
+            // (768,480) read a phantom (+96,+120) from a physical (864,600)
+            // point (here 864->691, 600->480: exactly the park again).
+            assert_eq!(scale_point_to_logical((864, 600), 120), (691, 480));
+            assert_eq!(scale_point_to_logical((768, 480), 120), (614, 384));
+            // 100% is the identity on every platform.
+            assert_eq!(scale_point_to_logical((864, 600), 96), (864, 600));
+            assert_eq!(scale_point_to_logical((-40, -90), 96), (-40, -90));
+            // 150% scales and never panics on the extremes.
+            assert_eq!(scale_point_to_logical((600, 300), 144), (400, 200));
+            assert_eq!(
+                physical_to_logical((0, 0)),
+                (0, 0),
+                "origin is fixed at any scale"
+            );
+        }
+
+        #[test]
         #[ignore = "live: parks and moves the real cursor"]
         fn live_slow_tick_forwards_motion_before_gluing() {
             use super::{
@@ -4644,7 +4977,7 @@ mod win32_hooks {
                 let _ = SetCursorPos(park.x + 6, park.y + 3);
             }
             assert_eq!(
-                sample_parked_motion(),
+                sample_parked_motion("slow"),
                 Some((6, 3)),
                 "the accelerated offset must be sampled, not erased"
             );
@@ -4655,7 +4988,7 @@ mod win32_hooks {
                 let _ = GetCursorPos(&mut after);
             }
             assert_eq!((after.x, after.y), (park.x, park.y));
-            assert_eq!(sample_parked_motion(), None);
+            assert_eq!(sample_parked_motion("slow"), None);
             set_exclusive(false);
             let _ = scroll_guard_pixel(false);
             if have_saved {
