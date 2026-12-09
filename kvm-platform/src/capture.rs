@@ -1277,16 +1277,14 @@ mod win32_hooks {
                         if BLOCK_LOCAL.load(Ordering::Acquire) {
                             if PARK_VALID.load(Ordering::Acquire) {
                                 // Driving: forward the OS-accelerated offset
-                                // from the park point, then hold the cursor
-                                // home (see sample_parked_motion). The raw
-                                // arm runs the same sampler under the same
-                                // lock, so whichever channel sees the motion
-                                // first forwards it exactly once.
-                                if let Some((dx, dy)) = sample_parked_motion() {
+                                // from the park point (see
+                                // sample_hook_motion - the message point is
+                                // where the cursor WOULD go), keep it home,
+                                // and swallow.
+                                if let Some((dx, dy)) = sample_hook_motion(info.pt) {
                                     HOOK_MOVE.fetch_add(1, Ordering::Relaxed);
                                     send(InputEvent::MouseMove { dx, dy });
                                 }
-                                glue_cursor_to_park(info.pt);
                                 if let Some(park) = park_point() {
                                     repark_guard_pixel(park);
                                 }
@@ -1992,6 +1990,48 @@ mod win32_hooks {
         // Own-echo filter (see MotionEcho): the peer's injection during a
         // dual drive moves this cursor away from park too, and must not be
         // forwarded back to it.
+        let now = std::time::Instant::now();
+        let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
+        (dx != 0 || dy != 0).then_some((dx, dy))
+    }
+
+    /// Hook-side sampler: the low-level hook runs BEFORE the cursor moves,
+    /// so while we swallow the event GetCursorPos (see
+    /// sample_parked_motion) still reads the park point and can never see a
+    /// delta - the drive forwarded nothing at all. The hook's own message
+    /// point is where Windows WOULD place the cursor, already accelerated:
+    /// exactly Deskflow's `mx,my` in `onMouseMove`. Forward (point - park),
+    /// keep the cursor parked, and let the caller swallow.
+    fn sample_hook_motion(point: POINT) -> Option<(i32, i32)> {
+        if !BLOCK_LOCAL.load(Ordering::Acquire) {
+            return None;
+        }
+        let _serial = SAMPLE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let park = park_point()?;
+        let (dx, dy) = parked_delta((point.x, point.y), (park.x, park.y))?;
+        // Deskflow bogus-zone: a stale pre-warp position reads as a jump of
+        // about half the desktop and is dropped, never injected.
+        let (width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        // Absolute devices can move the real cursor past the hook: glue it
+        // home so the next message point stays park-relative.
+        unsafe {
+            let _ = SetCursorPos(park.x, park.y);
+        }
+        if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
+            *last = Some(park);
+        }
+        if is_bogus_delta(dx, dy, width, height) {
+            return None;
+        }
+        // Own-echo filter (see MotionEcho): the peer's injection during a
+        // dual drive must not be forwarded back to it.
         let now = std::time::Instant::now();
         let (dx, dy) = motion_echo().filter_raw(dx, dy, now);
         (dx != 0 || dy != 0).then_some((dx, dy))
