@@ -113,6 +113,33 @@ enum HelperMessage {
         #[serde(default)]
         absolute_detail: String,
     },
+    /// Helper-to-consumer relay: cumulative count of peer-injected
+    /// (ECHO_TAG) arrivals the helper's hooks observed while driving out.
+    /// The auto-yield arbitration reads this in the router process; in
+    /// the SYSTEM-helper sender path the hooks live in the helper, so the
+    /// count is streamed home (see kvm_platform note_inbound_echo).
+    /// Unknown to older consumers, which drop the frame.
+    EchoCount(u64),
+    /// Helper-to-consumer relay: the drive park point just published by
+    /// the helper's guard teardown, consumed by the router's homecoming
+    /// resync exactly like the in-process park hint. One-shot per drive.
+    ParkHint {
+        x: i32,
+        y: i32,
+    },
+    /// Helper-to-consumer relay: backend channel census snapshot
+    /// (hook keys/buttons/motion/wheel, raw motion/wheel, PTP scroll).
+    /// Keeps the once-a-minute census journal truthful when capture runs
+    /// in the helper instead of the router process.
+    CaptureCensus {
+        hook_key: u64,
+        hook_button: u64,
+        hook_move: u64,
+        hook_wheel: u64,
+        raw_move: u64,
+        raw_wheel: u64,
+        ptp_scroll: u64,
+    },
 }
 
 /// Summed injection receipts across the helpers that answered. Helpers
@@ -826,6 +853,333 @@ impl Drop for ServiceCaptureProxy {
     }
 }
 
+/// Validate + spawn ONE SYSTEM capture helper on behalf of a local
+/// control-pipe caller (see `ControlRequest::SpawnCaptureHelper`). Only
+/// the interactive Default desktop is offered: the caller is a logged-in
+/// session's router, and lock-screen capture keeps its existing
+/// service-controller path. Validation rejects anything else before any
+/// process is created. The helper authenticates back to the caller's
+/// loopback listener with the caller-minted token, so a stolen spawn
+/// slot streams to nobody but the token holder.
+pub(crate) fn spawn_capture_helper_on_behalf(
+    port: u16,
+    token: &str,
+    desktop: &str,
+) -> Result<()> {
+    validate_capture_spawn_request(port, token, desktop)?;
+    let executable = std::env::current_exe().context("locate kvm-daemon executable")?;
+    spawn_helper(&executable, port, token, desktop, true)
+}
+
+/// Pure request validation for `spawn_capture_helper_on_behalf` (unit-tested
+/// without spawning anything).
+fn validate_capture_spawn_request(port: u16, token: &str, desktop: &str) -> Result<()> {
+    if port == 0 {
+        bail!("capture helper port must be nonzero");
+    }
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("capture helper token must be 64 hexadecimal characters");
+    }
+    if !desktop.eq_ignore_ascii_case("winsta0\\default") {
+        bail!("capture helper desktop must be winsta0\\default");
+    }
+    Ok(())
+}
+
+/// Sender-side capture backend streaming from a SYSTEM capture helper
+/// (`--capture-helper`, spawned by the service — see
+/// `spawn_capture_helper_on_behalf`).
+///
+/// Why this exists: the in-process `Win32Capture` runs at the caller's
+/// integrity level. When a HIGHER-integrity window is foreground (an
+/// elevated terminal, Task Manager), UIPI stops a medium process's
+/// low-level hooks and RawInput sink from receiving input at all — the
+/// cursor reaches the edge and nothing happens until a medium window is
+/// focused. A SYSTEM helper (system integrity) observes input over
+/// every window regardless of foreground integrity, so capturing there
+/// removes foreground from the equation entirely.
+///
+/// Shape mirrors the in-process backend's contract: `next_event` polls
+/// the shared exclusive flag (plus the force-release latch, so the
+/// suppression watchdog disarms the helper within one poll) and syncs
+/// transitions to the helper as SetExclusive frames; Input frames
+/// arrive on a reader thread that also applies the EchoCount / ParkHint
+/// / CaptureCensus relays to this process's platform statics, keeping
+/// auto-yield, homecoming resync and the census journal truthful.
+/// Dropping the backend closes the stream: the helper sees EOF,
+/// releases suppression locally, and exits — no orphan hooks.
+struct SystemCaptureBackend {
+    rx: std::sync::mpsc::Receiver<InputEvent>,
+    stream: TcpStream,
+    sent_exclusive: Option<bool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SystemCaptureBackend {
+    fn sync_exclusive(&mut self, effective: bool) -> std::result::Result<(), kvm_platform::PlatformError> {
+        if self.sent_exclusive == Some(effective) {
+            return Ok(());
+        }
+        let frame = serde_json::to_vec(&HelperMessage::SetExclusive(effective)).map_err(|error| {
+            kvm_platform::PlatformError::Capture(format!(
+                "serialize capture exclusivity: {error}"
+            ))
+        })?;
+        write_ipc_frame(&mut self.stream, &frame).map_err(|error| {
+            kvm_platform::PlatformError::Capture(format!(
+                "send capture exclusivity to SYSTEM helper: {error}"
+            ))
+        })?;
+        self.sent_exclusive = Some(effective);
+        Ok(())
+    }
+}
+
+/// Effective suppression for the remote backend: the shared exclusive
+/// flag gated by the force-release latch — the exact re-assert rule the
+/// in-process capture loop applies (see Win32Capture::next_event).
+fn effective_remote_exclusive(exclusive: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    exclusive.load(Ordering::Acquire) && !kvm_platform::capture::suppression_force_released()
+}
+
+impl CaptureBackend for SystemCaptureBackend {
+    fn next_event(
+        &mut self,
+        stop: &std::sync::atomic::AtomicBool,
+        exclusive: &std::sync::atomic::AtomicBool,
+        _release: &std::sync::atomic::AtomicBool,
+    ) -> std::result::Result<InputEvent, kvm_platform::PlatformError> {
+        use std::sync::atomic::Ordering;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(kvm_platform::PlatformError::Capture(
+                    "capture stopped".into(),
+                ));
+            }
+            self.sync_exclusive(effective_remote_exclusive(exclusive))?;
+            match self.rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(event) => return Ok(event),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(kvm_platform::PlatformError::Capture(
+                        "SYSTEM capture helper disconnected".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn set_exclusive(&mut self, enabled: bool) -> std::result::Result<(), kvm_platform::PlatformError> {
+        let effective = enabled && !kvm_platform::capture::suppression_force_released();
+        self.sync_exclusive(effective)
+    }
+}
+
+impl Drop for SystemCaptureBackend {
+    fn drop(&mut self) {
+        // Closing the stream is the helper's exit signal: its command
+        // reader sees EOF, releases local suppression, and the hook
+        // thread unhooks before the process ends.
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Create the SYSTEM-helper sender backend: bind a loopback listener,
+/// ask the service over the control pipe to spawn the helper, accept
+/// its authenticated connection, and start the frame reader. Every
+/// failure is a plain error — the caller falls back to in-process
+/// capture (portable installs without a SYSTEM service keep working,
+/// with the UIPI limitation documented on the struct).
+pub(crate) fn create_system_capture_backend(
+) -> std::result::Result<Box<dyn CaptureBackend>, kvm_platform::PlatformError> {
+    use kvm_platform::PlatformError;
+    let fail = |message: String| PlatformError::Capture(message);
+    if std::env::var("THEKVM_SYSTEM_CAPTURE").as_deref() == Ok("0") {
+        return Err(fail("SYSTEM capture disabled by THEKVM_SYSTEM_CAPTURE=0".into()));
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| fail(format!("bind capture-helper listener: {error}")))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| fail(format!("capture-helper listener nonblocking: {error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| fail(format!("capture-helper listener address: {error}")))?
+        .port();
+    let token =
+        helper_token().map_err(|error| fail(format!("capture helper token: {error:#}")))?;
+    let request = kvm_protocol::control::ControlRequest::SpawnCaptureHelper {
+        port,
+        token: token.clone(),
+        desktop: "winsta0\\default".to_owned(),
+    };
+    request_system_capture_spawn(&request)?;
+    // The helper dials back within moments of CreateProcessAsUser; 6s
+    // covers a loaded service without parking capture startup on a
+    // wedged spawn. On timeout the listener drops and the late helper
+    // finds nobody home, then exits.
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _address)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(fail(
+                        "SYSTEM capture helper did not connect within 6 seconds".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                return Err(fail(format!("accept SYSTEM capture helper: {error}")));
+            }
+        }
+    };
+    drop(listener);
+    stream
+        .set_nodelay(true)
+        .map_err(|error| fail(format!("capture helper nodelay: {error}")))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| fail(format!("capture helper read timeout: {error}")))?;
+    let received = read_ipc_frame(&mut stream)
+        .map_err(|error| fail(format!("read capture helper authentication: {error}")))?;
+    if received != token.as_bytes() {
+        return Err(fail("capture helper authentication mismatch".into()));
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|error| fail(format!("capture helper read timeout: {error}")))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(|error| fail(format!("capture helper write timeout: {error}")))?;
+    let mut reader_stream = stream
+        .try_clone()
+        .map_err(|error| fail(format!("clone capture helper stream: {error}")))?;
+    let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
+    let reader = std::thread::Builder::new()
+        .name("thekvm-system-capture".into())
+        .spawn(move || loop {
+            match read_ipc_frame_optional(&mut reader_stream) {
+                Ok(Some(frame)) => {
+                    match serde_json::from_slice::<HelperMessage>(&frame) {
+                        Ok(HelperMessage::Input(event)) => {
+                            if tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(HelperMessage::EchoCount(count)) => {
+                            kvm_platform::capture::note_inbound_echo(count);
+                        }
+                        Ok(HelperMessage::ParkHint { x, y }) => {
+                            kvm_platform::capture::note_park_hint((x, y));
+                        }
+                        Ok(HelperMessage::CaptureCensus {
+                            hook_key,
+                            hook_button,
+                            hook_move,
+                            hook_wheel,
+                            raw_move,
+                            raw_wheel,
+                            ptp_scroll,
+                        }) => {
+                            kvm_platform::capture::note_backend_census((
+                                hook_key,
+                                hook_button,
+                                hook_move,
+                                hook_wheel,
+                                raw_move,
+                                raw_wheel,
+                                ptp_scroll,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(_) => continue,
+                    }
+                }
+                Ok(None) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => break,
+            }
+        })
+        .map_err(|error| fail(format!("spawn capture reader thread: {error}")))?;
+    tracing::info!("sender capture via SYSTEM helper connected");
+    Ok(Box::new(SystemCaptureBackend {
+        rx,
+        stream,
+        sent_exclusive: None,
+        reader: Some(reader),
+    }))
+}
+
+/// Synchronous control-pipe client for one SpawnCaptureHelper round
+/// trip. The pipe open + read run on a short-lived thread behind a 4s
+/// recv timeout (a wedged service must cost a fallback, never a parked
+/// capture startup); an abandoned thread finishes on its own when the
+/// service answers or the pipe breaks.
+fn request_system_capture_spawn(
+    request: &kvm_protocol::control::ControlRequest,
+) -> std::result::Result<(), kvm_platform::PlatformError> {
+    use kvm_protocol::control::{ControlResponse, MAX_CONTROL_FRAME_SIZE};
+    use std::io::{Read, Write};
+    let fail = |message: String| kvm_platform::PlatformError::Capture(message);
+    let payload = serde_json::to_vec(request)
+        .map_err(|error| fail(format!("serialize capture spawn request: {error}")))?;
+    let pipe = kvm_protocol::control::windows_control_pipe();
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<bool>>();
+    std::thread::Builder::new()
+        .name("thekvm-capture-spawn".into())
+        .spawn(move || {
+            let result = (|| -> std::io::Result<bool> {
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe)?;
+                let mut frame = Vec::with_capacity(payload.len() + 4);
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                file.write_all(&frame)?;
+                file.flush()?;
+                let mut header = [0u8; 4];
+                file.read_exact(&mut header)?;
+                let len = u32::from_be_bytes(header) as usize;
+                if len == 0 || len > MAX_CONTROL_FRAME_SIZE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "control response frame out of bounds",
+                    ));
+                }
+                let mut body = vec![0u8; len];
+                file.read_exact(&mut body)?;
+                let response: ControlResponse = serde_json::from_slice(&body)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                Ok(matches!(response, ControlResponse::Applied { .. }))
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| fail(format!("spawn capture-spawn request thread: {error}")))?;
+    match rx.recv_timeout(Duration::from_secs(4)) {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(fail(
+            "daemon refused the SYSTEM capture helper spawn".into(),
+        )),
+        Ok(Err(error)) => Err(fail(format!(
+            "SYSTEM capture helper spawn request failed: {error}"
+        ))),
+        Err(_) => Err(fail(
+            "SYSTEM capture helper spawn request timed out".into(),
+        )),
+    }
+}
+
 /// Per-helper injection receipts: what happened to Input messages since
 /// the last TakeReceipts. Single-threaded use (the helper loop is
 /// sequential), but statics must be Sync: plain atomics plus one short
@@ -1176,7 +1530,10 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             // Service-to-helper only in reverse: never arrives here.
             HelperMessage::WarpDone { .. }
             | HelperMessage::InputReceipt { .. }
-            | HelperMessage::PrimaryDims { .. } => {}
+            | HelperMessage::PrimaryDims { .. }
+            | HelperMessage::EchoCount(_)
+            | HelperMessage::ParkHint { .. }
+            | HelperMessage::CaptureCensus { .. } => {}
             HelperMessage::SetExclusive(_) => {}
         }
     }
@@ -1265,11 +1622,54 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     // spam per event.
     let mut stalled_sends: u64 = 0;
     let mut last_stall_warn: Option<std::time::Instant> = None;
+    // Relay poll state (see EchoCount/ParkHint/CaptureCensus): the router
+    // process reads these signals from its own statics, so the helper
+    // streams its truth home ahead of every forwarded Input. Park hints
+    // are one-shot (polled with take_park_hint, consumed on send);
+    // echo/census are cumulative snapshots sent on change / throttle.
+    // A failed relay write loses nothing permanently except a park hint
+    // (the resync then falls back to cursor truth, as it always could).
+    let mut last_echo_sent: u64 = 0;
+    let mut last_census_sent: Option<std::time::Instant> = None;
     let result = (|| -> Result<()> {
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
             let event = capture
                 .next_event(&stop, &exclusive, &release)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            // Relay before the desktop gate and before the Input frame:
+            // ordering on this one stream is what lets the consumer apply
+            // a park hint / echo growth ahead of the input it describes.
+            if let Some((park_x, park_y)) = kvm_platform::capture::take_park_hint() {
+                if let Ok(frame) = serde_json::to_vec(&HelperMessage::ParkHint {
+                    x: park_x,
+                    y: park_y,
+                }) {
+                    let _ = write_ipc_frame(&mut stream, &frame);
+                }
+            }
+            let echo_now = kvm_platform::capture::inbound_while_driving_count();
+            if echo_now != last_echo_sent {
+                last_echo_sent = echo_now;
+                if let Ok(frame) = serde_json::to_vec(&HelperMessage::EchoCount(echo_now)) {
+                    let _ = write_ipc_frame(&mut stream, &frame);
+                }
+            }
+            if last_census_sent.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                last_census_sent = Some(std::time::Instant::now());
+                let (hook_key, hook_button, hook_move, hook_wheel, raw_move, raw_wheel, ptp_scroll) =
+                    kvm_platform::capture::backend_census();
+                if let Ok(frame) = serde_json::to_vec(&HelperMessage::CaptureCensus {
+                    hook_key,
+                    hook_button,
+                    hook_move,
+                    hook_wheel,
+                    raw_move,
+                    raw_wheel,
+                    ptp_scroll,
+                }) {
+                    let _ = write_ipc_frame(&mut stream, &frame);
+                }
+            }
             // The helper's thread is attached to one desktop. Only the
             // desktop currently receiving system input may be forwarded; the
             // other helper remains hot but contributes no duplicate events.
@@ -1687,6 +2087,27 @@ mod tests {
         let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    #[test]
+    fn capture_spawn_request_validation_is_strict() {
+        let token = "ab".repeat(32);
+        // The one shape the router child sends.
+        assert!(validate_capture_spawn_request(42199, &token, "winsta0\\default").is_ok());
+        assert!(validate_capture_spawn_request(42199, &token, "WINSTA0\\DEFAULT").is_ok());
+        // Everything else is refused before any process exists: the
+        // winlogon desktop is the service controller's own path, never a
+        // control-pipe caller's, and a weak token would let any local
+        // listener harvest the helper's event stream.
+        assert!(validate_capture_spawn_request(0, &token, "winsta0\\default").is_err());
+        assert!(validate_capture_spawn_request(42199, "short", "winsta0\\default").is_err());
+        assert!(
+            validate_capture_spawn_request(42199, &"zz".repeat(32), "winsta0\\default").is_err()
+        );
+        assert!(
+            validate_capture_spawn_request(42199, &token, "winsta0\\winlogon").is_err()
+        );
+        assert!(validate_capture_spawn_request(42199, &token, "default").is_err());
     }
 
     #[test]

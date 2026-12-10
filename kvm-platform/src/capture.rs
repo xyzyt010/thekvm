@@ -520,6 +520,49 @@ pub fn inbound_while_driving_count() -> u64 {
     win32_hooks::inbound_echo_count()
 }
 
+/// Relay setters for capture running in a SYSTEM helper process (see
+/// win32_hooks::note_external_echo): the daemon's SYSTEM-helper capture
+/// backend streams the helper's echo count, park hints and channel census
+/// home through these, so router logic (auto-yield above, homecoming
+/// resync, the minute census) reads helper truth unchanged. No-ops where
+/// capture cannot be remote.
+#[cfg(target_os = "windows")]
+pub fn note_inbound_echo(count: u64) {
+    win32_hooks::note_external_echo(count);
+}
+
+#[cfg(target_os = "windows")]
+pub fn note_backend_census(values: (u64, u64, u64, u64, u64, u64, u64)) {
+    win32_hooks::note_external_census(values);
+}
+
+#[cfg(target_os = "windows")]
+pub fn note_park_hint(point: (i32, i32)) {
+    win32_hooks::note_park_hint(point);
+}
+
+/// Whether the suppression watchdog has latched a force-release in this
+/// process. Remote capture backends poll this to mirror the in-process
+/// re-assert rule (`exclusive && !force_released`).
+#[cfg(target_os = "windows")]
+pub fn suppression_force_released() -> bool {
+    win32_hooks::force_released()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn note_inbound_echo(_count: u64) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn note_backend_census(_values: (u64, u64, u64, u64, u64, u64, u64)) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn note_park_hint(_point: (i32, i32)) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn suppression_force_released() -> bool {
+    false
+}
+
 /// Linux half of the inbound-while-driving signal (see above).
 #[cfg(target_os = "linux")]
 pub fn inbound_while_driving_count() -> u64 {
@@ -896,8 +939,27 @@ mod win32_hooks {
     /// inbound_while_driving_count): the peer cursor cannot move here
     /// until this drive yields, exactly like the X11 divert shape.
     static INBOUND_ECHO: AtomicU64 = AtomicU64::new(0);
+    /// Relayed inbound-echo count from a SYSTEM capture helper (see
+    /// note_inbound_echo): when capture runs in the helper process this
+    /// process's own hooks never see the tagged arrivals, so the helper
+    /// streams its cumulative count home and the auto-yield logic reads
+    /// the max of both.
+    static EXTERNAL_INBOUND_ECHO: AtomicU64 = AtomicU64::new(0);
+    /// Relayed backend census from a SYSTEM capture helper (same shape as
+    /// census()). `None` until the first relay arrives; installs that
+    /// capture in-process never set it and keep reading their own counters.
+    static EXTERNAL_CENSUS: std::sync::OnceLock<
+        Mutex<Option<(u64, u64, u64, u64, u64, u64, u64)>>,
+    > = std::sync::OnceLock::new();
 
     pub(super) fn census() -> (u64, u64, u64, u64, u64, u64, u64) {
+        if let Some(relayed) = EXTERNAL_CENSUS
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|slot| *slot)
+        {
+            return relayed;
+        }
         (
             HOOK_KEY.load(Ordering::Relaxed),
             HOOK_BUTTON.load(Ordering::Relaxed),
@@ -910,7 +972,42 @@ mod win32_hooks {
     }
 
     pub(super) fn inbound_echo_count() -> u64 {
-        INBOUND_ECHO.load(Ordering::Relaxed)
+        INBOUND_ECHO
+            .load(Ordering::Relaxed)
+            .max(EXTERNAL_INBOUND_ECHO.load(Ordering::Relaxed))
+    }
+
+    /// Relay setters for capture running in a SYSTEM helper process (see
+    /// EXTERNAL_INBOUND_ECHO): the daemon's helper backend calls these so
+    /// the router-side logic (auto-yield, homecoming resync, census
+    /// journal) reads helper truth exactly as it read in-process truth.
+    pub(super) fn note_external_echo(count: u64) {
+        // Cumulative from the helper: keep the high-water mark so a
+        // reordered relay can never rewind the auto-yield signal.
+        EXTERNAL_INBOUND_ECHO.fetch_max(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_external_census(values: (u64, u64, u64, u64, u64, u64, u64)) {
+        let slot = EXTERNAL_CENSUS.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(values);
+        }
+    }
+
+    pub(super) fn note_park_hint(point: (i32, i32)) {
+        LAST_PARK.store(
+            (point.0 as u32 as u64) | ((point.1 as u32 as u64) << 32),
+            Ordering::Release,
+        );
+        LAST_PARK_VALID.store(true, Ordering::Release);
+    }
+
+    /// Whether the suppression watchdog has latched a force-release here.
+    /// A remote (helper) backend polls this so the watchdog's
+    /// process-local release still disarms the helper within one poll,
+    /// exactly as the in-process capture loop re-reads the latch.
+    pub(super) fn force_released() -> bool {
+        SUPPRESSION_FORCE_RELEASE.load(Ordering::Acquire)
     }
 
     /// Serializes every read-modify-write of the suppression flags. The
@@ -4955,6 +5052,29 @@ mod win32_hooks {
                 (0, 0),
                 "origin is fixed at any scale"
             );
+        }
+
+        #[test]
+        fn relayed_helper_truth_reads_back_through_the_router_queries() {
+            use super::{note_external_census, note_external_echo, note_park_hint};
+            // Echo relay: the count is cumulative, so it only ever grows
+            // the reported signal (auto-yield baselines snapshot it).
+            note_external_echo(41);
+            assert_eq!(super::inbound_echo_count(), 41);
+            note_external_echo(7);
+            assert_eq!(
+                super::inbound_echo_count(),
+                41,
+                "a stale relay must never rewind the signal"
+            );
+            // Park hint relay lands in the same one-shot slot the
+            // guard-pixel teardown publishes in-process.
+            note_park_hint((768, 480));
+            assert_eq!(super::take_park_hint(), Some((768, 480)));
+            assert_eq!(super::take_park_hint(), None, "the hint is consumed once");
+            // Census relay replaces the (zero, in helper mode) local counters.
+            note_external_census((1, 2, 3, 4, 5, 6, 7));
+            assert_eq!(super::census(), (1, 2, 3, 4, 5, 6, 7));
         }
 
         #[test]

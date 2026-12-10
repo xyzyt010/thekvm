@@ -773,6 +773,45 @@ where
         ControlRequest::LinkLeasePing => ControlResponse::Error {
             message: "link lease ping outside an open lease".into(),
         },
+        // Spawn one SYSTEM capture helper for a supervised connect
+        // child's sender capture (see the request docs): foreground
+        // integrity (UIPI) otherwise blinds the child's own hooks
+        // whenever an elevated window is focused. spawn_helper itself
+        // is the authority — from a Session-0 SYSTEM service it creates
+        // the winlogon-token helper; from a portable user daemon it
+        // fails fast and the caller falls back to in-process capture.
+        // Blocking process creation rides spawn_blocking so the
+        // control loop never parks on it.
+        ControlRequest::SpawnCaptureHelper {
+            port,
+            token,
+            desktop,
+        } => {
+            #[cfg(target_os = "windows")]
+            {
+                match tokio::task::spawn_blocking(move || {
+                    crate::windows_helper::spawn_capture_helper_on_behalf(port, &token, &desktop)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                {
+                    Ok(Ok(())) => ControlResponse::Applied {
+                        restart_required: false,
+                    },
+                    Ok(Err(message)) => ControlResponse::Error { message },
+                    Err(join_error) => ControlResponse::Error {
+                        message: format!("capture helper spawn task failed: {join_error}"),
+                    },
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (port, token, desktop);
+                ControlResponse::Error {
+                    message: "SYSTEM capture helpers are Windows-only".into(),
+                }
+            }
+        }
         ControlRequest::PresencePing => ControlResponse::Error {
             message: "presence ping outside an open presence lease".into(),
         },

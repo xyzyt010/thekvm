@@ -9053,6 +9053,57 @@ async fn drain_peer_responses(
     let _ = signal.send(RemoteSignal::Closed);
 }
 
+/// Sender capture factory: on Windows, capture in a SYSTEM helper when
+/// the service can spawn one (see windows_helper::create_system_capture_backend
+/// — foreground integrity/UIPI otherwise blinds medium-IL hooks whenever
+/// an elevated window is focused), falling back to the in-process hook
+/// backend when no service owns the machine (portable installs) or the
+/// spawn failed recently. `THEKVM_SYSTEM_CAPTURE=0` forces in-process
+/// capture (the pre-fix behavior) for A/B diagnosis and rollback.
+fn create_sender_capture(
+    prefer_wayland: bool,
+    exclusive: bool,
+) -> Result<Box<dyn kvm_platform::capture::CaptureBackend>> {
+    #[cfg(target_os = "windows")]
+    {
+        static LAST_HELPER_FAILURE: std::sync::OnceLock<
+            std::sync::Mutex<Option<std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        let disabled = std::env::var("THEKVM_SYSTEM_CAPTURE").as_deref() == Ok("0");
+        let recently_failed = LAST_HELPER_FAILURE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60));
+        if !disabled && !recently_failed {
+            match crate::windows_helper::create_system_capture_backend() {
+                Ok(backend) => {
+                    tracing::info!(
+                        "sender capture via SYSTEM helper (foreground-integrity proof)"
+                    );
+                    return Ok(backend);
+                }
+                Err(error) => {
+                    if let Some(slot) = LAST_HELPER_FAILURE.get() {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(std::time::Instant::now());
+                        }
+                    }
+                    tracing::debug!(
+                        %error,
+                        "SYSTEM capture helper unavailable; using in-process capture"
+                    );
+                }
+            }
+        }
+    }
+    match kvm_platform::capture::create_capture(prefer_wayland, exclusive) {
+        Ok(backend) => Ok(backend),
+        Err(error) => Err(anyhow::Error::from(error)),
+    }
+}
+
 fn start_capture(
     exclusive: bool,
     prefer_wayland: bool,
@@ -9061,7 +9112,7 @@ fn start_capture(
     tokio::sync::mpsc::Receiver<CapturedEvent>,
     CaptureGuard,
 )> {
-    let mut capture = kvm_platform::capture::create_capture(prefer_wayland, exclusive)?;
+    let mut capture = create_sender_capture(prefer_wayland, exclusive)?;
     capture
         .set_exclusive(exclusive)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -9106,7 +9157,7 @@ fn start_capture(
                 watchdog_release_if_task_wedged(&mut backend, &thread_exclusive);
                 let Some(active) = backend.as_mut() else {
                     std::thread::sleep(std::time::Duration::from_millis(500));
-                    match kvm_platform::capture::create_capture(prefer_wayland, false) {
+                    match create_sender_capture(prefer_wayland, false) {
                         Ok(rebuilt) => {
                             backend = Some(rebuilt);
                             continue;

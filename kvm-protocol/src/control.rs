@@ -180,6 +180,30 @@ pub enum ControlRequest {
     /// frozen VM), and the daemon ends the link exactly as if the
     /// process had died.
     LinkLeasePing,
+    /// Ask the daemon to spawn ONE SYSTEM-integrity capture helper
+    /// (`--capture-helper`) on the interactive Default desktop, dialing
+    /// back to `127.0.0.1:port` and authenticating with `token`. The reply
+    /// is `Applied` once the process exists; the caller then awaits the
+    /// helper's loopback connection itself.
+    ///
+    /// Why: Windows UIPI stops a medium-integrity process's low-level
+    /// hooks and RawInput sink from receiving input while a HIGHER
+    /// integrity window (an elevated terminal, Task Manager) is
+    /// foreground — edge crossings silently die until a medium window is
+    /// focused. A SYSTEM helper observes every desktop window regardless
+    /// of foreground integrity, so the supervised `connect` child asks
+    /// the service (the only process that may duplicate the winlogon
+    /// token) to spawn one and streams its events home. Local pipe only:
+    /// callers already hold full local trust (see `ExportIdentity`), and
+    /// the helper authenticates back with the caller-minted token, so
+    /// the pipe gains no new boundary. A daemon that cannot spawn (a
+    /// portable user-session daemon without SYSTEM) replies `Error` and
+    /// the caller falls back to in-process capture.
+    SpawnCaptureHelper {
+        port: u16,
+        token: String,
+        desktop: String,
+    },
     /// Hold a daemon-side lease on the desktop app itself for this
     /// process's lifetime, kept alive with [`ControlRequest::PresencePing`].
     /// While the lease is fresh this machine advertises itself on the
