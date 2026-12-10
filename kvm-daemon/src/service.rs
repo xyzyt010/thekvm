@@ -5993,8 +5993,15 @@ fn resync_home_to_truth(router: &mut EdgeRouter) {
     // pre-warp) instead of adopting the park as the home position.
     if let Some((park_x, park_y)) = kvm_platform::capture::take_park_hint() {
         if let Ok(Some((x, y))) = kvm_platform::capture::current_cursor_position() {
-            let at_park = (i64::from(x) - i64::from(park_x)).abs() <= 2
-                && (i64::from(y) - i64::from(park_y)).abs() <= 2;
+            // Tolerance, not a pixel match: the raw/slow sampler arms warp
+            // the cursor home asynchronously, so at the return instant it
+            // can sit a few px off the exact park. Any position this
+            // close to the park is park residue — local input was
+            // suppressed for the whole drive, so no genuine user intent
+            // can live there — and adopting it would rest the cursor at
+            // screen centre instead of the router's landing edge.
+            let at_park = (i64::from(x) - i64::from(park_x)).abs() <= 16
+                && (i64::from(y) - i64::from(park_y)).abs() <= 16;
             if at_park {
                 let (landing_x, landing_y) = router.cursor_position();
                 let _ = kvm_platform::capture::warp_cursor(landing_x, landing_y);

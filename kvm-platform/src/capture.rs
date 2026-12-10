@@ -699,9 +699,9 @@ mod win32_hooks {
         RIM_TYPEHID, RIM_TYPEMOUSE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, LoadCursorW,
-        PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
+        CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+        LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
         SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
         IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
@@ -782,6 +782,51 @@ mod win32_hooks {
             return cursor;
         }
         windows::Win32::UI::WindowsAndMessaging::HCURSOR::default()
+    }
+
+    /// Cached fully-transparent cursor handle (see driving_cursor).
+    static INVISIBLE_CURSOR: AtomicIsize = AtomicIsize::new(0);
+
+    /// The cursor forced while driving: fully transparent. The parked
+    /// local cursor is a sampling anchor glued to screen centre — it is
+    /// not a position the user is pointing at, and showing an arrow
+    /// there reads as "my cursor is stuck in the middle" for the whole
+    /// drive (Deskflow hides its server cursor the same way; the peer's
+    /// cursor is the only visible one). A SetCursor shape (not a
+    /// ShowCursor counter change) restores itself the moment forcing
+    /// stops — releasing suppression ends the forcing and the shield
+    /// window dies, so the landing edge shape returns with no balance
+    /// to keep. 16x16 monochrome pair: AND plane all-ones (screen bits
+    /// pass through), XOR plane all-zero. Falls back to the arrow on
+    /// any creation failure — visible beats nothing.
+    fn driving_cursor() -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
+        let cached = INVISIBLE_CURSOR.load(Ordering::Relaxed);
+        if cached != 0 {
+            return windows::Win32::UI::WindowsAndMessaging::HCURSOR(
+                cached as *mut std::ffi::c_void,
+            );
+        }
+        // Rows are padded to 16-bit boundaries: 16 wide = 2 bytes/row.
+        let and_mask = [0xFFu8; 32];
+        let xor_mask = [0u8; 32];
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .map(|module| HINSTANCE(module.0))
+            .unwrap_or_default();
+        if let Ok(cursor) = unsafe {
+            CreateCursor(
+                instance,
+                0,
+                0,
+                16,
+                16,
+                and_mask.as_ptr().cast(),
+                xor_mask.as_ptr().cast(),
+            )
+        } {
+            INVISIBLE_CURSOR.store(cursor.0 as isize, Ordering::Relaxed);
+            return cursor;
+        }
+        arrow_cursor()
     }
     /// Cursor park point the guard pixel (and the cursor glue below) hold
     /// while driving: packed x/i32-low + y/i32-high. Written when the
@@ -951,6 +996,10 @@ mod win32_hooks {
     static EXTERNAL_CENSUS: std::sync::OnceLock<
         Mutex<Option<(u64, u64, u64, u64, u64, u64, u64)>>,
     > = std::sync::OnceLock::new();
+    /// Set once any relay arrives: capture is remote (SYSTEM helper), so
+    /// this process intentionally has no hook thread and the
+    /// suppression-toggle warnings must not fire for its absence.
+    static REMOTE_CAPTURE: AtomicBool = AtomicBool::new(false);
 
     pub(super) fn census() -> (u64, u64, u64, u64, u64, u64, u64) {
         if let Some(relayed) = EXTERNAL_CENSUS
@@ -982,12 +1031,14 @@ mod win32_hooks {
     /// the router-side logic (auto-yield, homecoming resync, census
     /// journal) reads helper truth exactly as it read in-process truth.
     pub(super) fn note_external_echo(count: u64) {
+        REMOTE_CAPTURE.store(true, Ordering::Relaxed);
         // Cumulative from the helper: keep the high-water mark so a
         // reordered relay can never rewind the auto-yield signal.
         EXTERNAL_INBOUND_ECHO.fetch_max(count, Ordering::Relaxed);
     }
 
     pub(super) fn note_external_census(values: (u64, u64, u64, u64, u64, u64, u64)) {
+        REMOTE_CAPTURE.store(true, Ordering::Relaxed);
         let slot = EXTERNAL_CENSUS.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
             *guard = Some(values);
@@ -1064,12 +1115,15 @@ mod win32_hooks {
                     );
                 }
             }
-        } else if exclusive {
+        } else if exclusive && !REMOTE_CAPTURE.load(Ordering::Relaxed) {
             // The hook thread owns the RawInput window and the guard pixel;
             // without it a drive would forward scroll while local delivery is
             // untouched (dual scroll). Startup force-applies the live flag
             // once the thread is up (see hook_thread init), so this is only
             // reachable if the thread died under a live drive: say so.
+            // Remote (SYSTEM-helper) capture has no hook thread HERE by
+            // design — the helper owns suppression — so relayed truth
+            // (REMOTE_CAPTURE) silences this verdict.
             tracing::warn!(
                 "suppression toggle skipped: hook thread not running; local scroll may apply while driving"
             );
@@ -1450,15 +1504,16 @@ mod win32_hooks {
             // Same tag rule as the keyboard hook: skip our own echo, keep
             // everything else including vendor-synthesized scroll.
             if info.dwExtraInfo != crate::ECHO_TAG {
-                // The 1x1 park window only answers WM_SETCURSOR while the
-                // pointer sits on that pixel. Anywhere else a busy app's
-                // hourglass shows through the drive. Force an arrow for
-                // every local event we swallow.
+                // The shield window under the parked cursor answers
+                // WM_SETCURSOR for the whole drive. Force the transparent
+                // driving cursor (see driving_cursor) for every local
+                // event we swallow: no centre-parked arrow staring at the
+                // user, and no busy app's hourglass showing through.
                 if BLOCK_LOCAL.load(Ordering::Acquire) {
-                    let arrow = arrow_cursor();
-                    if !arrow.0.is_null() {
+                    let cursor = driving_cursor();
+                    if !cursor.0.is_null() {
                         unsafe {
-                            SetCursor(arrow);
+                            SetCursor(cursor);
                         }
                     }
                 }
@@ -1809,17 +1864,17 @@ mod win32_hooks {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
-            // Deterministic cursor while driving: this pixel sits exactly
-            // under the parked cursor, so the OS asks IT for the cursor
-            // shape. The class registers no cursor, so DefWindowProc would
-            // leave whatever was showing — a frozen hourglass from a busy
-            // app under the park point reads as our glitch for the whole
-            // drive. Answer arrow ourselves; handled means TRUE.
+            // Deterministic cursor while driving: this shield sits under
+            // the parked cursor, so the OS asks IT for the cursor shape.
+            // Answer transparent (see driving_cursor): the parked centre
+            // must not show as a stuck arrow mid-drive, and a frozen
+            // hourglass from a busy app under the park must not show
+            // either. Handled means TRUE.
             if message == WM_SETCURSOR {
-                let arrow = arrow_cursor();
-                if !arrow.0.is_null() {
+                let cursor = driving_cursor();
+                if !cursor.0.is_null() {
                     unsafe {
-                        SetCursor(arrow);
+                        SetCursor(cursor);
                     }
                 }
                 return LRESULT(1);
@@ -1920,7 +1975,7 @@ mod win32_hooks {
             let _ = RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(guard_proc),
                 hInstance: instance,
-                hCursor: arrow_cursor(),
+                hCursor: driving_cursor(),
                 lpszClassName: PCWSTR(GUARD_CLASS.as_ptr()),
                 ..Default::default()
             });
@@ -5075,6 +5130,19 @@ mod win32_hooks {
             // Census relay replaces the (zero, in helper mode) local counters.
             note_external_census((1, 2, 3, 4, 5, 6, 7));
             assert_eq!(super::census(), (1, 2, 3, 4, 5, 6, 7));
+        }
+
+        #[test]
+        fn driving_cursor_is_created_once_and_cached() {
+            use super::driving_cursor;
+            let first = driving_cursor();
+            if first.0.is_null() {
+                // No window station (headless CI): nothing to prove here.
+                return;
+            }
+            // Same handle on every call: the transparent cursor is
+            // created once per process and reused for every drive.
+            assert_eq!(driving_cursor().0, first.0);
         }
 
         #[test]
