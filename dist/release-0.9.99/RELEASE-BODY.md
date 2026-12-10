@@ -2,6 +2,14 @@
 
 One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four assets: one Windows zip, one Linux tarball, one `.deb`, and the Android controller `.apk`.
 
+## December 10, 2026 update (current assets below)
+
+- **Precise Deskflow-style motion**: sender sampling now uses the OS-accelerated hook point in the daemon's logical pixel space (the physical/logical DPI mix previously added a constant drift that fired instant returns). Centre-park sampling with pre-warp discard and bogus-zone guard; receiver places the tracked cursor absolutely, so acceleration never desyncs visible and routed cursors.
+- **Elevated foregrounds no longer blind crossings**: Windows sender capture runs in a SYSTEM helper, so edge crossings work while an elevated terminal (or any high-integrity window) is focused — no need to foreground TheKVM. `THEKVM_SYSTEM_CAPTURE=0` restores in-process capture.
+- **Startup & lock screen**: the pre-login service controller yields within a second of login (even before the UI lease lands) instead of holding the machine until the peer disconnects. Native input reclaims the machine from a peer drive at the desktop and at the lock screen (soft session end, link kept) — BothWays no longer ignores the native user.
+- **Cursor rest**: the sender's parked centre cursor is hidden while driving (Deskflow parity); on return it rests at its landing edge — never adopted centre. Peer entry still lands at the respective edge.
+- **GUI**: one cursor light everywhere (green on the computer holding the cursor, static grey elsewhere); true light theme (grey-white, black text, green highlights) and `#1c1c1c` dark theme.
+
 ## Downloads
 - **Windows** — `TheKVM-Windows-x86_64.zip` (`kvm-ui.exe`, `kvm-daemon.exe`, service install script).
 - **Linux** — `TheKVM-Linux-x86_64.tar.gz` (binaries + installer + systemd units), or `thekvm_0.9.99_amd64.deb` for Mint/Ubuntu.
@@ -19,9 +27,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `bd3312bf323f73ccf150e5fd7e3119d71e3fe91c0a01ce4b586027900b4ed822` |
-| TheKVM-Linux-x86_64.tar.gz | `c780ef259e1c954b56eed81aa2bc4494ed2f927376a2298f4bdd3df9428aa4ee` |
-| thekvm_0.9.99_amd64.deb | `045ee92ac38fd21e45e58680d6959a394e00cab368204373847c9773b37036ea` |
+| TheKVM-Windows-x86_64.zip | `64bf3b28cab6f75fbb88794fc16716eda5ccd164e8138761334a6801b717bf50` |
+| TheKVM-Linux-x86_64.tar.gz | `7775bf4a162d73458f6d0d88b21ae9d47bb1361f9b1886f7e87b7043500faefe` |
+| thekvm_0.9.99_amd64.deb | `881a1c0526ce94191edfdb45e78dc9645d4ac0ba9e45e3c1ba2899bafe5b88cf` |
 | TheKVM-Android-Material3.apk | `11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899` |
 
 ## Notes
