@@ -78,6 +78,33 @@ type LinkRegistry =
 static INBOUND_LINKS: std::sync::OnceLock<LinkRegistry> = std::sync::OnceLock::new();
 static LINK_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// True while the Windows service controller's capture stream is live
+/// (it owns the SYSTEM capture helpers then). The lock-screen inbound
+/// native-reclaim arm consults this to stand down instead of spawning a
+/// second, duplicate capture proxy: one capture owner at a time.
+#[cfg(target_os = "windows")]
+static SERVICE_CONTROLLER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn service_controller_active() -> bool {
+    SERVICE_CONTROLLER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Passive native-capture proxy type for the lock-screen reclaim arm:
+/// the SYSTEM capture bridge on Windows; nothing elsewhere (the reclaim
+/// arm's future parks forever there, exactly like an absent proxy).
+#[cfg(target_os = "windows")]
+type NativeCaptureProxy = crate::windows_helper::ServiceCaptureProxy;
+#[cfg(not(target_os = "windows"))]
+type NativeCaptureProxy = ();
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+type NativeCaptureEvent = crate::windows_helper::ServiceCaptureEvent;
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+type NativeCaptureEvent = ();
+
 /// Bumped whenever a running daemon publishes a new configuration through
 /// the local control plane. Input episodes compare this cheap atomic on
 /// their hot path and only touch the shared config lock when it moved, so
@@ -1327,6 +1354,42 @@ fn spawn_link_lease(fingerprint_hex: String, address: String, link_id: Option<u6
     });
 }
 
+/// Soft-drop one peer's inbound session in the daemon (native reclaim,
+/// see NativeReclaim): a bounded control round trip on a short-lived
+/// task. Failure is logged, never fatal — the reclaim simply does not
+/// take effect and the next sustained native input retries (cooldown
+/// permitting). The link itself is untouched (see
+/// ControlRequest::DropInboundSession).
+fn request_drop_inbound_session(fingerprint_hex: String) {
+    use kvm_protocol::control::{read_response, write_request, ControlRequest, ControlResponse};
+    tokio::spawn(async move {
+        let peer = fingerprint_hex.clone();
+        let result: Result<()> = async {
+            let mut stream = open_daemon_control_stream().await?;
+            write_request(
+                &mut stream,
+                &ControlRequest::DropInboundSession { fingerprint_hex },
+            )
+            .await?;
+            match tokio::time::timeout(Duration::from_secs(2), read_response(&mut stream)).await {
+                Ok(Ok(Some(ControlResponse::Applied { .. }))) => Ok(()),
+                Ok(Ok(other)) => anyhow::bail!("daemon answered {other:?}"),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => anyhow::bail!("drop-inbound-session reply timed out"),
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                tracing::info!(peer = %peer, "native reclaim: daemon ended the peer inbound session");
+            }
+            Err(error) => {
+                tracing::debug!(peer = %peer, %error, "native reclaim drop request failed");
+            }
+        }
+    });
+}
+
 /// Presence janitor: tracks when the desktop app presence transitions
 /// without banning or dropping links (so lockscreen/reboot/relaunch keep
 /// links alive).
@@ -1882,6 +1945,18 @@ pub(crate) fn screen_locked() -> bool {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) fn interactive_session_active() -> bool {
     false
+}
+
+/// Whether the pre-login/lock-screen service controller must yield the
+/// machine to its native user RIGHT NOW: the desktop app is present, or
+/// a user is logged in and the screen is unlocked. The controller's
+/// 1-second session check, its redial gate and the outer spawn gate all
+/// read this one predicate — before it existed, the session check only
+/// watched `ui_present()`, so a login whose UI presence lease lagged
+/// (slow autostart, killed app) left the controller exclusively
+/// capturing and forwarding to the peer until the peer disconnected.
+pub(crate) fn prelogin_must_yield() -> bool {
+    ui_present() || (interactive_session_active() && !screen_locked())
 }
 
 /// What the Linux pre-login auto-connect loop should do with its supervised
@@ -3439,9 +3514,11 @@ async fn run_windows_service_controller(
 
         let mut address = address.clone();
         loop {
-            if ui_present() {
-                // Yield to the logged-in desktop UI's topology child and drop
-                // `ServiceCaptureProxy` so no duplicate low-level hooks remain.
+            if prelogin_must_yield() {
+                // Yield to the logged-in desktop (its topology child owns
+                // capture; at a bare login with no app yet, local input is
+                // simply free) and drop `ServiceCaptureProxy` so no
+                // duplicate low-level hooks remain.
                 let _ = capture.set_exclusive(false);
                 return Ok(());
             }
@@ -3537,6 +3614,7 @@ async fn run_windows_service_capture_stream(
     reverse_scroll: bool,
     revoked_peers: tokio::sync::broadcast::Sender<String>,
 ) -> Result<()> {
+    SERVICE_CONTROLLER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     let (remote_closed_tx, mut remote_closed_rx) = tokio::sync::oneshot::channel();
     let response_drain = tokio::spawn(async move {
         let mut recv = recv;
@@ -3673,6 +3751,13 @@ async fn run_windows_service_capture_stream(
                         break Err(error);
                     }
                 }
+                Some(crate::windows_helper::ServiceCaptureEvent::EchoCount(count)) => {
+                    // Relayed peer-echo growth: fold it into this
+                    // process's platform counter so the shared
+                    // inbound-while-driving signal stays truthful for
+                    // every consumer here (auto-yield probes, reclaim).
+                    kvm_platform::capture::note_inbound_echo(count);
+                }
                 Some(crate::windows_helper::ServiceCaptureEvent::HelpersClosed) | None => {
                     break Err(anyhow::anyhow!("capture helpers closed"));
                 }
@@ -3694,7 +3779,7 @@ async fn run_windows_service_capture_stream(
                 }
             }
             _ = session_check.tick() => {
-                if ui_present() {
+                if prelogin_must_yield() {
                     break Ok(());
                 }
                 if capture.session_changed() {
@@ -3718,6 +3803,7 @@ async fn run_windows_service_capture_stream(
         }
     };
 
+    SERVICE_CONTROLLER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = write_frame(&mut send, &WireMessage::ReleaseAll).await;
     let _ = send.finish();
     response_drain.abort();
@@ -4194,6 +4280,13 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     // divert/echo count when the current drive started. Growth while a
     // drive is active is the peer driving us back — auto-yield fires.
     let mut divert_baseline = 0u64;
+    // Native-presence reclaim state (see NativeReclaim): seeded at the
+    // live echo count so a peer drive from before this loop started can
+    // never be claimed as fresh growth.
+    let mut native_reclaim = NativeReclaim {
+        seen_echo: kvm_platform::capture::inbound_while_driving_count(),
+        ..NativeReclaim::default()
+    };
     // Per-probe watermark for the same counters: the probe ticks compare
     // the growth SINCE THE LAST TICK (a rate), while the per-event path
     // above compares growth since the drive started (it cannot see a rate
@@ -4923,6 +5016,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     last_peer_progress: &mut last_peer_progress,
                     unacked_pings: &mut unacked_pings,
                     divert_baseline: &mut divert_baseline,
+                    native_reclaim: &mut native_reclaim,
                     inbound_baselines_fresh: &mut inbound_baselines_fresh,
                     last_yield: &mut last_yield,
                     last_outbound_input: &mut last_outbound_input,
@@ -5081,6 +5175,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     last_peer_progress: &mut last_peer_progress,
                     unacked_pings: &mut unacked_pings,
                     divert_baseline: &mut divert_baseline,
+                    native_reclaim: &mut native_reclaim,
                     inbound_baselines_fresh: &mut inbound_baselines_fresh,
                     last_yield: &mut last_yield,
                     last_outbound_input: &mut last_outbound_input,
@@ -6703,6 +6798,10 @@ struct TopologyEventContext<'a> {
     /// drive started. Growth while `active` means the peer is driving
     /// us back right now — yield instead of diverting them forever.
     divert_baseline: &'a mut u64,
+    /// Native-presence reclaim state (see NativeReclaim): while NOBODY
+    /// is driven outbound, sustained native input during fresh peer
+    /// echo growth ends the peer's inbound drive softly.
+    native_reclaim: &'a mut NativeReclaim,
     /// Freshness flag for the loop-local inbound input-activity
     /// baselines (see inbound_inputs_growth): cleared on every handoff
     /// so the first probe of the new drive records instead of firing.
@@ -6927,6 +7026,84 @@ fn divert_burst_fires(delta: u64, open_for: Duration) -> bool {
 /// and is absorbed, never mistaken for "the peer is driving us back".
 const DIVERT_SETTLE: Duration = Duration::from_millis(600);
 
+/// Native-presence reclaim (BothWays fairness): while a peer drives THIS
+/// machine, the human physically here must be able to take the cursor
+/// back — absolute placement otherwise snaps every native move back to
+/// the peer's tracked point and the native machine reads as ignored.
+/// The signal that the peer is actively driving is growth of the
+/// inbound-echo counter (peer-injected arrivals observed by our hooks);
+/// the trigger is sustained native motion (or any native key/button
+/// press) while that growth is present. Firing ends only the peer's
+/// inbound session (soft drop — link and trust survive, the peer may
+/// re-drive on its next push once the native hand rests).
+///
+/// State machine per native event:
+/// - echo unchanged since the last reset: peer quiet — forget any
+///   partial accumulation and re-baseline;
+/// - echo grew: accumulate this event's motion; fire on a press or on
+///   >=96px accumulated with growth >=3, then re-baseline + cooldown so
+///   one reclaim cannot spam the control pipe and a settling tail of
+///   the ended drive cannot re-fire instantly.
+#[derive(Debug, Default)]
+struct NativeReclaim {
+    seen_echo: u64,
+    accum_px: i64,
+    last_fire: Option<std::time::Instant>,
+}
+
+const NATIVE_RECLAIM_MIN_ECHO_GROWTH: u64 = 3;
+const NATIVE_RECLAIM_MOTION_PX: i64 = 96;
+const NATIVE_RECLAIM_COOLDOWN: Duration = Duration::from_secs(5);
+
+impl NativeReclaim {
+    fn on_native_event(
+        &mut self,
+        event: &InputEvent,
+        echo_now: u64,
+        now: std::time::Instant,
+    ) -> bool {
+        if echo_now <= self.seen_echo {
+            self.accum_px = 0;
+            self.seen_echo = echo_now;
+            return false;
+        }
+        let growth = echo_now - self.seen_echo;
+        let press = matches!(
+            event,
+            InputEvent::Key(k) if k.pressed
+        ) || matches!(
+            event,
+            InputEvent::MouseButton { pressed: true, .. }
+        );
+        if let InputEvent::MouseMove { dx, dy } = event {
+            self.accum_px = self
+                .accum_px
+                .saturating_add(i64::from(dx.abs()))
+                .saturating_add(i64::from(dy.abs()));
+        }
+        let cooled = self
+            .last_fire
+            .is_none_or(|at| now.duration_since(at) >= NATIVE_RECLAIM_COOLDOWN);
+        if growth >= NATIVE_RECLAIM_MIN_ECHO_GROWTH
+            && cooled
+            && (press || self.accum_px >= NATIVE_RECLAIM_MOTION_PX)
+        {
+            self.seen_echo = echo_now;
+            self.accum_px = 0;
+            self.last_fire = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// Forget any partial accumulation and re-baseline to `echo_now`
+    /// (peer went idle/idle-parked: stale growth must never fire later).
+    fn reset(&mut self, echo_now: u64) {
+        self.seen_echo = echo_now;
+        self.accum_px = 0;
+    }
+}
+
 /// Whether a peer's "I took the cursor" claim is evidence of a takeover
 /// happening NOW (see snapshot_inbound_inputs, PEER_DRIVE_FRESH_MS).
 ///
@@ -6980,6 +7157,7 @@ async fn handle_topology_event(
         last_peer_progress,
         unacked_pings,
         divert_baseline,
+        native_reclaim,
         inbound_baselines_fresh,
         last_yield,
         last_outbound_input,
@@ -7313,6 +7491,28 @@ async fn handle_topology_event(
             )
             .await;
             return Ok(());
+        }
+    }
+    // Native-presence reclaim (see NativeReclaim): while nobody is driven
+    // outbound, fresh peer echo growth plus sustained native input (or
+    // any native press) means the peer is driving THIS machine and the
+    // human here wants it back. End only the peer's inbound session
+    // (soft drop): the link survives and the peer may re-drive on its
+    // next push once this hand rests. Fire-and-forget so a slow control
+    // round trip never stalls routing.
+    if active.is_none()
+        && router.active_remote().is_none()
+        && router.current_screen() == router.local_screen()
+    {
+        let echo_now = kvm_platform::capture::inbound_while_driving_count();
+        if native_reclaim.on_native_event(&captured.event, echo_now, std::time::Instant::now()) {
+            if let Some(link) = link {
+                tracing::info!(
+                    peer = %link.fingerprint,
+                    "native input reclaim: ending peer inbound drive (link kept)"
+                );
+                request_drop_inbound_session(link.fingerprint.clone());
+            }
         }
     }
     let cursor_before = router.cursor_position();
@@ -11992,7 +12192,7 @@ pub async fn run() -> Result<()> {
                 // service controller must drive in BOTH directions there,
                 // exactly as it does at a fresh greeter. Only an actively
                 // used desktop (or a live UI) suppresses it.
-                if ui_present() || (interactive_session_active() && !screen_locked()) {
+                if prelogin_must_yield() {
                     tokio::select! {
                         _ = shutdown_notifier().notified() => return,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -13270,6 +13470,39 @@ async fn handle_connection(
             // the headless service carries no $DISPLAY of its own and
             // the sidecar is per-boot truth, not per-event work.
             let recv_display = receiver_display();
+            // Lock-screen native reclaim (see NativeReclaim): when this
+            // session may drive a locked console and nobody logged-in owns
+            // capture (no UI child, no service-controller stream), arm a
+            // PASSIVE capture proxy so native input at the lock screen can
+            // reclaim the machine from this inbound drive. Passive means
+            // exclusive stays false: native events still land locally,
+            // the proxy only observes. One capture owner at a time — the
+            // arm stands down the moment the controller or a UI child
+            // takes over (see the arm below).
+            let mut native_proxy: Option<NativeCaptureProxy> = None;
+            let mut native_reclaim = NativeReclaim::default();
+            #[cfg(target_os = "windows")]
+            if lock_screen_enabled && !ui_present() && !service_controller_active() {
+                match tokio::task::spawn_blocking(|| {
+                    crate::windows_helper::ServiceCaptureProxy::create(true)
+                })
+                .await
+                {
+                    Ok(Ok(proxy)) => {
+                        tracing::info!(
+                            peer = %peer_fingerprint,
+                            "lock-screen native reclaim armed"
+                        );
+                        native_proxy = Some(proxy);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "lock-screen native reclaim proxy unavailable; session proceeds without it");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "lock-screen native reclaim proxy task failed; session proceeds without it");
+                    }
+                }
+            }
             let mut clipboard_revision = 0u64;
             let mut remote_clipboard_revision = 0u64;
             let mut local_offers = subscribe_local_clipboard_offers();
@@ -14028,6 +14261,68 @@ async fn handle_connection(
                         {
                             end_reason = "peer requested the session end";
                             break Ok(());
+                        }
+                    }
+                    // Lock-screen native reclaim (see NativeReclaim): a
+                    // passive capture proxy observes the native human at
+                    // this (locked) machine. Fresh peer-echo growth plus
+                    // sustained native motion/press ends THIS inbound
+                    // session softly — the peer's router restores local
+                    // there, the link and trust survive, and the peer may
+                    // re-drive on its next push. Absent negotiation the
+                    // arm parks forever, like the UDP arm above.
+                    native_event = async {
+                        #[cfg(target_os = "windows")]
+                        {
+                            match native_proxy.as_mut() {
+                                Some(proxy) => proxy.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = &native_proxy;
+                            std::future::pending::<Option<NativeCaptureEvent>>().await
+                        }
+                    } => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            match native_event {
+                                Some(crate::windows_helper::ServiceCaptureEvent::EchoCount(
+                                    count,
+                                )) => {
+                                    kvm_platform::capture::note_inbound_echo(count);
+                                }
+                                Some(crate::windows_helper::ServiceCaptureEvent::Input(event)) => {
+                                    if service_controller_active() || ui_present() {
+                                        // Another capture owner took over
+                                        // (controller stream or logged-in UI
+                                        // child): stand down quietly; their
+                                        // arbitration owns reclaim now.
+                                        native_proxy = None;
+                                    } else if remote_idle {
+                                        native_reclaim.reset(
+                                            kvm_platform::capture::inbound_while_driving_count(),
+                                        );
+                                    } else if native_reclaim.on_native_event(
+                                        &event,
+                                        kvm_platform::capture::inbound_while_driving_count(),
+                                        Instant::now(),
+                                    ) {
+                                        end_reason = "native input reclaim at lock screen";
+                                        break Ok(());
+                                    }
+                                }
+                                Some(crate::windows_helper::ServiceCaptureEvent::HelpersClosed)
+                                | None => {
+                                    native_proxy = None;
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = &mut native_reclaim;
+                            let _ = native_event;
                         }
                     }
                     change = receive_clipboard(
@@ -18097,6 +18392,43 @@ mod tests {
         assert!(divert_burst_fires(200, Duration::from_secs(30)));
         // A quiet drive stays quiet forever.
         assert!(!divert_burst_fires(0, Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn native_reclaim_fires_only_on_fresh_peer_growth_plus_native_insistence() {
+        let t0 = std::time::Instant::now();
+        let mv = |dx: i32| InputEvent::MouseMove { dx, dy: 0 };
+        let press = InputEvent::Key(kvm_core::KeyEvent {
+            usage: 0x04,
+            pressed: true,
+            repeat: false,
+        });
+        let mut reclaim = NativeReclaim::default();
+        // Peer quiet (echo never grew): any amount of native motion is
+        // ordinary local use and never fires.
+        assert!(!reclaim.on_native_event(&mv(-500), 0, t0));
+        assert!(!reclaim.on_native_event(&press, 0, t0));
+        // Peer driving (echo grew by 2): below the growth floor, neither
+        // a press nor motion fires — one stray echo tail must not end a
+        // drive. The motion still banks toward the px budget.
+        assert!(!reclaim.on_native_event(&press, 2, t0));
+        assert!(!reclaim.on_native_event(&mv(-10), 2, t0));
+        // Growth reaches the floor: sustained motion crosses the px
+        // budget (10 + 30 + 30 + 40 >= 96) and fires exactly once.
+        assert!(!reclaim.on_native_event(&mv(-30), 5, t0));
+        assert!(!reclaim.on_native_event(&mv(-30), 5, t0));
+        assert!(reclaim.on_native_event(&mv(-40), 5, t0));
+        // Re-baselined + cooldown: the same growth cannot re-fire, and a
+        // press inside the cooldown is absorbed too.
+        assert!(!reclaim.on_native_event(&mv(-500), 9, t0));
+        assert!(!reclaim.on_native_event(&press, 9, t0));
+        // After the cooldown, a fresh press under fresh growth fires.
+        let t1 = t0 + NATIVE_RECLAIM_COOLDOWN + Duration::from_secs(1);
+        assert!(reclaim.on_native_event(&press, 12, t1));
+        // Peer goes quiet: accumulation forgotten, baseline follows.
+        assert!(!reclaim.on_native_event(&mv(-500), 12, t1));
+        reclaim.reset(20);
+        assert!(!reclaim.on_native_event(&mv(-500), 20, t1));
     }
 
     #[test]

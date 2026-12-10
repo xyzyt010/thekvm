@@ -88,6 +88,20 @@ pub enum ControlRequest {
     DropSession {
         fingerprint_hex: String,
     },
+    /// SOFT station reclaim: ask the daemon to end ONE live inbound
+    /// input session from this peer (the dialer's side sees its episode
+    /// close and restores local control) WITHOUT banning the epoch,
+    /// revoking approvals, pausing controllers or otherwise ending the
+    /// link — the peer may drive again on its next edge push. Sent by a
+    /// supervised `connect` child when the native human at this machine
+    /// takes back the cursor from a peer drive (see NativeReclaim):
+    /// presence wins, presence at the foreign machine does not end the
+    /// link. `DropSession` remains the deliberate full Disconnect.
+    /// Local control-socket callers only. The reply is `Applied` when a
+    /// session was signaled, `Error` when none is live.
+    DropInboundSession {
+        fingerprint_hex: String,
+    },
     /// Ban one administrative link epoch: afterwards this daemon rejects
     /// every session carrying that `link_id` (see `Hello`), so a stale
     /// redial can never resurrect a link the local user ended. Trust is

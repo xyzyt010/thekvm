@@ -696,6 +696,11 @@ pub struct ServiceCaptureProxy {
 
 pub enum ServiceCaptureEvent {
     Input(InputEvent),
+    /// Cumulative peer-echo count relayed by the capture helpers (see
+    /// HelperMessage::EchoCount): the inbound-while-driving signal for
+    /// consumers in THIS process, whose own hooks never see the tagged
+    /// arrivals the helpers count.
+    EchoCount(u64),
     HelpersClosed,
 }
 
@@ -763,15 +768,29 @@ impl ServiceCaptureProxy {
                             }
                             match read_ipc_frame_optional(&mut reader) {
                                 Ok(Some(frame)) => {
-                                    let Ok(HelperMessage::Input(event)) =
-                                        serde_json::from_slice::<HelperMessage>(&frame)
-                                    else {
+                                    // Input and the EchoCount relay surface
+                                    // (in stream order, so a consumer can
+                                    // apply echo growth before the native
+                                    // event that follows it); ParkHint /
+                                    // CaptureCensus relays are dropped here
+                                    // — the service-controller consumer has
+                                    // no park to resync and reads census
+                                    // from its own counters. Unknown frames
+                                    // from older helpers skip silently.
+                                    let mapped =
+                                        match serde_json::from_slice::<HelperMessage>(&frame) {
+                                            Ok(HelperMessage::Input(event)) => {
+                                                Some(ServiceCaptureEvent::Input(event))
+                                            }
+                                            Ok(HelperMessage::EchoCount(count)) => {
+                                                Some(ServiceCaptureEvent::EchoCount(count))
+                                            }
+                                            _ => None,
+                                        };
+                                    let Some(mapped) = mapped else {
                                         continue;
                                     };
-                                    if reader_tx
-                                        .blocking_send(ServiceCaptureEvent::Input(event))
-                                        .is_err()
-                                    {
+                                    if reader_tx.blocking_send(mapped).is_err() {
                                         break;
                                     }
                                 }

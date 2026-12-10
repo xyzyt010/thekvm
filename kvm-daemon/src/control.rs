@@ -1210,6 +1210,30 @@ where
                 ControlResponse::SessionDropped { fingerprint_hex }
             }
         }
+        // Soft reclaim (see the request docs): signal ONLY the inbound
+        // session loop to end. No epoch ban, no approval revoke, no
+        // controller pause, no peer notification beyond the session
+        // closing under the dialer — a following edge push from the
+        // peer simply opens a fresh episode on the same link.
+        ControlRequest::DropInboundSession { fingerprint_hex } => {
+            if !is_fingerprint(&fingerprint_hex) {
+                ControlResponse::Error {
+                    message: "peer fingerprint must contain 64 hexadecimal characters".into(),
+                }
+            } else if crate::service::drop_inbound_link(&fingerprint_hex.to_ascii_lowercase()) {
+                tracing::info!(
+                    peer = %fingerprint_hex,
+                    "inbound session dropped by native reclaim (link kept)"
+                );
+                ControlResponse::Applied {
+                    restart_required: false,
+                }
+            } else {
+                ControlResponse::Error {
+                    message: "no live inbound session for this peer".into(),
+                }
+            }
+        }
         ControlRequest::EndLink { link_id } => {
             crate::service::end_link(link_id);
             // A banned epoch must never ride a stale approval back in.
