@@ -5985,31 +5985,65 @@ impl Drop for ArmTimer {
 /// the "move away and into the edge a few times" ritual. Re-pinning
 /// here (best-effort; unqueryable platforms skip silently) makes the
 /// next push accumulate from truth, identically on both machines.
+/// True when `(x, y)` sits at the local screen centre within the park
+/// tolerance. Windows-only: the drive park is the virtual-screen centre,
+/// so at a homecoming this position is park residue, never user intent
+/// (local input was suppressed for the whole drive). Pure for tests.
+#[cfg(target_os = "windows")]
+fn cursor_at_screen_centre(x: u32, y: u32, width: u32, height: u32) -> bool {
+    const PARK_TOLERANCE_PX: i64 = 16;
+    width >= 2
+        && height >= 2
+        && (i64::from(x) - i64::from(width / 2)).abs() <= PARK_TOLERANCE_PX
+        && (i64::from(y) - i64::from(height / 2)).abs() <= PARK_TOLERANCE_PX
+}
+
 fn resync_home_to_truth(router: &mut EdgeRouter) {
     // A cursor still sitting on the drive park is not desktop truth: the
     // park is the screen center while driving, while the router already
     // knows where control landed. Every caller warps to
     // router.cursor_position() right after this, so skip the resync (and
     // pre-warp) instead of adopting the park as the home position.
-    if let Some((park_x, park_y)) = kvm_platform::capture::take_park_hint() {
-        if let Ok(Some((x, y))) = kvm_platform::capture::current_cursor_position() {
-            // Tolerance, not a pixel match: the raw/slow sampler arms warp
-            // the cursor home asynchronously, so at the return instant it
-            // can sit a few px off the exact park. Any position this
-            // close to the park is park residue — local input was
-            // suppressed for the whole drive, so no genuine user intent
-            // can live there — and adopting it would rest the cursor at
-            // screen centre instead of the router's landing edge.
-            let at_park = (i64::from(x) - i64::from(park_x)).abs() <= 16
-                && (i64::from(y) - i64::from(park_y)).abs() <= 16;
-            if at_park {
-                let (landing_x, landing_y) = router.cursor_position();
-                let _ = kvm_platform::capture::warp_cursor(landing_x, landing_y);
-                return;
-            }
-        }
-    }
+    let park_hint = kvm_platform::capture::take_park_hint();
     if let Ok(Some((x, y))) = kvm_platform::capture::current_cursor_position() {
+        // Tolerance, not a pixel match: the raw/slow sampler arms warp
+        // the cursor home asynchronously, so at the return instant it
+        // can sit a few px off the exact park. Any position this close
+        // to the park is park residue — local input was suppressed for
+        // the whole drive, so no genuine user intent can live there —
+        // and adopting it would rest the cursor at screen centre
+        // instead of the router's landing edge.
+        let at_park_hint = park_hint.is_some_and(|(park_x, park_y)| {
+            (i64::from(x) - i64::from(park_x)).abs() <= 16
+                && (i64::from(y) - i64::from(park_y)).abs() <= 16
+        });
+        // The park hint races this resync: it is published by the capture
+        // helper when suppression drops and relayed ahead of the next
+        // forwarded input frame, so at the return instant it may not
+        // have landed yet — and the cursor still sits exactly on the
+        // park. On Windows the park IS the screen centre, so a cursor
+        // found there at a homecoming is residue by construction (the
+        // same suppressed-drive argument as the hint arm): warp to the
+        // landing edge instead of adopting centre. This was the
+        // "enters in the middle of the screen on Windows" report — the
+        // router logged the correct edge landing, then this resync
+        // adopted the park and every caller warped to centre. Mint has
+        // no centre park, so this arm stays Windows-only.
+        #[cfg(target_os = "windows")]
+        let at_centre = {
+            let layout = router.layout();
+            layout
+                .self_screen
+                .and_then(|screen_id| layout.screen(screen_id))
+                .is_some_and(|screen| cursor_at_screen_centre(x, y, screen.width, screen.height))
+        };
+        #[cfg(not(target_os = "windows"))]
+        let at_centre = false;
+        if at_park_hint || at_centre {
+            let (landing_x, landing_y) = router.cursor_position();
+            let _ = kvm_platform::capture::warp_cursor(landing_x, landing_y);
+            return;
+        }
         router.resync_if_local(x, y);
     }
 }
@@ -13753,6 +13787,15 @@ async fn handle_connection(
                                     .or_else(|| screen_geometry_for(&config.layout, target))
                                     .context("local screen geometry is unavailable")?;
                                 let (x, y) = remap_position(x, y, screen_geometry, truthful);
+                                // Windows receivers enter AT the edge, not
+                                // at the sender's inset landing: snap the
+                                // crossing axis onto the border pixel (the
+                                // warp and the tracker below both start
+                                // there, so entry, tracking, and the exit
+                                // rest share one truth). Mint's entry path
+                                // is unchanged.
+                                #[cfg(target_os = "windows")]
+                                let (x, y) = snap_entry_to_edge(x, y, truthful.width, truthful.height);
                                 remote_screen = Some(target);
                                 remote_cursor = Some((x, y));
                                 // The peer has taken the cursor: mark this
@@ -15107,6 +15150,25 @@ async fn process_remote_input(
                     }
                     None => (handoff.target_x, handoff.target_y, None),
                 };
+                // Rest on exit (Windows receivers): this hop ends the
+                // drive, and a fast fling can reach hop threshold from
+                // inside the screen without any placed motion ever
+                // putting the visible cursor on the border. Place it on
+                // the exit edge now — absolute placement first, the
+                // entry warp as the fallback — so the local cursor
+                // visibly rests at the edge it exited through instead
+                // of wherever the last placed motion left it. Mint's
+                // receiver exit path is unchanged.
+                #[cfg(target_os = "windows")]
+                {
+                    let clamped = kvm_core::clamp_step(screen.width, screen.height, x, y, dx, dy);
+                    let (border_x, border_y) =
+                        exit_border_point(handoff.edge, clamped, screen.width, screen.height);
+                    *remote_cursor = Some((border_x, border_y));
+                    if !injector.place_motion(border_x, border_y, screen.width, screen.height) {
+                        let _ = injector.warp_cursor(border_x, border_y);
+                    }
+                }
                 write_frame(
                     send,
                     &WireMessage::HandoffRequest {
@@ -16857,6 +16919,85 @@ fn scale_coordinate(value: u32, source_span: u32, target_span: u32) -> u32 {
     }
     (u64::from(value.min(source_span - 1)) * u64::from(target_span - 1)
         / u64::from(source_span - 1)) as u32
+}
+
+/// How close to an edge a Windows receiver entry may sit and still be
+/// snapped onto the edge itself. Senders land entries
+/// `ENTRY_INSET_PX` (96) inside the edge; remapping wire→truthful dims
+/// can stretch that a little on mismatched screens, hence the margin.
+#[cfg(target_os = "windows")]
+const ENTRY_SNAP_MARGIN_PX: u32 = 160;
+
+/// Snap a receiver entry point onto its screen edge (Windows
+/// receiver parity with the requested behaviour: the cursor enters AT
+/// the edge, not inset from it). Only the crossing axis snaps — the
+/// axis sitting at the sender's inset distance from its edge — and
+/// the along-edge coordinate stays exactly as mapped, so a
+/// proportional entry near a corner keeps its along-edge position.
+/// Points further than the margin from every edge pass through
+/// unchanged. Pure for tests.
+#[cfg(target_os = "windows")]
+fn snap_entry_to_edge(x: u32, y: u32, width: u32, height: u32) -> (u32, u32) {
+    if width < 2 || height < 2 {
+        return (x, y);
+    }
+    let last_x = width - 1;
+    let last_y = height - 1;
+    let dist_left = x.min(last_x);
+    let dist_right = last_x.saturating_sub(x);
+    let dist_top = y.min(last_y);
+    let dist_bottom = last_y.saturating_sub(y);
+    // The crossing axis sits at the sender's inset distance
+    // (`ENTRY_INSET_PX`, 96) from its edge; the along-edge coordinate
+    // is proportional and arbitrary, so near a corner it can be
+    // NEARER its edge than the crossing axis is. Picking the nearest
+    // edge would snap the wrong axis there, so candidates are scored
+    // by closeness to the inset distance instead, horizontal axes
+    // first on ties (strict-better replacement keeps the first).
+    let mut best: Option<(u32, u8)> = None;
+    for (distance, axis) in [
+        (dist_left, 0u8),
+        (dist_right, 1u8),
+        (dist_top, 2u8),
+        (dist_bottom, 3u8),
+    ] {
+        if distance > ENTRY_SNAP_MARGIN_PX {
+            continue;
+        }
+        let score = distance.abs_diff(kvm_core::layout::ENTRY_INSET_PX);
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            best = Some((score, axis));
+        }
+    }
+    match best {
+        Some((_, 0)) => (0, y),
+        Some((_, 1)) => (last_x, y),
+        Some((_, 2)) => (x, 0),
+        Some((_, 3)) => (x, last_y),
+        _ => (x, y),
+    }
+}
+
+/// The border point a Windows receiver exit rests the visible cursor
+/// on: the clamped tracked point with the crossing axis pinned to the
+/// exit edge. The along-edge coordinate is the tracked one, unchanged.
+/// Pure for tests.
+#[cfg(target_os = "windows")]
+fn exit_border_point(
+    edge: kvm_core::Edge,
+    clamped: (u32, u32),
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    if width < 2 || height < 2 {
+        return clamped;
+    }
+    match edge {
+        kvm_core::Edge::Left => (0, clamped.1),
+        kvm_core::Edge::Right => (width - 1, clamped.1),
+        kvm_core::Edge::Top => (clamped.0, 0),
+        kvm_core::Edge::Bottom => (clamped.0, height - 1),
+    }
 }
 
 async fn send_input(
@@ -19381,6 +19522,62 @@ mod tests {
             (2559, 1439)
         );
         assert_eq!(remap_position(960, 540, Some(source), target), (1280, 720));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_entry_snaps_onto_the_edge() {
+        // Sender inset landings (96px inside) rest ON the border pixel.
+        assert_eq!(snap_entry_to_edge(96, 496, 1536, 960), (0, 496));
+        assert_eq!(snap_entry_to_edge(1439, 365, 1536, 960), (1535, 365));
+        assert_eq!(snap_entry_to_edge(700, 96, 1536, 960), (700, 0));
+        assert_eq!(snap_entry_to_edge(700, 863, 1536, 960), (700, 959));
+        // Only the nearest (crossing) axis snaps: a proportional
+        // along-edge coordinate near a corner stays mapped.
+        assert_eq!(snap_entry_to_edge(96, 40, 1536, 960), (0, 40));
+        // Mid-screen points are untouched, as are degenerate screens.
+        assert_eq!(snap_entry_to_edge(768, 480, 1536, 960), (768, 480));
+        assert_eq!(snap_entry_to_edge(96, 496, 1, 1), (96, 496));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_exit_rests_on_the_border() {
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Left, (0, 496), 1536, 960),
+            (0, 496)
+        );
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Right, (1535, 365), 1536, 960),
+            (1535, 365)
+        );
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Top, (700, 0), 1536, 960),
+            (700, 0)
+        );
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Bottom, (700, 959), 1536, 960),
+            (700, 959)
+        );
+        // A fling that crosses from inside still rests on the edge.
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Right, (1500, 400), 1536, 960),
+            (1535, 400)
+        );
+        assert_eq!(exit_border_point(kvm_core::Edge::Left, (5, 5), 1, 1), (5, 5));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_centre_park_residue_is_recognised() {
+        // The park is the logical centre (768, 480 on 1536x960): exact
+        // hits and sampler-warp residue within tolerance both count.
+        assert!(cursor_at_screen_centre(768, 480, 1536, 960));
+        assert!(cursor_at_screen_centre(780, 466, 1536, 960));
+        // Genuine positions away from centre do not.
+        assert!(!cursor_at_screen_centre(8, 480, 1536, 960));
+        assert!(!cursor_at_screen_centre(768, 100, 1536, 960));
+        assert!(!cursor_at_screen_centre(768, 480, 1, 960));
     }
 
     #[tokio::test]
