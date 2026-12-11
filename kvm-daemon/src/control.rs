@@ -605,8 +605,18 @@ where
     // longer than any legit frame write and short enough to reclaim the
     // instance. Parse errors still propagate; a silent client just gets
     // dropped and the pool recovers.
+    // Windows pipes are the scarce resource (64 instances machine-wide):
+    // a legit first frame is written immediately after connect, so 4s is
+    // generous there and reclaims a silent client's instance four times
+    // faster than the Unix default — a wedged client retrying every
+    // couple of seconds could otherwise stack enough silent instances
+    // to busy out the whole endpoint (the long-uptime 231 storm).
+    #[cfg(target_os = "windows")]
+    const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+    #[cfg(not(target_os = "windows"))]
+    const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
     let request =
-        match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
+        match tokio::time::timeout(FIRST_FRAME_TIMEOUT, read_request(&mut stream)).await {
             Ok(result) => result?,
             Err(_) => return Ok(()),
         };
@@ -2002,6 +2012,17 @@ async fn run_windows_server(
     // the poll thread and ad-hoc CLI queries. Eight leaves real headroom
     // so no single wedged handler can starve the endpoint.
     const WORKERS: usize = 8;
+    // Hard cap on concurrent handlers, shared by every worker generation
+    // for the life of the server. The accept loop used to spawn a handler
+    // per connection with no bound: a wedged-handler pile-up (each pinning
+    // a pipe instance until the 60s watchdog) could drain all 64 machine
+    // instances over a long uptime, after which every client — UI poll,
+    // presence lease, CLI status — failed with ERROR_PIPE_BUSY (231) while
+    // the service process stayed alive: the "daemon turned itself off
+    // after inactivity" report. Excess connections are now refused at
+    // accept time (their instance closes at once) instead of queueing
+    // into the pile-up; legit callers retry within a second or two.
+    let handler_slots = Arc::new(tokio::sync::Semaphore::new(24));
     // Supervisor: every worker is immortal (it retries its own failures),
     // and a worker that somehow still exits is respawned here. A control
     // endpoint that quietly disappears makes the UI spawn a second daemon
@@ -2018,6 +2039,7 @@ async fn run_windows_server(
                 started.clone(),
                 revoked_peers.clone(),
                 pairing_approvals.clone(),
+                handler_slots.clone(),
             )));
         }
         for worker in workers {
@@ -2086,6 +2108,7 @@ async fn windows_accept_worker(
     started: Arc<Instant>,
     revoked_peers: tokio::sync::broadcast::Sender<String>,
     pairing_approvals: PairingApprovals,
+    handler_slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -2135,22 +2158,39 @@ async fn windows_accept_worker(
                 let started = started.clone();
                 let revoked_peers = revoked_peers.clone();
                 let pairing_approvals = pairing_approvals.clone();
+                // Bound concurrent handlers (see handler_slots): past the
+                // cap the instance closes immediately — the client sees a
+                // dropped connection and retries — instead of spawning
+                // another task that pins a pipe instance into the 231
+                // pile-up. The permit lives in the watcher wrapper, so it
+                // is held for exactly the handler's watched lifetime.
+                let Ok(permit) = handler_slots.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        "control handler cap reached; refusing connection (instance released)"
+                    );
+                    drop(server);
+                    continue;
+                };
                 let instance_lease = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                tokio::spawn(watch_control_handler(
-                    tokio::spawn(handle_connection(
-                        server,
-                        data_dir,
-                        config,
-                        peers,
-                        active_sessions,
-                        fingerprint,
-                        started,
-                        revoked_peers,
-                        pairing_approvals,
-                        instance_lease.clone(),
-                    )),
-                    instance_lease,
-                ));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    watch_control_handler(
+                        tokio::spawn(handle_connection(
+                            server,
+                            data_dir,
+                            config,
+                            peers,
+                            active_sessions,
+                            fingerprint,
+                            started,
+                            revoked_peers,
+                            pairing_approvals,
+                            instance_lease.clone(),
+                        )),
+                        instance_lease,
+                    )
+                    .await;
+                });
             }
         }
     }

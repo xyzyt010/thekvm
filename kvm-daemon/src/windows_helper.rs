@@ -1576,6 +1576,30 @@ fn claim_physical_pixels() {
     }
 }
 
+/// Whether a mid-drive flip of the system input desktop must release
+/// suppression for native local control. Pure for tests.
+///
+/// `owner_at_drive_start` is whether THIS helper's desktop owned input
+/// when suppression began (None = no drive in progress). The release
+/// fires when ownership flips away from that start state: a drive that
+/// started on the logged-in desktop releases when a secure desktop
+/// (lock/UAC/shutdown page) takes input, and a greeter drive releases
+/// when the logged-in desktop takes input back (the login handoff). A
+/// drive whose desktop never flips is untouched — in particular a
+/// greeter drive keeps working at the greeter, exactly like the normal
+/// desktop.
+fn secure_takeover_releases(
+    exclusive: bool,
+    owner_at_drive_start: Option<bool>,
+    was_input_owner: bool,
+    owns_now: bool,
+) -> bool {
+    exclusive
+        && owner_at_drive_start.is_some()
+        && was_input_owner != owns_now
+        && Some(owns_now) != owner_at_drive_start
+}
+
 /// Entry point for a SYSTEM helper that captures the active desktop and sends
 /// events to the service. The service can toggle local suppression over the
 /// same authenticated loopback connection.
@@ -1650,11 +1674,68 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     // (the resync then falls back to cursor truth, as it always could).
     let mut last_echo_sent: u64 = 0;
     let mut last_census_sent: Option<std::time::Instant> = None;
+    // Secure-desktop takeover state (see secure_takeover_releases): the
+    // input-owner at the moment suppression began, and the previous
+    // iteration's ownership, so a flip of the input desktop mid-drive is
+    // recognised exactly once.
+    let mut owner_at_drive_start: Option<bool> = None;
+    let mut was_input_owner = current_desktop_is_input().unwrap_or(false);
+    let mut prev_exclusive = false;
+    let mut takeover_released = false;
     let result = (|| -> Result<()> {
         while !stop.load(std::sync::atomic::Ordering::Acquire) {
             let event = capture
                 .next_event(&stop, &exclusive, &release)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            // Secure-desktop takeover (lock screen, UAC prompt, or the
+            // shutdown "anyway" page): the input desktop flipped away
+            // from the desktop this drive started on. The physical human
+            // is HERE now, and if suppression keeps swallowing their
+            // input and forwarding it to the peer, the cursor is trapped
+            // on the peer while this desktop waits for a click that can
+            // never land (the untouchable Shut down anyway button).
+            // Release suppression locally (latched, so the capture loop
+            // cannot re-arm it) and stop forwarding: native local input
+            // owns this desktop again. A drive that STARTED at the
+            // greeter (owner_at_drive_start matches the flip back to the
+            // logged-in desktop is also a release — that is the login
+            // handoff, where the desktop controller takes over) is the
+            // only unaffected case, and only while its desktop stays put.
+            // A fresh SetExclusive(true) from the controller (a new drive)
+            // clears the latch and re-arms everything.
+            let owns_now = current_desktop_is_input().unwrap_or(false);
+            let exclusive_now = exclusive.load(std::sync::atomic::Ordering::Acquire);
+            if exclusive_now && !prev_exclusive {
+                takeover_released = false;
+                owner_at_drive_start = Some(owns_now);
+            }
+            if !exclusive_now {
+                owner_at_drive_start = None;
+            }
+            if secure_takeover_releases(
+                exclusive_now,
+                owner_at_drive_start,
+                was_input_owner,
+                owns_now,
+            ) {
+                exclusive.store(false, std::sync::atomic::Ordering::Release);
+                kvm_platform::capture::force_release_local_input();
+                takeover_released = true;
+                owner_at_drive_start = None;
+                tracing::warn!(
+                    desktop,
+                    "secure desktop took input while driving; released suppression so native local input owns this desktop"
+                );
+            }
+            prev_exclusive = exclusive.load(std::sync::atomic::Ordering::Acquire);
+            was_input_owner = owns_now;
+            if takeover_released {
+                // Native input owns this desktop now: drop the event that
+                // crossed the flip instead of forwarding it to the peer,
+                // and forward nothing further until a fresh drive arms
+                // suppression again.
+                continue;
+            }
             // Relay before the desktop gate and before the Input frame:
             // ordering on this one stream is what lets the consumer apply
             // a park hint / echo growth ahead of the input it describes.
@@ -1692,7 +1773,9 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             // The helper's thread is attached to one desktop. Only the
             // desktop currently receiving system input may be forwarded; the
             // other helper remains hot but contributes no duplicate events.
-            if !current_desktop_is_input().unwrap_or(false) {
+            // (owns_now was measured above for the takeover check; a flip
+            // between that read and here is caught next iteration.)
+            if !owns_now {
                 continue;
             }
             let frame = serde_json::to_vec(&HelperMessage::Input(event))?;
@@ -2410,6 +2493,27 @@ mod tests {
     /// The injection path lives or dies on this mask: SendInput demands
     /// DESKTOP_JOURNALPLAYBACK, and without it every injection fails
     /// with ERROR_ACCESS_DENIED while SetCursorPos warps keep working.
+    #[test]
+    fn secure_takeover_releases_only_on_flip_away_from_drive_start() {
+        use super::secure_takeover_releases;
+        // Attended drive (started owning input on the default desktop):
+        // the secure desktop takes input -> release for native control
+        // (lock screen / UAC / shutdown-anyway page stays clickable).
+        assert!(secure_takeover_releases(true, Some(true), true, false));
+        // The winlogon helper of the same drive: starts not owning,
+        // becomes owner at the flip -> release.
+        assert!(secure_takeover_releases(true, Some(false), false, true));
+        // Greeter drive (started owning on winlogon): stable at the
+        // greeter -> untouched; the logged-in desktop taking input
+        // back (login) -> release into the desktop controller's hands.
+        assert!(!secure_takeover_releases(true, Some(true), true, true));
+        assert!(secure_takeover_releases(true, Some(true), true, false));
+        // No flip, no drive, or no recorded start: never release.
+        assert!(!secure_takeover_releases(true, Some(false), false, false));
+        assert!(!secure_takeover_releases(false, Some(true), true, false));
+        assert!(!secure_takeover_releases(true, None, true, false));
+    }
+
     /// If anyone trims this mask, this test names the regression before
     /// a release does.
     #[cfg(target_os = "windows")]

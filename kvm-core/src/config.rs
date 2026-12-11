@@ -281,6 +281,26 @@ impl Config {
         atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
 
+    /// Adopt the machine (system service) config's connection policy:
+    /// pre-login auto-connect, lock-screen control, auto-connect enable,
+    /// and its address. A UI-spawned user-session daemon serves from the
+    /// per-user config, which can be stale (written by an older pairing
+    /// flow with pre-login/auto-connect off) — without this overlay the
+    /// fallback daemon silently never auto-starts a link at sign-in or
+    /// the lock screen even though the machine service was configured
+    /// for exactly that. Identity, layout, and mode stay this config's.
+    /// Pure for tests.
+    pub fn overlay_machine_connection_flags(&mut self, machine: &Config) {
+        self.allow_prelogin_auto_connect = machine.allow_prelogin_auto_connect;
+        self.allow_lock_screen_control = machine.allow_lock_screen_control;
+        self.auto_connect_enabled = machine.auto_connect_enabled;
+        // A receiver-only copy must never gain an auto-connect address
+        // (validate() rejects that combination).
+        if self.mode != Mode::ClientOnly && machine.auto_connect_address.is_some() {
+            self.auto_connect_address = machine.auto_connect_address.clone();
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let device_name = self.device_name.trim();
         if device_name.is_empty() {
@@ -520,6 +540,56 @@ mod tests {
         // A config without the pre-login auto-connect field never opts in.
         assert!(!config.allow_prelogin_auto_connect);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn machine_connection_flags_overlay_the_user_fallback() {
+        // The stale per-user copy (pairing-era defaults) vs the machine
+        // service config the user actually configured.
+        let mut user: Config = serde_json::from_str(
+            r#"{
+                "device_name": "station",
+                "listen_port": 42110,
+                "mode": "Bidirectional",
+                "allow_prelogin_auto_connect": false,
+                "allow_lock_screen_control": false,
+                "auto_connect_enabled": false
+            }"#,
+        )
+        .unwrap();
+        let machine: Config = serde_json::from_str(
+            r#"{
+                "device_name": "station",
+                "listen_port": 42110,
+                "mode": "Bidirectional",
+                "allow_prelogin_auto_connect": true,
+                "allow_lock_screen_control": true,
+                "auto_connect_enabled": true,
+                "auto_connect_address": "192.168.1.12:42110"
+            }"#,
+        )
+        .unwrap();
+        user.overlay_machine_connection_flags(&machine);
+        assert!(user.allow_prelogin_auto_connect);
+        assert!(user.allow_lock_screen_control);
+        assert!(user.auto_connect_enabled);
+        assert_eq!(
+            user.auto_connect_address.as_deref(),
+            Some("192.168.1.12:42110")
+        );
+        assert!(user.validate().is_ok());
+        // A receiver-only copy never gains an auto-connect address.
+        let mut receiver: Config = serde_json::from_str(
+            r#"{
+                "device_name": "station",
+                "listen_port": 42110,
+                "mode": "ClientOnly"
+            }"#,
+        )
+        .unwrap();
+        receiver.overlay_machine_connection_flags(&machine);
+        assert!(receiver.auto_connect_address.is_none());
+        assert!(receiver.validate().is_ok());
     }
 
     #[test]

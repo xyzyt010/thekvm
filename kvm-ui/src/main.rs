@@ -873,7 +873,9 @@ fn main() -> Result<()> {
                         consecutive_failures += 1;
                         was_failing = true;
                         ui_log(&format!("poll: unexpected daemon status: {other:?}"));
-                        set_daemon_offline(&weak, format!("Unexpected daemon status: {other:?}"));
+                        if poll_should_mark_offline(consecutive_failures) {
+                            set_daemon_offline(&weak, format!("Unexpected daemon status: {other:?}"));
+                        }
                         clear_invite(&weak, &invite_state);
                         set_local_address_direct(&weak);
                     }
@@ -913,10 +915,12 @@ fn main() -> Result<()> {
                                             ui_log(&format!(
                                                 "poll: daemon autostart failed: {start_error}"
                                             ));
-                                            set_daemon_offline(
-                                                &weak,
-                                                format!("Daemon not started: {start_error}"),
-                                            )
+                                            if poll_should_mark_offline(consecutive_failures) {
+                                                set_daemon_offline(
+                                                    &weak,
+                                                    format!("Daemon not started: {start_error}"),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -946,7 +950,9 @@ fn main() -> Result<()> {
                                         "poll: daemon control failed ({failure} consecutive): {message}"
                                     ));
                                 }
-                                set_daemon_offline(&weak, format!("Daemon not started: {message}"));
+                                if poll_should_mark_offline(consecutive_failures) {
+                                    set_daemon_offline(&weak, format!("Daemon not started: {message}"));
+                                }
                             }
                         }
                         clear_invite(&weak, &invite_state);
@@ -2646,9 +2652,23 @@ fn main() -> Result<()> {
             // fall through to the user-session daemon below.
             #[cfg(target_os = "windows")]
             if start_machine_service() {
-                ui_log("background service started from the Start button (SCM)");
-                set_status(&weak, "Background service started.".into());
-                return;
+                // Running is not the same as answering: a wedged service
+                // (control endpoint silent past every retry) needs a
+                // restart, not airmail. The button was pressed because
+                // the daemon is unreachable — verify, then restart.
+                if control_request(ControlRequest::Status).is_ok() {
+                    ui_log("background service started from the Start button (SCM)");
+                    set_status(&weak, "Background service started.".into());
+                    return;
+                }
+                if restart_machine_service()
+                    && control_request(ControlRequest::Status).is_ok()
+                {
+                    ui_log("background service restarted from the Start button (SCM)");
+                    set_status(&weak, "Background service restarted.".into());
+                    return;
+                }
+                ui_log("background service running but still unreachable after restart attempt; falling through to user daemon");
             }
             match ensure_user_daemon() {
                 Ok(()) => set_status(&weak, "Background service started, connecting…".into()),
@@ -6410,6 +6430,21 @@ enum ControlFailure {
     Other(String),
 }
 
+/// Consecutive poll failures required before the GUI declares the daemon
+/// offline. One transient failure (a busy control pipe during a clipboard
+/// long-poll overlap, a daemon mid-restart, a 3s open timeout while the
+/// endpoint is between accepts) used to flip the banner to "Start
+/// service" and clear live session state on the first miss — after long
+/// uptimes that read as "the daemon turned itself off" while the service
+/// process was healthy throughout. Three misses at the 1s poll cadence
+/// (then 15s backoff) is the sustained-failure line; a single success
+/// resets the count and re-marks connected immediately. Pure for tests.
+const POLL_OFFLINE_AFTER_FAILURES: u32 = 3;
+
+fn poll_should_mark_offline(consecutive_failures: u32) -> bool {
+    consecutive_failures >= POLL_OFFLINE_AFTER_FAILURES
+}
+
 fn classify_control_error(error: &anyhow::Error) -> ControlFailure {
     for cause in error.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
@@ -6513,13 +6548,102 @@ fn start_machine_service() -> bool {
     elevated && query_running() == Some(true)
 }
 
+/// Restart the packaged Windows machine service through SCM (one UAC
+/// prompt when not elevated). For the wedged-but-RUNNING state: SCM
+/// reports the service up, `sc start` is then a no-op, yet the control
+/// endpoint never answers — the user pressed Start service precisely
+/// because the daemon is unreachable, so Stop+Start is the recovery.
+#[cfg(target_os = "windows")]
+fn restart_machine_service() -> bool {
+    use std::process::{Command, Stdio};
+
+    fn sc(args: &[&str]) -> bool {
+        Command::new("sc.exe")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    fn query_running() -> bool {
+        Command::new("sc.exe")
+            .args(["query", "TheKVM"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .to_ascii_uppercase()
+                        .contains("RUNNING")
+            })
+            .unwrap_or(false)
+    }
+    if !query_running() {
+        return start_machine_service();
+    }
+    // Direct stop/start first (already elevated); the elevated fallback
+    // runs both in one UAC-approved shell so the pair cannot split.
+    if sc(&["stop", "TheKVM"]) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if sc(&["start", "TheKVM"]) && query_running() {
+            return true;
+        }
+    }
+    let elevated = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','sc.exe stop TheKVM; Start-Sleep 2; sc.exe start TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    elevated && query_running()
+}
+
 /// Start a user-session daemon so opening TheKVM always yields a working app,
 /// even when no system service is installed or running. Refuses when the
 /// privileged system daemon already owns this machine (Linux control socket
 /// present) so two daemons never fight over port 42110. When the system
 /// service is installed but stopped, says exactly how to start it instead
 /// of spawning a conflicting user daemon.
+/// Whether a UI-spawned user daemon from an earlier attempt is still
+/// alive. Spawning blindly on every retry stacked duplicate daemons
+/// (each with its own pipe-instance pool) until the machine-wide pipe
+/// cap wedged the endpoint — the long-uptime "daemon off" storm.
+fn user_daemon_alive() -> bool {
+    let Some(slot) = USER_DAEMON.get() else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    match guard.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                *guard = None;
+                false
+            }
+        },
+        None => false,
+    }
+}
+
 fn ensure_user_daemon() -> Result<()> {
+    if user_daemon_alive() {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         if std::path::Path::new("/var/lib/thekvm/control.sock").exists() {
@@ -6848,7 +6972,12 @@ fn track_user_daemon(child: std::process::Child) {
     if let Ok(mut guard) = slot.lock() {
         if let Some(previous) = guard.as_mut() {
             if previous.try_wait().ok().flatten().is_none() {
-                drop(child);
+                // Dropping the Child handle alone would orphan the second
+                // daemon (it keeps running, fighting over the port and
+                // doubling pipe instances): kill the newcomer explicitly.
+                let mut newcomer = child;
+                let _ = newcomer.kill();
+                let _ = newcomer.try_wait();
                 return;
             }
         }
@@ -7126,7 +7255,12 @@ async fn open_control_stream() -> Result<tokio::net::windows::named_pipe::NamedP
     const ERROR_PIPE_BUSY: i32 = 231;
     let pipe = kvm_protocol::control::windows_control_pipe();
     let opened = tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_000);
+        // Busy means the daemon is between accepts or its instances are
+        // momentarily all connected; workers create the next instance in
+        // milliseconds, so a few seconds of retry absorbs real contention
+        // (long-uptime pile-ups) instead of surfacing 231 as a failure.
+        // Bounded by the surrounding 3s open timeout either way.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_500);
         loop {
             match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
                 Err(error)
@@ -8897,6 +9031,17 @@ mod tests {
         should_dial_back,
     };
     use kvm_core::{DoubleEdgeStyle, EdgeMode};
+
+    #[test]
+    fn poll_marks_offline_only_after_sustained_failures() {
+        // Transient misses (busy pipe, mid-restart endpoint) must not
+        // flip the banner or clear live session state.
+        assert!(!super::poll_should_mark_offline(0));
+        assert!(!super::poll_should_mark_offline(1));
+        assert!(!super::poll_should_mark_offline(2));
+        assert!(super::poll_should_mark_offline(3));
+        assert!(super::poll_should_mark_offline(60));
+    }
 
     #[test]
     fn permanent_autoconnect_ban_survives_explicit_disconnect_cycle() {

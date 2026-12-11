@@ -12107,6 +12107,43 @@ pub async fn run() -> Result<()> {
             .context("writing default config")?;
         config
     };
+    // Machine connection policy wins over a stale per-user copy: a
+    // UI-spawned fallback daemon (user data dir) must still auto-connect
+    // and serve the greeter/lock screen exactly as the system service
+    // was configured to — the per-user config.json predates those
+    // choices (pairing-era defaults: pre-login off, auto-connect off),
+    // which read as "does not auto-start / does not work at login" the
+    // moment the system service was unreachable. Best-effort: an
+    // unreadable system config (permissions) keeps the local flags.
+    if dir != system_data_dir() {
+        let machine_path = system_data_dir().join("config.json");
+        match Config::load(&machine_path) {
+            Ok(machine) => {
+                let before = (
+                    config.allow_prelogin_auto_connect,
+                    config.auto_connect_enabled,
+                    config.auto_connect_address.clone(),
+                );
+                config.overlay_machine_connection_flags(&machine);
+                let after = (
+                    config.allow_prelogin_auto_connect,
+                    config.auto_connect_enabled,
+                    config.auto_connect_address.clone(),
+                );
+                if before != after {
+                    tracing::info!(
+                        prelogin = after.0,
+                        auto_connect = after.1,
+                        address = ?after.2,
+                        "adopted machine connection policy over the per-user config"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, path = %machine_path.display(), "machine config unavailable for connection-policy overlay; keeping local flags");
+            }
+        }
+    }
     // A station that calls itself "unknown" poisons every pairing screen
     // ("Does unknown show the code…?"). Fresh installs that never received
     // an explicit name inherit the OS host name once, persisted, so later
@@ -14344,11 +14381,23 @@ async fn handle_connection(
                                     kvm_platform::capture::note_inbound_echo(count);
                                 }
                                 Some(crate::windows_helper::ServiceCaptureEvent::Input(event)) => {
-                                    if service_controller_active() || ui_present() {
+                                    if (service_controller_active() || ui_present())
+                                        && !screen_locked()
+                                    {
                                         // Another capture owner took over
                                         // (controller stream or logged-in UI
                                         // child): stand down quietly; their
-                                        // arbitration owns reclaim now.
+                                        // arbitration owns reclaim now. A
+                                        // LOCKED screen (lock page, UAC, or
+                                        // the shutdown "anyway" page) is the
+                                        // exception: no capture owner can be
+                                        // driving from there, and sustained
+                                        // native motion at a secure desktop
+                                        // is the local human reclaiming this
+                                        // machine — the peer drive must yield
+                                        // even with the app open, or the
+                                        // cursor stays trapped on the peer
+                                        // while Windows waits for a click.
                                         native_proxy = None;
                                     } else if remote_idle {
                                         native_reclaim.reset(
