@@ -17,6 +17,7 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 - **No more dropped motion under load**: overflowed mouse/smooth-wheel deltas now accumulate and merge into the next send instead of vanishing when the motion queue fills behind a busy drive task — total displacement is conserved under CPU/RAM pressure, which was the "glitch/lag after a couple of moves" feel. All modes, edges and directions unchanged.
 - **Window**: opens at 1200x640 and can now shrink vertically to 320px (pages scroll); width unchanged.
 - **Cleanup**: this is now the only published release (the old Android-controller release and its tag were deleted). `purge-thekvm.sh` in the Linux tarball removes every previous install from a machine (`--purge-data` also wipes identity/pairing/config).
+- **Strict edge entry/exit + centre-start fix (later Dec 11)**: re-entry to Windows no longer starts mid-screen — homecoming warps are now verified with readback (they previously raced the SYSTEM capture helper's release glue, which re-parked the cursor at the drive centre), park residue at the real virtual-desktop centre is refused at every truth-adoption site, and capture samplers no longer re-park after release. Linux receivers now also enter exactly on the edge pixel and rest exactly on the exit edge (previously Windows-only). The Mint X11 edge cage no longer swallows up to 3 genuine motion events on every recenter. Deskflow/Mouse-Without-Borders mechanisms were studied from source; our absolute-first receiver placement (no double acceleration) was confirmed equivalent on the normal path.
 
 ## Downloads
 - **Windows** — `TheKVM-Windows-x86_64.zip` (`kvm-ui.exe`, `kvm-daemon.exe`, service install script).
@@ -35,9 +36,9 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `f68d058322f6d8d663b6fa9372a9aefc8447b254b312adce361f3062a43ab8a8` |
-| TheKVM-Linux-x86_64.tar.gz | `496fe62cfa7ba47a4c916321063029f74bc6f175f55c4519c53914031eb32519` |
-| thekvm_0.9.99_amd64.deb | `6a3a161f6b81f52798559bc0882dcd005f91715ece694a50c76d2712712101d3` |
+| TheKVM-Windows-x86_64.zip | `716e844c20e3beb42a91d832a27b408aad94a7a345d3fdeb10215ec9becedbb8` |
+| TheKVM-Linux-x86_64.tar.gz | `96c4824c0dfa90d07a96a278857e2de24e5c1203a9cc40826df1f0fcb55b62ad` |
+| thekvm_0.9.99_amd64.deb | `98de8855d86028322a4375aef1d19efbd74dec00bf392b6f7264189b0f576428` |
 | TheKVM-Android-Material3.apk | `11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899` |
 
 ## Notes
