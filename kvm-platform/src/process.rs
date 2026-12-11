@@ -36,23 +36,48 @@ pub fn raise_current_thread_priority() {
 /// systemd applies `Nice=`/`OOMScoreAdjust=` to the service; these direct
 /// calls cover launches outside the unit (a root shell or the capture CLI)
 /// and are best-effort: an unprivileged user simply keeps the inherited
-/// priority.
+/// priority. The values match the shipped units (nice -15, oom -900) so a
+/// manually launched daemon is exactly as urgent under load as the service.
 #[cfg(target_os = "linux")]
 pub fn raise_priority() {
     // SAFETY: setpriority is a plain syscall wrapper with no memory.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -15);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
         .open("/proc/self/oom_score_adj")
     {
         use std::io::Write;
-        let _ = file.write_all(b"-500");
+        let _ = file.write_all(b"-900");
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+/// Raise the calling thread — the capture reader, which blocks in
+/// poll/read while idle, so a real-time slot can never spin-starve the
+/// machine. SCHED_FIFO priority 1 needs CAP_SYS_NICE (the shipped system
+/// units grant it via AmbientCapabilities); anywhere that fails we fall
+/// back to a best-effort per-thread nice, and finally to inheriting the
+/// process priority. This was previously a no-op on Linux, so the sender
+/// path competed at ambient priority while the receiver sat at nice -5 —
+/// exactly the "smooth until the machine gets busy" failure.
+#[cfg(target_os = "linux")]
+pub fn raise_current_thread_priority() {
+    // SAFETY: sched_setscheduler with pid 0 targets the calling thread;
+    // sched_param is a plain C struct. setpriority likewise.
+    unsafe {
+        let param = libc::sched_param { sched_priority: 1 };
+        if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param as *const libc::sched_param) == 0 {
+            return;
+        }
+        let tid = libc::syscall(libc::SYS_gettid);
+        if tid > 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as i32, -10);
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
 pub fn raise_current_thread_priority() {}
 
 #[cfg(target_os = "freebsd")]

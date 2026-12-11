@@ -15,6 +15,15 @@ Environment=THEKVM_DATA_DIR=/var/lib/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
+# Same top scheduling position as thekvmd: the Connect sender's capture
+# thread must read physical devices immediately even under heavy load.
+Nice=-15
+OOMScoreAdjust=-900
+CPUWeight=10000
+IOWeight=10000
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+LimitRTPRIO=1
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/thekvm

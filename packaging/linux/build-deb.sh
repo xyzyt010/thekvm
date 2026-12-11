@@ -7,7 +7,7 @@ set -eu
 # user). Default keeps the documented ~/thekvm-build layout for Mint builds.
 BUILD_DIR="${THEKVM_BUILD_DIR:-$HOME/thekvm-build}"
 cd "$BUILD_DIR"
-VER=0.9.94
+VER=0.9.99
 PKG=thekvm
 ROOT=debroot
 sudo rm -rf "$ROOT" "${PKG}_${VER}_amd64.deb"
@@ -39,10 +39,16 @@ SupplementaryGroups=input
 ExecStart=/usr/bin/kvm-daemon serve
 Restart=always
 RestartSec=1
-# Input latency is the product: keep the daemon ahead of background work
-# and protect it from the OOM reaper under memory pressure.
-Nice=-5
-OOMScoreAdjust=-500
+# Input latency is the product: strongest scheduling position short of
+# a process-wide RT class (nice -15, OOM -900, max CPU/IO weight), with
+# CAP_SYS_NICE ambient so the capture thread can take SCHED_FIFO 1.
+Nice=-15
+OOMScoreAdjust=-900
+CPUWeight=10000
+IOWeight=10000
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+LimitRTPRIO=1
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/thekvm
@@ -71,6 +77,13 @@ Environment=THEKVM_DATA_DIR=/var/lib/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
+Nice=-15
+OOMScoreAdjust=-900
+CPUWeight=10000
+IOWeight=10000
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+LimitRTPRIO=1
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/thekvm
@@ -95,6 +108,8 @@ Environment=THEKVM_DATA_DIR=%h/.local/share/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
+CPUWeight=10000
+IOWeight=10000
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -171,17 +186,27 @@ case "$1" in
     fi
     usermod --append --groups input thekvm 2>/dev/null || true
 
-    # Enroll the invoking (sudo) desktop user so the UI can reach control.sock.
-    DESKTOP_USER=${SUDO_USER:-}
-    if [ -z "$DESKTOP_USER" ] && [ -f /root/.thekvm-install-user ]; then
-        DESKTOP_USER=$(cat /root/.thekvm-install-user)
+    # Enroll desktop users so the UI can reach control.sock and the Connect
+    # button's controller can read physical devices. Enroll EVERY human
+    # account (uid >= 1000), not just $SUDO_USER: installs run under
+    # `sudo -i`, su, or a root shell leave SUDO_USER empty/wrong, and the
+    # result — UI forever reporting the daemon missing on an otherwise
+    # healthy install — was the classic "works on one Mint box, dead on
+    # the next" failure. Group adds are idempotent; takes effect on next
+    # login for each user.
+    enroll_user() {
+        if [ -n "$1" ] && id "$1" >/dev/null 2>&1; then
+            usermod --append --groups thekvm "$1" 2>/dev/null || true
+            usermod --append --groups input "$1" 2>/dev/null || true
+        fi
+    }
+    enroll_user "${SUDO_USER:-}"
+    if [ -f /root/.thekvm-install-user ]; then
+        enroll_user "$(cat /root/.thekvm-install-user)"
     fi
-    if [ -n "$DESKTOP_USER" ] && id "$DESKTOP_USER" >/dev/null 2>&1; then
-        usermod --append --groups thekvm "$DESKTOP_USER"
-        # The Connect button supervises a user-session controller that reads
-        # the physical devices directly; applies on next login.
-        usermod --append --groups input "$DESKTOP_USER" 2>/dev/null || true
-    fi
+    for USER_NAME in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd); do
+        enroll_user "$USER_NAME"
+    done
 
     install -d -o thekvm -g thekvm -m 0770 /var/lib/thekvm
 
@@ -191,6 +216,20 @@ case "$1" in
     for f in identity.key peers.json config.json; do
         [ -e "/var/lib/thekvm/$f" ] && chmod g+r "/var/lib/thekvm/$f" || true
     done
+
+    # Fresh machines get the same seeded policy install.sh creates:
+    # bidirectional mode with BOTH lock-screen opt-ins. Without this the
+    # .deb path silently produced prelogin=OFF defaults — the machine
+    # worked after login but was unreachable at the login screen and
+    # could not drive its peer from there, i.e. "installed fine, does
+    # not work properly". An existing operator config is preserved.
+    if [ ! -e /var/lib/thekvm/config.json ]; then
+        THEKVM_DATA_DIR=/var/lib/thekvm /usr/bin/kvm-daemon configure \
+            --mode bidirectional \
+            --allow-lock-screen-control \
+            --allow-prelogin-auto-connect 2>/dev/null || true
+        [ -e /var/lib/thekvm/config.json ] && chown thekvm:thekvm /var/lib/thekvm/config.json || true
+    fi
 
     udevadm control --reload-rules || true
     udevadm trigger --name-match=uinput || true

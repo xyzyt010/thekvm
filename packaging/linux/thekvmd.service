@@ -12,10 +12,20 @@ SupplementaryGroups=input
 ExecStart=/usr/bin/kvm-daemon serve
 Restart=always
 RestartSec=1
-# Input latency is the product: keep the daemon ahead of background work
-# and protect it from the OOM reaper under memory pressure.
-Nice=-5
-OOMScoreAdjust=-500
+# Input latency is the product: this daemon is tiny and mostly asleep,
+# so give it the strongest scheduling position short of a real-time
+# class for the whole process — maximum CPU/IO weight, near-minimum
+# OOM score — keeping it ahead of background work and protecting it
+# from the OOM reaper under memory pressure. CAP_SYS_NICE (ambient,
+# unaffected by NoNewPrivileges) lets the capture thread itself take
+# SCHED_FIFO priority 1; everything else stays ordinary CFS at nice -15.
+Nice=-15
+OOMScoreAdjust=-900
+CPUWeight=10000
+IOWeight=10000
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+LimitRTPRIO=1
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/thekvm

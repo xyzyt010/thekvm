@@ -1968,13 +1968,16 @@ export component AppWindow inherits Window {
     // a 1150px physical window showing only ~70% of the UI. Open at the
     // design width; the screen is 1536x960 logical on this machine.
     preferred-width: 1200px;
-    preferred-height: 780px;
+    preferred-height: 640px;
     // The layout is usable from the older 720x560 floor: the Connect
     // column scrolls, so a smaller window never clips content. Keeping
     // the larger 1000x620 floor made the app impossible to shrink on
-    // small laptops and 125% displays.
+    // small laptops and 125% displays. The vertical floor is now much
+    // lower on purpose (320px): every page scrolls vertically, so the
+    // window can be shrunk to a slim strip and still reach every
+    // control — vertically minimisable without giving up width.
     min-width: 720px;
-    min-height: 560px;
+    min-height: 320px;
     background: Theme.bg;
     // Crisp native-feeling text: resolve the desktop's own UI family
     // (Ubuntu on Mint, Segoe UI on Windows) instead of Slint's embedded

@@ -156,6 +156,18 @@ if [ -n "$DESKTOP_USER" ]; then
 else
     echo "warning: no desktop user selected; pass --desktop-user LOGIN or set THEKVM_DESKTOP_USER so the UI can access control.sock" >&2
 fi
+# Also enroll EVERY human account (uid >= 1000): installs run under
+# `sudo -i`/su/root shells leave SUDO_USER empty, and a desktop user
+# outside the thekvm/input groups gets a UI that can never reach the
+# daemon — the "second Mint machine doesn't work" trap. Idempotent.
+for USER_NAME in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd 2>/dev/null); do
+    if id "$USER_NAME" >/dev/null 2>&1; then
+        usermod --append --groups "$SERVICE_GROUP" "$USER_NAME" 2>/dev/null || true
+        if getent group input >/dev/null 2>&1; then
+            usermod --append --groups input "$USER_NAME" 2>/dev/null || true
+        fi
+    fi
+done
 
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0770 "$DATA_DIR"
 

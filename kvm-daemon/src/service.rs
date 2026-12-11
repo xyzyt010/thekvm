@@ -9382,6 +9382,22 @@ fn start_capture(
             // barriers never discard the resumed stream. Past a burst of
             // consecutive failures the backend is really gone: exit, so
             // the channels close and the child bails for a fresh redial.
+            // This thread is the sender's front door: it spends its life
+            // blocked in the backend's poll/read, so it can safely hold
+            // the top scheduling slot (see kvm_platform::process). Under
+            // CPU/memory pressure this is the difference between reading
+            // the device now and reading it whenever the load permits.
+            kvm_platform::process::raise_current_thread_priority();
+            // Overflow accumulators: when the lossy motion channel is
+            // full (drive task busy behind a send, machine loaded), the
+            // old code DROPPED the delta — the remote cursor silently
+            // fell behind the hand and then lurched to catch up, the
+            // "glitchy after a couple of moves under load" feel. Deltas
+            // now accumulate and merge into the next successful send, so
+            // displacement is conserved under pressure exactly as it is
+            // when idle. (dx, dy, event_id of the first overflowed event.)
+            let mut pending_move: Option<(i32, i32, u64)> = None;
+            let mut pending_wheel: Option<(i32, i32, u64)> = None;
             let mut backend = Some(capture);
             let mut failures = 0u32;
             let mut last_warn: Option<std::time::Instant> = None;
@@ -9544,10 +9560,42 @@ fn start_capture(
                 // dropped one; a dropped keypress does not come back).
                 // Pointer motion itself stays lossy — the next delta
                 // supersedes a dropped one.
-                if matches!(
-                    event,
-                    InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. }
-                ) {
+                // Smooth wheel: merge any overflowed travel (see the
+                // accumulator note at the thread top) so a glide that
+                // outruns a loaded drive task keeps its full distance
+                // instead of shedding events.
+                if let InputEvent::SmoothWheel { x, y } = captured.event {
+                    let (mx, my) = match pending_wheel.take() {
+                        Some((px, py, _)) => (px.saturating_add(x), py.saturating_add(y)),
+                        None => (x, y),
+                    };
+                    let merged = CapturedEvent {
+                        event: InputEvent::SmoothWheel { x: mx, y: my },
+                        event_id: captured.event_id,
+                    };
+                    match motion_tx.try_send(merged) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            break 'capture;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                            // Park on the priority queue when it has room;
+                            // if that is full too, accumulate instead of
+                            // dropping the travel.
+                            match priority_tx.try_send(returned) {
+                                Ok(()) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(back))
+                                | Err(tokio::sync::mpsc::error::TrySendError::Closed(back)) => {
+                                    if let InputEvent::SmoothWheel { x: bx, y: by } = back.event {
+                                        pending_wheel = Some((bx, by, back.event_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if matches!(event, InputEvent::Wheel(_)) {
                     match motion_tx.try_send(captured) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -9561,6 +9609,43 @@ fn start_capture(
                         }
                     }
                     continue;
+                }
+                // Pointer motion: merge overflowed displacement (see the
+                // accumulator note at the thread top) and, on a still-full
+                // queue, accumulate rather than drop — the cursor must
+                // never silently fall behind the hand under load.
+                if let InputEvent::MouseMove { dx, dy } = captured.event {
+                    let (mx, my) = match pending_move.take() {
+                        Some((px, py, _)) => (px.saturating_add(dx), py.saturating_add(dy)),
+                        None => (dx, dy),
+                    };
+                    let merged = CapturedEvent {
+                        event: InputEvent::MouseMove { dx: mx, dy: my },
+                        event_id: captured.event_id,
+                    };
+                    match motion_tx.try_send(merged) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            break 'capture;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                            if let InputEvent::MouseMove { dx: bx, dy: by } = returned.event {
+                                pending_move = Some((bx, by, returned.event_id));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Any other event: give an accumulated move its chance to
+                // flush first (room may have appeared), then proceed.
+                if let Some((px, py, pid)) = pending_move.take() {
+                    let flush = CapturedEvent {
+                        event: InputEvent::MouseMove { dx: px, dy: py },
+                        event_id: pid,
+                    };
+                    if motion_tx.try_send(flush).is_err() {
+                        pending_move = Some((px, py, pid));
+                    }
                 }
                 if motion_tx.try_send(captured).is_err() && motion_tx.is_closed() {
                     break 'capture;

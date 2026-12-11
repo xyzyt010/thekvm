@@ -118,7 +118,8 @@ jobs:
           cp target/release/kvm-daemon target/release/kvm-ui "$STAGE/"
           cp packaging/linux/install.sh packaging/linux/99-thekvm-uinput.rules \
              packaging/linux/thekvm.conf packaging/linux/thekvmd.service \
-             packaging/linux/thekvm-agent.service packaging/linux/thekvm-agent-user.service "$STAGE/"
+             packaging/linux/thekvm-agent.service packaging/linux/thekvm-agent-user.service \
+             packaging/linux/purge-thekvm.sh "$STAGE/"
           tar czf "$STAGE.tar.gz" "$STAGE"
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4

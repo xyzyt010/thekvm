@@ -9,6 +9,11 @@ Environment=THEKVM_DATA_DIR=%h/.local/share/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
+# Unprivileged user unit: cgroup weights are the strongest lever it can
+# actually pull (negative nice/RT need privileges a user unit lacks);
+# the daemon still tries and harmlessly falls back in-process.
+CPUWeight=10000
+IOWeight=10000
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

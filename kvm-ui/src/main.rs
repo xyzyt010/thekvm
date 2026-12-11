@@ -277,9 +277,12 @@ fn main() -> Result<()> {
     // Explicit initial size in LOGICAL pixels. The design is two
     // panels wide; letting winit pick the layout's preferred size made
     // the first frame inconsistent across DPI scales (on 125% it opened
-    // at ~920 logical and the right column clipped). 1200x780 fits the
-    // 1536x960 logical desktop with room to spare.
-    ui.window().set_size(slint::LogicalSize::new(1200.0, 780.0));
+    // at ~920 logical and the right column clipped). 1200x640 fits the
+    // 1536x960 logical desktop with room to spare and, with the 320px
+    // vertical floor in app.slint, the window stays vertically
+    // minimisable to a slim strip (pages scroll) while the width —
+    // which the two-panel design needs — is unchanged.
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 640.0));
     if let Some(listener) = instance_lock {
         let weak = ui.as_weak();
         std::thread::Builder::new()
