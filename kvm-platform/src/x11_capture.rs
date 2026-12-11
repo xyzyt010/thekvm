@@ -76,6 +76,11 @@ pub struct X11Capture {
     /// swallows the warp echo plus in-flight pre-warp positions and
     /// then resumes with a correct anchor either way.
     cage_quiet: u8,
+    /// The cage warp target while `cage_quiet` is active: the first
+    /// arrival landing near it proves the warp echo has been consumed,
+    /// so the quiet window clears immediately instead of burning the
+    /// remaining count on genuine motion (near-edge micro-freezes).
+    cage_target: Option<(i16, i16)>,
     /// Slave-device ids owned by our own uinput injector ("TheKVM Virtual
     /// Mouse/Keyboard"). Raw events carry only numeric source ids, so the
     /// set is resolved by device name and refreshed periodically: the
@@ -679,6 +684,7 @@ impl X11Capture {
             last_divert_warn: None,
             screen_dims,
             cage_quiet: 0,
+            cage_target: None,
             xfixes_cursor,
             cursor_hidden: false,
             grab_cursor: 0,
@@ -740,6 +746,7 @@ impl X11Capture {
                 // positions) while the anchor keeps tracking, then
                 // resume jump-free either way.
                 self.cage_quiet = 3;
+                self.cage_target = Some(point);
                 tracing::debug!(from = ?last, to = ?point, "core capture cage recentered the hidden cursor");
             }
             Err(error) => {
@@ -1175,7 +1182,24 @@ impl X11Capture {
                 // loss even if the user flings straight out of the warp.
                 if self.cage_quiet > 0 {
                     self.core_last = Some((event.root_x, event.root_y));
-                    self.cage_quiet -= 1;
+                    // Settled early-out: an arrival near the warp target
+                    // means the echo (and any pre-warp in-flight events
+                    // ahead of it) has been consumed and the anchor is
+                    // now the warped position — genuine motion from here
+                    // derives correctly, so stop burning the remaining
+                    // quiet count on real user movement at the edge.
+                    let settled = self.cage_target.is_some_and(|(tx, ty)| {
+                        (event.root_x - tx).abs() <= 32 && (event.root_y - ty).abs() <= 32
+                    });
+                    if settled {
+                        self.cage_quiet = 0;
+                        self.cage_target = None;
+                    } else {
+                        self.cage_quiet -= 1;
+                        if self.cage_quiet == 0 {
+                            self.cage_target = None;
+                        }
+                    }
                     return None;
                 }
                 let anchor = self.core_last.replace((event.root_x, event.root_y));
@@ -1387,6 +1411,8 @@ impl CaptureBackend for X11Capture {
             // translate): without this the first step after engage
             // teleports from a stale position.
             self.core_last = None;
+            self.cage_quiet = 0;
+            self.cage_target = None;
             // The grab suppresses local DELIVERY, not the visible
             // cursor: hide it so the drive shows exactly one pointer
             // (on the peer). Best-effort — a failed hide warns and the
