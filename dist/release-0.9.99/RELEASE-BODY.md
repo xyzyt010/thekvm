@@ -10,6 +10,14 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 - **Cursor rest**: the sender's parked centre cursor is hidden while driving (Deskflow parity); on return it rests at its landing edge — never adopted centre. Peer entry still lands at the respective edge.
 - **GUI**: one cursor light everywhere (green on the computer holding the cursor, static grey elsewhere); true light theme (grey-white, black text, green highlights) and `#1c1c1c` dark theme.
 
+## December 11, 2026 update — fresh-Mint installs, top priority, load smoothness
+
+- **Fresh Linux installs actually work**: the `.deb` now seeds the machine config (bidirectional + pre-login/lock-screen opt-ins) on first install like the tarball installer always did, and both installers enroll every human user (uid >= 1000) in the `thekvm`/`input` groups instead of only `$SUDO_USER` — installs via `sudo -i`/root shells no longer produce a UI that can never reach the daemon. `.deb` version string corrected to 0.9.99.
+- **Highest scheduling priority**: system services run at nice -15 with OOM score -900, maximum CPU/IO weight (10000), and CAP_SYS_NICE so the Linux capture thread takes SCHED_FIFO priority 1 (it blocks in poll/read, so it cannot spin-starve the machine; unprivileged launches fall back gracefully). The user-session agent gets maximum cgroup weights. Previously only the receiver had nice -5 and the Linux capture-thread priority raise was a no-op.
+- **No more dropped motion under load**: overflowed mouse/smooth-wheel deltas now accumulate and merge into the next send instead of vanishing when the motion queue fills behind a busy drive task — total displacement is conserved under CPU/RAM pressure, which was the "glitch/lag after a couple of moves" feel. All modes, edges and directions unchanged.
+- **Window**: opens at 1200x640 and can now shrink vertically to 320px (pages scroll); width unchanged.
+- **Cleanup**: this is now the only published release (the old Android-controller release and its tag were deleted). `purge-thekvm.sh` in the Linux tarball removes every previous install from a machine (`--purge-data` also wipes identity/pairing/config).
+
 ## Downloads
 - **Windows** — `TheKVM-Windows-x86_64.zip` (`kvm-ui.exe`, `kvm-daemon.exe`, service install script).
 - **Linux** — `TheKVM-Linux-x86_64.tar.gz` (binaries + installer + systemd units), or `thekvm_0.9.99_amd64.deb` for Mint/Ubuntu.
@@ -33,7 +41,7 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 | TheKVM-Android-Material3.apk | `11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899` |
 
 ## Notes
-- Only this release and the previous Android-controller release remain. Older releases and stale assets were removed.
+- This is the only published release. Older releases (including the former Android-controller release and its tag) and stale assets were removed.
 - Android clipboard is intentionally not advertised until file/text paste is verified on physical hardware.
 
 ### Pass 11 (shipped)

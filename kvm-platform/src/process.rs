@@ -72,7 +72,8 @@ pub fn raise_current_thread_priority() {
         }
         let tid = libc::syscall(libc::SYS_gettid);
         if tid > 0 {
-            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as i32, -10);
+            // libc::id_t is u32 on Linux; tid > 0 was just checked.
+            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as u32, -10);
         }
     }
 }
