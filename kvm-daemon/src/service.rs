@@ -4429,6 +4429,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                 }
                 std::future::pending().await
             } => {
+                drive_step(10);
                 let _arm = ArmTimer::new("signal", Duration::from_millis(500));
                 let (from_active, signal) = signal;
                 match signal {
@@ -4504,6 +4505,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 Some(from) => {
                                     match router.return_from_peer_report(from, (handoff.dx, handoff.dy)) {
                                         Ok((home_x, home_y)) => {
+                                            drive_step(11);
                                             // Verified warp (CaptureGuard retries
                                             // with readback against the helper
                                             // glue race) and never fatal: a warp
@@ -6278,6 +6280,39 @@ fn spawn_suppression_watchdog() {
 /// (4s, not 8: with tiered sends a healthy task stamps constantly, so 4s
 /// stale is proof of a wedge; the old 8s left the desktop frozen twice
 /// as long per network blip.)
+/// Drive-task progress step for wedge forensics: checkpoints store a
+/// step code at arm/await boundaries; when the capture-thread watchdog
+/// fires (task heartbeat stale >4s), the log names the exact step the
+/// task was inside. A 20s route-arm wedge (2026-12-12 live trace) had
+/// every await individually bounded on paper — the step code is what
+/// turns the next occurrence from archaeology into a one-line answer.
+/// Stores are one relaxed atomic per checkpoint (arm entries and send
+/// boundaries only, never per-packet loops beyond the Forward sends).
+static DRIVE_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn drive_step(code: u32) {
+    DRIVE_STEP.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn drive_step_name(code: u32) -> &'static str {
+    match code {
+        1 => "handler-entry",
+        2 => "after-route",
+        3 => "forward-udp-send",
+        4 => "forward-stream-send",
+        5 => "handoff-arm",
+        61 => "resume-handoff-write",
+        62 => "resume-statesync-write",
+        63 => "resume-initial-clipboard",
+        64 => "resume-first-event-write",
+        8 => "returnhome-arm",
+        9 => "returnhome-warp",
+        10 => "signal-arm",
+        11 => "peer-return-warp",
+        _ => "unknown",
+    }
+}
+
 fn watchdog_release_if_task_wedged(
     backend: &mut Option<Box<dyn kvm_platform::capture::CaptureBackend>>,
     thread_exclusive: &std::sync::atomic::AtomicBool,
@@ -6292,8 +6327,11 @@ fn watchdog_release_if_task_wedged(
     if stale_ms <= 4_000 {
         return;
     }
+    let step = DRIVE_STEP.load(Ordering::Relaxed);
     tracing::error!(
         stale_ms,
+        step,
+        step_name = drive_step_name(step),
         "drive task wedged with suppression held; capture thread releasing local input"
     );
     if let Some(active) = backend.as_mut() {
@@ -7265,6 +7303,7 @@ async fn handle_topology_event(
     // TASK_HEARTBEAT_MS): every routed capture event proves this task is
     // alive and draining.
     stamp_task_heartbeat();
+    drive_step(1);
     let TopologyEventContext {
         router,
         identity,
@@ -7675,6 +7714,7 @@ async fn handle_topology_event(
     let cursor_before = router.cursor_position();
     let _arm = ArmTimer::new("route", Duration::from_millis(100));
     let routed = router.route(captured.event);
+    drive_step(2);
     if let RoutedEvent::Forward {
         event: InputEvent::MouseMove { dx, dy },
         ..
@@ -7841,6 +7881,7 @@ async fn handle_topology_event(
                 // UDP is fire-and-forget per packet: a dropped delta is
                 // superseded by the next one instead of ending the episode.
                 if session.udp_motion {
+                    drive_step(3);
                     if let InputEvent::MouseMove { dx, dy } = outgoing {
                         if send_motion_udp(*sequence, dx, dy) {
                             session.udp_packets_sent += 1;
@@ -7892,6 +7933,7 @@ async fn handle_topology_event(
                     }
                     _ => None,
                 };
+                drive_step(4);
                 let send_outcome: Result<bool> = if outgoing.is_release() {
                     // Releases are never dropped silently: a lost release
                     // strands the hold on the receiver, where OS
@@ -8010,6 +8052,7 @@ async fn handle_topology_event(
             entry_edge,
             armed,
         } => {
+            drive_step(8);
             // Deskflow-style edge return: the virtual remote cursor came
             // back past the facing edge, so park the episode and land
             // edge-pinned on the mirrored home edge (Double inverse:
@@ -8045,6 +8088,7 @@ async fn handle_topology_event(
             *discarded_event_barrier =
                 (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
             *last_transfer = Some(std::time::Instant::now());
+            drive_step(9);
             let (x, y) = router.cursor_position();
             let _ = capture_control.warp_cursor(x, y);
             // Pre-restore Schmitt state rides the variant (see layout):
@@ -8072,6 +8116,7 @@ async fn handle_topology_event(
             edge,
             ..
         } => {
+            drive_step(5);
             if active.is_some() {
                 bail!("topology router attempted a second active handoff");
             }
@@ -8938,6 +8983,7 @@ async fn resume_parked_session(
     // above) — never screen-number filtered.
     let (target_name, target_x, target_y, wire_geometry) =
         handoff_wire_target(router, target, target_x, target_y, session.peer_geometry)?;
+    drive_step(61);
     write_frame(
         &mut session.send,
         &WireMessage::PointerHandoff {
@@ -8949,7 +8995,9 @@ async fn resume_parked_session(
         },
     )
     .await?;
+    drive_step(62);
     send_state_sync(&mut session.send, state).await?;
+    drive_step(63);
     if session.clipboard_enabled {
         send_initial_clipboard(
             &mut session.send,
@@ -8959,6 +9007,7 @@ async fn resume_parked_session(
         )
         .await?;
     }
+    drive_step(64);
     let first_event = first_event.and_then(|event| {
         outgoing_wheel_event(event, session.peer_smooth, &mut session.wheel_debt)
     });
