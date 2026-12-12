@@ -99,6 +99,55 @@ component ChevronGlyph inherits Rectangle {
     }
 }
 
+// Settings gear that can genuinely turn: the software renderer ignores
+// Path rotation (see SpinnerArc/ChevronGlyph), so the eight teeth are
+// straight strokes whose endpoints are recomputed from `spin` every
+// frame. The ring and hub are rotation-invariant circles; the teeth
+// carry the motion. Pressing Settings spins +20deg clockwise, then the
+// spring timer returns it to 0deg counter-clockwise.
+component GearGlyph inherits Rectangle {
+    in property <angle> spin: 0deg;
+    in property <color> glyph-color: Theme.text;
+    width: 27px;
+    height: 27px;
+    background: transparent;
+    // Outer ring (r=7.8 about centre 12,12 in a 24 viewBox).
+    Path {
+        width: 100%; height: 100%;
+        viewbox-width: 24; viewbox-height: 24;
+        stroke: root.glyph-color;
+        stroke-width: 1.7px;
+        fill: transparent;
+        commands: "M 12 4.2 A 7.8 7.8 0 1 1 12 19.8 A 7.8 7.8 0 1 1 12 4.2";
+    }
+    // Hub hole (r=3.3).
+    Path {
+        width: 100%; height: 100%;
+        viewbox-width: 24; viewbox-height: 24;
+        stroke: root.glyph-color;
+        stroke-width: 1.7px;
+        fill: transparent;
+        commands: "M 12 8.7 A 3.3 3.3 0 1 1 12 15.3 A 3.3 3.3 0 1 1 12 8.7";
+    }
+    // Eight teeth, r 6.4 -> 10.4, endpoints recomputed from spin.
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 45deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 45deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 45deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 45deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 90deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 90deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 90deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 90deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 135deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 135deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 135deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 135deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 180deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 180deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 180deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 180deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 225deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 225deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 225deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 225deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 270deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 270deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 270deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 270deg)) * 100) / 100); }
+    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
+        commands: "M " + (round((12 + 6.4 * cos(root.spin + 315deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 315deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 315deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 315deg)) * 100) / 100); }
+}
+
 // Single source of truth for both themes (same palette as the Android
 // controller). Dark is #1c1c1c grey, NOT pure black; light is a slightly
 // grey-white canvas with black text and green accents. Every neutral
@@ -360,7 +409,12 @@ component PageScroll inherits Rectangle {
     flick := Flickable {
         width: parent.width;
         height: parent.height;
-        interactive: false;
+        // Touch-first: one-finger drag pans the page on touchscreens (and
+        // with a mouse), exactly like a phone scroll. Monitor-card drags
+        // in Devices still work because the card's own TouchArea is the
+        // child on top and claims its press first; the Flickable takes
+        // the drags that start on ordinary content.
+        interactive: true;
         viewport-width: self.width;
         // Never let a stray horizontal wheel/trackpad delta shift the
         // page sideways: a non-zero viewport-x clips the LEFT sliver
@@ -1637,7 +1691,9 @@ component RoleRow inherits Rectangle {
     in property <int> icon: 0;
     in property <bool> selected: false;
     callback picked();
-    height: 42px;
+    // Tall enough for a two-line plain-language caption: a new user
+    // must see what each role DOES, not just its name.
+    height: 68px;
     background: hit.has-hover || root.selected ? Theme.hover : transparent;
     border-radius: 8px;
 
@@ -1718,7 +1774,7 @@ component RoleRow inherits Rectangle {
                 font-size: 13px;
                 font-weight: 400;
                 vertical-alignment: center;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
         Rectangle { horizontal-stretch: 1; }
@@ -1873,13 +1929,37 @@ component RoleDropdown inherits Rectangle {
         running: root.applied;
         triggered => { root.applied = false; }
     }
+    // Hover instruction for the closed pill: one plain sentence about
+    // what the CURRENT role allows, so the meaning is discoverable
+    // without opening the list.
+    Tooltip {
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 8px;
+                Text {
+                    width: 300px;
+                    text: root.mode-index == 0 ? "Both ways: this computer and the other can each drive the other. Push the pointer past the shared edge and control crosses — either direction."
+                        : root.mode-index == 1 ? "Server: only THIS computer drives the other. The other computer cannot take control here."
+                        : "Client: only the OTHER computer drives this one. This computer never hands control out.";
+                    color: Theme.text;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
     popup := PopupWindow {
-        x: 0;
+        // Right-aligned under the pill and WIDE: each row carries a
+        // full plain-language sentence under its role name, so a new
+        // user learns the difference before picking, not after.
+        x: root.width - 340px;
         y: root.height + 6px;
-        // Exactly the compressed pill's width: opening the list must not
-        // make the control look wider or shift its right edge.
-        width: root.width;
-        height: 142px;
+        width: 340px;
+        height: 214px;
         close-policy: close-on-click-outside;
         Rectangle {
             width: 100%;
@@ -1895,21 +1975,21 @@ component RoleDropdown inherits Rectangle {
                 alignment: start;
                 RoleRow {
                     label: "Both ways";
-                    caption: "Drive each other";
+                    caption: "Each computer can drive the other. Push the pointer past the shared edge — control crosses either way.";
                     icon: 0;
                     selected: root.mode-index == 0;
                     picked => { popup.close(); root.picked(0); }
                 }
                 RoleRow {
                     label: "Server";
-                    caption: "This computer drives the other";
+                    caption: "Only this computer drives the other. The other computer can never take control here.";
                     icon: 2;
                     selected: root.mode-index == 1;
                     picked => { popup.close(); root.picked(1); }
                 }
                 RoleRow {
                     label: "Client";
-                    caption: "The other drives this computer";
+                    caption: "Only the other computer drives this one. This computer never drives out.";
                     icon: 1;
                     selected: root.mode-index == 2;
                     picked => { popup.close(); root.picked(2); }
@@ -2136,6 +2216,41 @@ export component AppWindow inherits Window {
     // hide→show or minimize→restore.
     in-out property <int> repaint-tick: 0;
     in-out property <bool> advanced-open: false;
+    // Settings gear pulse: +20deg clockwise on press, springing back to
+    // 0deg (counter-clockwise) via gear-timer. DS-07: reduced motion
+    // keeps it still.
+    in-out property <angle> gear-spin: 0deg;
+    animate gear-spin { duration: 220ms; easing: ease-out; }
+    gear-timer := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { root.gear-spin = 0deg; }
+    }
+    // Pulse counter bumped by the Settings button (nested elements
+    // cannot restart a root Timer); the changed handler here — at the
+    // level that owns the timer — fires the +20deg spin.
+    in-out property <int> gear-pulse: 0;
+    changed gear-pulse => {
+        if (!Theme.reduced) {
+            root.gear-spin = 20deg;
+            gear-timer.restart();
+        }
+    }
+    // Logs viewer (Settings > General > Logs, above Advanced): the tail
+    // of the daemon/UI/link journals, level-filtered, in a small
+    // scrollable canvas. Filled by Rust (refresh-logs / set-log-level).
+    in-out property <bool> logs-open: false;
+    in-out property <string> logs-text: "Open Logs, then press Refresh.";
+    in-out property <string> logs-path: "";
+    // 0 all, 1 info+, 2 warning+, 3 error only.
+    in-out property <int> log-level: 0;
+    callback refresh-logs();
+    callback set-log-level(int /* 0 all, 1 info, 2 warning, 3 error */);
+    // One-time graphical guide: first run opens it automatically; it is
+    // re-openable from Settings > General > Guide (last section).
+    in-out property <int> guide-page: 0;
+    in-out property <string> guide-return-view: "main";
+    callback guide-done();
     in-out property <bool> dark-mode: true;
     // Multi-node grid: opt-in in Devices. Placement persists locally and
     // applies to every pinned peer via the daemon push.
@@ -2401,7 +2516,7 @@ export component AppWindow inherits Window {
                 // width, including the first frame before layout settles.
                 Rectangle {
                     vertical-stretch: 0;
-                    height: 44px;
+                    height: 52px;
                     Text {
                         x: 12px;
                         y: 0px;
@@ -2409,7 +2524,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         text: "TheKVM";
                         color: Theme.text;
-                        font-size: 21px;
+                        font-size: 27px;
                         font-weight: 800;
                         vertical-alignment: center;
                     }
@@ -2430,7 +2545,10 @@ export component AppWindow inherits Window {
                         border-color: settings-hit.has-hover ? Theme.border : transparent;
                         settings-hit := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.view = "settings"; }
+                            clicked => {
+                                root.gear-pulse = root.gear-pulse + 1;
+                                root.view = "settings";
+                            }
                         }
                         accessible-role: button;
                         accessible-label: "Open settings";
@@ -2446,25 +2564,15 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 28px;
                                 height: parent.height;
-                                Path {
-                                    x: 1px;
-                                    y: (parent.height - 27px) / 2;
-                                    width: 27px;
-                                    height: 27px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    // Minimal, outline-only gear: no white
-                                    // fill at all, just a slightly thicker
-                                    // white stroke (the material gear path
-                                    // includes its centre hole, so the
-                                    // stroke outlines both contours).
-                                    fill: transparent;
-                                    stroke: Theme.text;
-                                    stroke-width: 1.8px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                    commands: "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.03-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
-                                }
+                                 // The turning gear: endpoints recomputed from gear-spin so the
+                                 // software renderer paints every frame of the 20deg pulse.
+                                 GearGlyph {
+                                     x: 1px;
+                                     y: (parent.height - 27px) / 2;
+                                     width: 27px;
+                                     height: 27px;
+                                     spin: root.gear-spin;
+                                 }
                             }
                             Text {
                                 height: parent.height;
@@ -2522,8 +2630,8 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Nearby devices";
                                     color: Theme.text;
-                                    font-size: 15px;
-                                    font-weight: 700;
+                                    font-size: 20px;
+                                    font-weight: 800;
                                     vertical-alignment: center;
                                 }
                                 Rectangle { horizontal-stretch: 1; }
@@ -2559,6 +2667,18 @@ export component AppWindow inherits Window {
                                     tick: root.spinner-tick;
                                     picked(index) => { set-role(index); }
                                 }
+                            }
+                            // What the current role allows, in one plain
+                            // sentence — visible without hovering or
+                            // opening the dropdown, so first-time users
+                            // never have to guess what "Server" means.
+                            Text {
+                                text: root.mode-index == 0 ? "Both ways — each computer can drive the other; push the pointer past the shared edge to cross."
+                                    : root.mode-index == 1 ? "Server — only this computer drives the other; the other cannot take control here."
+                                    : "Client — only the other computer drives this one; this computer never drives out.";
+                                color: Theme.faint;
+                                font-size: 13px;
+                                wrap: word-wrap;
                             }
                             // No "Scanning…" caption: the spinning rescan
                             // icon already says it. Only the result count
@@ -2669,8 +2789,8 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "Connected Computers";
                         color: Theme.text;
-                        font-size: 17px;
-                        font-weight: 700;
+                        font-size: 21px;
+                        font-weight: 800;
                         vertical-alignment: center;
                         horizontal-alignment: left;
                     }
@@ -2790,8 +2910,8 @@ export component AppWindow inherits Window {
                             vertical-stretch: 0;
                             text: "Android controllers";
                             color: Theme.text;
-                            font-size: 17px;
-                            font-weight: 700;
+                            font-size: 20px;
+                            font-weight: 800;
                             vertical-alignment: center;
                             horizontal-alignment: left;
                         }
@@ -3058,7 +3178,7 @@ export component AppWindow inherits Window {
                         height: parent.height;
                         text: "Settings";
                         color: Theme.text;
-                        font-size: 21px;
+                        font-size: 26px;
                         font-weight: 800;
                         vertical-alignment: center;
                     }
@@ -4568,6 +4688,78 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // ---- Logs (Deskflow-style viewer) -------------------
+                    // Sits above Advanced and below everything else in
+                    // General. A small scrollable canvas inside the page:
+                    // the tail of the daemon / UI / link journals with a
+                    // level filter, refreshed on open and on demand.
+                    Disclosure {
+                        vertical-stretch: 0;
+                        label: "Logs";
+                        open: root.logs-open;
+                        clicked => {
+                            root.logs-open = !root.logs-open;
+                            if (root.logs-open) { refresh-logs(); }
+                        }
+                    }
+                    if logs-open : VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            spacing: 8px;
+                            alignment: start;
+                            KvmButton { text: "All"; primary: root.log-level == 0; btn-width: 64px; clicked => { set-log-level(0); } }
+                            KvmButton { text: "Info"; primary: root.log-level == 1; btn-width: 64px; clicked => { set-log-level(1); } }
+                            KvmButton { text: "Warning"; primary: root.log-level == 2; btn-width: 88px; clicked => { set-log-level(2); } }
+                            KvmButton { text: "Error"; primary: root.log-level == 3; btn-width: 72px; clicked => { set-log-level(3); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            KvmButton { text: "Refresh"; btn-width: 84px; clicked => { refresh-logs(); } }
+                            KvmButton { text: "Open log folder"; btn-width: 118px; clicked => { open-log-folder(); } }
+                        }
+                        if logs-path != "" : Text {
+                            vertical-stretch: 0;
+                            text: logs-path;
+                            color: Theme.faint;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        log-canvas := Rectangle {
+                            vertical-stretch: 0;
+                            height: 240px;
+                            background: Theme.dark ? #111113 : #ffffff;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            clip: true;
+                            property <length> log-max: max(0px, logbody.height - logflick.height);
+                            changed log-max => { logflick.viewport-y = -self.log-max; }
+                            logflick := Flickable {
+                                width: parent.width;
+                                height: parent.height;
+                                interactive: true;
+                                viewport-width: self.width;
+                                viewport-x: 0px;
+                                viewport-height: logbody.height;
+                                logbody := Rectangle {
+                                    width: logflick.width;
+                                    height: logtext.preferred-height + 16px;
+                                    background: transparent;
+                                    logtext := Text {
+                                        x: 10px;
+                                        y: 8px;
+                                        width: parent.width - 20px;
+                                        text: root.logs-text;
+                                        color: Theme.text-2;
+                                        font-size: 12px;
+                                        font-family: "Consolas, monospace";
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Rectangle {
                         vertical-stretch: 0; height: 1px; background: Theme.border; }
                     Disclosure {
@@ -4656,12 +4848,277 @@ export component AppWindow inherits Window {
                         color: Theme.faint;
                         font-size: 15px;
                     }
-                
+                    // Guide lives last in General: the same graphical
+                    // walkthrough shown once on first run, re-openable
+                    // here any time.
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        alignment: start;
+                        Text {
+                            text: "Guide";
+                            color: Theme.text-2;
+                            font-size: 17px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        KvmButton {
+                            text: "Open guide";
+                            primary: true;
+                            btn-width: 104px;
+                            clicked => {
+                                root.guide-return-view = "settings";
+                                root.guide-page = 0;
+                                root.view = "guide";
+                            }
+                        }
+                    }
+                    Text {
+                        vertical-stretch: 0;
+                        text: "A one-minute graphical tour: connecting, Both ways / Server / Client, Single vs Double edge, and multiple computers.";
+                        color: Theme.faint;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+
                     // Absorbs all spare vertical space so every row above
                     // keeps its natural height instead of stretching.
                     Rectangle { height: 28px; background: transparent; }
                 }
                 }
+                }
+            }
+
+            // ---- Graphical guide ---------------------------------------
+            // Shown once on first run (Rust sets view="guide" when no
+            // guide-seen marker exists) and re-openable from
+            // Settings > General > Guide (last section). Six short
+            // pages: welcome, connecting, roles, edges, many computers,
+            // good-to-know. Diagrams reuse the real MonitorCard, so the
+            // pictures on these pages are the pictures in Devices.
+            if root.view == "guide" : VerticalLayout {
+                x: 0px;
+                y: 12px;
+                width: parent.width;
+                height: parent.height - 24px;
+                spacing: 0px;
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    height: 48px;
+                    spacing: 8px;
+                    padding-left: 12px;
+                    alignment: start;
+                    Rectangle {
+                        width: 36px;
+                        height: parent.height;
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - 36px) / 2;
+                            width: 36px;
+                            height: 36px;
+                            border-radius: 9px;
+                            background: guide-back-hit.has-hover ? Theme.hover : transparent;
+                            guide-back-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { guide-done(); }
+                            }
+                            accessible-role: button;
+                            accessible-label: "Close guide";
+                            accessible-action-default => { guide-done(); }
+                            Path {
+                                x: 11px;
+                                y: 10px;
+                                width: 14px;
+                                height: 16px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                stroke: Theme.text;
+                                stroke-width: 2.4px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                                fill: transparent;
+                                commands: "M 15 4 L 7 12 L 15 20";
+                            }
+                        }
+                    }
+                    Text {
+                        height: parent.height;
+                        text: "Guide";
+                        color: Theme.text;
+                        font-size: 25px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        height: parent.height;
+                        text: (root.guide-page + 1) + " / 6";
+                        color: Theme.faint;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { width: 12px; }
+                }
+                PageScroll {
+                    vertical-stretch: 1;
+                Rectangle {
+                    width: parent.width;
+                    height: guide-content.preferred-height + 24px;
+                    guide-content := VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        alignment: start;
+
+                        if root.guide-page == 0 : VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            Text { text: "Welcome to TheKVM"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 26px;
+                                MonitorCard { title: "THIS PC"; name: "Your computer"; local: true; exit-right: true; }
+                                Rectangle {
+                                    width: 36px; height: 118px;
+                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
+                                }
+                                MonitorCard { title: "LINKED"; name: "Other computer"; enter-left: true; }
+                            }
+                            Text { text: "One keyboard and mouse for every computer. Move the pointer through the shared screen edge and it keeps going on the next computer — then move it back the same way to return. No switching buttons, no second keyboard."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "This tour takes about a minute: connecting, the three roles, Single vs Double edge, and using several computers at once."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                        }
+
+                        if root.guide-page == 1 : VerticalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text { text: "Connect in 30 seconds"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "1"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Text { text: "Press Scan on the main page. Nearby computers appear in the list."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "2"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Text { text: "Pick the computer and press Connect. On the other computer, press Allow when it asks — that approval is the pairing."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "3"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Text { text: "Arrange the screens in Settings > Devices if needed, then push the pointer through the shared edge. Push it back through the same edge to return."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
+                            }
+                            Text { text: "Typed IP addresses and pairing codes live behind Manual control in Settings > General — everyday connecting never needs them."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                        }
+
+                        if root.guide-page == 2 : VerticalLayout {
+                            spacing: 16px;
+                            alignment: start;
+                            Text { text: "Both ways, Server or Client"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "The role dropdown (top of the main page) decides who may drive whom. Each computer sets its own role:"; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Both ways"; color: Theme.text; font-size: 19px; font-weight: 800; }
+                            Text { text: "Each computer can drive the other. Push the pointer past the shared edge in either direction and control crosses. This is the everyday choice for two desk computers."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            Text { text: "Server"; color: Theme.text; font-size: 19px; font-weight: 800; }
+                            Text { text: "Only THIS computer drives the other. The other stays a screen you reach into — it can never take your pointer. Use this on the computer whose keyboard and mouse you sit at."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            Text { text: "Client"; color: Theme.text; font-size: 19px; font-weight: 800; }
+                            Text { text: "Only the OTHER computer drives this one. This computer never hands control out — it simply receives the pointer at its edge. Use this on a spare or headless machine."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            Text { text: "Tip: hover the role dropdown, or read the sentence under it on the main page — it always says what the current role allows."; color: Theme.accent-text; font-size: 15px; wrap: word-wrap; }
+                        }
+
+                        if root.guide-page == 3 : VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            Text { text: "Single edge or Double edge"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Single edge — only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 26px;
+                                MonitorCard { title: "THIS PC"; name: "Left screen"; local: true; exit-right: true; }
+                                Rectangle {
+                                    width: 36px; height: 118px;
+                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
+                                }
+                                MonitorCard { title: "LINKED"; name: "Right screen"; enter-left: true; }
+                            }
+                            Text { text: "Double edge — BOTH edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 26px;
+                                MonitorCard { title: "THIS PC"; name: "Left screen"; local: true; exit-left: true; exit-right: true; }
+                                Rectangle {
+                                    width: 36px; height: 118px;
+                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
+                                }
+                                MonitorCard { title: "LINKED"; name: "Right screen"; enter-left: true; enter-right: true; }
+                            }
+                            Text { text: "In Devices, the lit green/teal bars on each screen show exactly which edges cross."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                        }
+
+                        if root.guide-page == 4 : VerticalLayout {
+                            spacing: 14px;
+                            alignment: start;
+                            Text { text: "Several computers at once"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Turn on Multi-node in Settings > Devices and place every linked computer around this one — left, right, above, below. The pointer crosses into whichever neighbour sits past that edge, like monitors on one desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 18px;
+                                MonitorCard { title: "TOP"; name: "Above"; enter-right: true; }
+                                MonitorCard { title: "THIS PC"; name: "Your computer"; local: true; exit-right: true; enter-left: true; }
+                                MonitorCard { title: "RIGHT"; name: "Side screen"; enter-left: true; }
+                            }
+                            Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4… jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                        }
+
+                        if root.guide-page == 5 : VerticalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text { text: "Good to know"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Lock & login screens: the \"Control login, lock and startup screens\" switch (Settings > General) lets a linked computer reach this one even at the login screen — off by default."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            Text { text: "That is everything. Press Start — the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                        }
+                    }
+                }
+                }
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 58px;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        alignment: start;
+                        KvmButton {
+                            text: "Back";
+                            enabled: root.guide-page > 0;
+                            btn-width: 84px;
+                            clicked => { root.guide-page = root.guide-page - 1; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        KvmButton {
+                            text: "Skip tour";
+                            btn-width: 92px;
+                            clicked => { guide-done(); }
+                        }
+                        KvmButton {
+                            text: root.guide-page == 5 ? "Start using TheKVM" : "Next";
+                            primary: true;
+                            btn-width: root.guide-page == 5 ? 150px : 84px;
+                            clicked => {
+                                if (root.guide-page < 5) {
+                                    root.guide-page = root.guide-page + 1;
+                                } else {
+                                    guide-done();
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

@@ -17,6 +17,8 @@ public final class AppState {
     public final String activeFingerprint;
     public final List<Device> devices;
     public final List<Device> remembered;
+    /** Live sessions in connection order; fingerprint of the driven one is activeFingerprint. */
+    public final List<Device> connected;
     public final float pointerSpeed;
     public final float scrollSpeed;
     public final boolean naturalScroll;
@@ -25,6 +27,7 @@ public final class AppState {
 
     private AppState(String phase, String status, String connectedName, boolean reconnecting,
                      String activeFingerprint, List<Device> devices, List<Device> remembered,
+                     List<Device> connected,
                      float pointerSpeed, float scrollSpeed, boolean naturalScroll, int rotation,
                      boolean pasteMode) {
         this.phase = phase;
@@ -34,6 +37,7 @@ public final class AppState {
         this.activeFingerprint = activeFingerprint;
         this.devices = devices;
         this.remembered = remembered;
+        this.connected = connected;
         this.pointerSpeed = pointerSpeed;
         this.scrollSpeed = scrollSpeed;
         this.naturalScroll = naturalScroll;
@@ -43,7 +47,7 @@ public final class AppState {
 
     public static AppState empty() {
         return new AppState("devices", "Starting…", "", false, "",
-                Collections.emptyList(), Collections.emptyList(),
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
                 1.4f, 1.0f, true, 0, false);
     }
 
@@ -52,6 +56,7 @@ public final class AppState {
             JSONObject root = new JSONObject(json);
             List<Device> devices = parseDevices(root.optJSONArray("devices"), true);
             List<Device> remembered = parseDevices(root.optJSONArray("remembered"), false);
+            List<Device> connected = parseDevices(root.optJSONArray("connected"), true);
             JSONObject settings = root.optJSONObject("settings");
             float pointer = 1.4f;
             float scroll = 1.0f;
@@ -73,6 +78,7 @@ public final class AppState {
                     root.optString("active", ""),
                     devices,
                     remembered,
+                    connected,
                     pointer,
                     scroll,
                     natural,

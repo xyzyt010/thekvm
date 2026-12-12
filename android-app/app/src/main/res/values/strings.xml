@@ -3,7 +3,20 @@
     <string name="app_name">TheKVM</string>
     <string name="nav_devices">Devices</string>
     <string name="nav_trackpad">Trackpad</string>
+    <string name="nav_watch">Watch</string>
     <string name="nav_settings">Settings</string>
+    <string name="watch_search_hint">Search movies &amp; TV shows</string>
+    <string name="watch_search">Search</string>
+    <string name="watch_play_first">Play best match</string>
+    <string name="watch_live_tv">Live TV</string>
+    <string name="watch_youtube">YouTube first result</string>
+    <string name="watch_open_browser">Open in browser</string>
+    <string name="watch_no_results">No results yet — search for a movie or show above.</string>
+    <string name="watch_searching">Searching…</string>
+    <string name="watch_failed">Could not reach simplex. Check the connection and try again.</string>
+    <string name="prev_computer">Previous computer</string>
+    <string name="next_computer">Next computer</string>
+    <string name="not_connected_keep_text">Not connected — text kept, connect a computer first.</string>
 
     <string name="devices_title">Computers</string>
     <string name="devices_subtitle">Control a Windows or Linux computer running TheKVM</string>
@@ -21,7 +34,7 @@
     <string name="connected">Connected</string>
     <string name="known">Paired</string>
 
-    <string name="trackpad_hint">Drag to move the pointer. Tap to click, two-finger drag to scroll, pinch to zoom.</string>
+    <string name="trackpad_hint">Drag to move the pointer. Tap to click, two-finger drag to scroll, pinch to zoom. Two-finger swipe sideways crosses to the next computer.</string>
     <string name="left_click">Left click</string>
     <string name="right_click">Right click</string>
     <string name="type_text">Type text on the computer</string>

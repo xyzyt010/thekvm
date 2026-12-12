@@ -35,6 +35,10 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
         binding.rightClick.setOnClickListener(v -> Native.nativeClick(1));
         binding.rotate.setOnClickListener(v -> Native.nativeCycleRotation());
         binding.disconnect.setOnClickListener(v -> Native.nativeStop(""));
+        // Crossing to another connected computer: the same engine path
+        // as the two-finger sideways swipe, as explicit buttons.
+        binding.prevComputer.setOnClickListener(v -> Native.nativeSwitchNext(-1));
+        binding.nextComputer.setOnClickListener(v -> Native.nativeSwitchNext(1));
 
         binding.send.setOnClickListener(v -> sendText());
         binding.textInput.setOnEditorActionListener((v, actionId, event) -> {
@@ -53,17 +57,25 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
             return;
         }
         String text = binding.textInput.getText().toString();
-        if (!text.isEmpty()) {
-            Native.nativeSendText(text);
-            binding.textInput.setText("");
-            // Give the trackpad its space back: the keyboard is not needed
-            // once the text is on the wire.
-            binding.textInput.clearFocus();
-            InputMethodManager imm = (InputMethodManager) requireContext()
-                    .getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.hideSoftInputFromWindow(binding.textInput.getWindowToken(), 0);
-            }
+        if (text.isEmpty()) {
+            return;
+        }
+        if (!Native.nativeSendText(text)) {
+            // No live computer: keep every character in the field and say
+            // so, instead of silently clearing text that never sent.
+            binding.textInput.requestFocus();
+            android.widget.Toast.makeText(requireContext(),
+                    R.string.not_connected_keep_text, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        binding.textInput.setText("");
+        // Give the trackpad its space back: the keyboard is not needed
+        // once the text is on the wire.
+        binding.textInput.clearFocus();
+        InputMethodManager imm = (InputMethodManager) requireContext()
+                .getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(binding.textInput.getWindowToken(), 0);
         }
     }
 
@@ -86,7 +98,14 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
         }
         binding.connectedName.setText(
                 state.connectedName.isEmpty() ? getString(R.string.nav_trackpad) : state.connectedName);
-        binding.trackpadStatus.setText(state.status);
+        String status = state.status;
+        if (state.connected.size() > 1) {
+            status = status + " · " + state.connected.size() + " computers — swipe sideways with two fingers to cross";
+        }
+        binding.trackpadStatus.setText(status);
+        boolean multi = state.connected.size() > 1;
+        binding.prevComputer.setEnabled(multi);
+        binding.nextComputer.setEnabled(multi);
         int dot = state.reconnecting
                 ? Color.parseColor("#FACC15")
                 : Color.parseColor("#22C55E");

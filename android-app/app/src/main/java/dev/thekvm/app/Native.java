@@ -46,5 +46,9 @@ final class Native {
 
     static native void nativeSetPasteMode(boolean value);
 
-    static native void nativeSendText(String text);
+    /** @return false when no computer is live (Java keeps the text). */
+    static native boolean nativeSendText(String text);
+
+    /** +1 = next connected computer, -1 = previous (crossing). */
+    static native void nativeSwitchNext(int direction);
 }

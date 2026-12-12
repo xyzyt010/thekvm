@@ -460,6 +460,17 @@ mod linux_uinput {
                 use x11rb::protocol::xproto::ConnectionExt as Xproto;
                 use x11rb::protocol::xtest::{fake_input, ConnectionExt as Xtest};
 
+                // The scratch-keycode remap below is process-global: two
+                // sessions typing at once would interleave remap/press/
+                // restore and type each other's characters. Serialise
+                // whole texts (typing is short; correctness wins).
+                static SEND_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+                    std::sync::OnceLock::new();
+                let _send_guard = SEND_LOCK
+                    .get_or_init(|| std::sync::Mutex::new(()))
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
                 // A headless daemon has no $DISPLAY, so connect(None) alone
                 // always fails there. Try the session display published by
                 // the UI sidecar (the xhost localuser grant authorizes it).
@@ -518,6 +529,15 @@ mod linux_uinput {
                     connection
                         .flush()
                         .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
+                    // Round-trip until the remap is applied server-side
+                    // BEFORE the fake key press: without this sync a fast
+                    // press can still carry the scratch keycode's OLD
+                    // keysym and type the wrong character.
+                    connection
+                        .get_input_focus()
+                        .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
+                        .reply()
+                        .map_err(|error| PlatformError::Uinput(format!("X11 sync reply: {error}")))?;
                     // X11 event types 2 = KeyPress, 3 = KeyRelease.
                     match fake_input(&connection, 2, keycode, 0, 0, 0, 0, 0) {
                         Ok(cookie) => cookie.check().map_err(|error| {
@@ -535,6 +555,12 @@ mod linux_uinput {
                             return Err(PlatformError::Uinput(format!("X11 key release: {error}")))
                         }
                     }
+                    // Flush press+release before the next character
+                    // remaps the scratch keycode, so the pair can never
+                    // be re-read under the following character's keysym.
+                    connection.flush().map_err(|error| {
+                        PlatformError::Uinput(format!("X11 flush: {error}"))
+                    })?;
                 }
                 connection
                     .change_keyboard_mapping(
@@ -2466,31 +2492,50 @@ mod win32_inject {
                 return Ok(());
             }
 
-            let units: Vec<u16> = text.encode_utf16().collect();
-            for chunk in units.chunks(16) {
-                let mut inputs = Vec::with_capacity(chunk.len() * 2);
-                for &unit in chunk {
-                    for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
-                        inputs.push(INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: VIRTUAL_KEY(0),
-                                    wScan: unit,
-                                    dwFlags: flags,
-                                    time: 0,
-                                    dwExtraInfo: crate::ECHO_TAG,
-                                },
+            // One UTF-16 unit per SendInput down+up pair. The old batched call
+            // stopped halfway on failure inserted a prefix, errored, and a
+            // caller retry then DUPLICATED the prefix already typed. Per-unit
+            // calls keep the stream exact: a refused down types nothing for
+            // that unit; a refused up is retried once so no key strands down
+            // repeating its character in the target app.
+            fn unicode_input(unit: u16, key_up: bool) -> INPUT {
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: if key_up {
+                                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                            } else {
+                                KEYEVENTF_UNICODE
                             },
-                        });
-                    }
+                            time: 0,
+                            dwExtraInfo: crate::ECHO_TAG,
+                        },
+                    },
                 }
-                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-                if sent as usize != inputs.len() {
+            }
+            let size = std::mem::size_of::<INPUT>() as i32;
+            for unit in text.encode_utf16() {
+                let down = unicode_input(unit, false);
+                let sent = unsafe { SendInput(std::slice::from_ref(&down), size) };
+                if sent == 0 {
                     return Err(PlatformError::Win32(format!(
-                        "SendInput (unicode text) failed: {}",
+                        "SendInput (unicode text down) failed: {}",
                         unsafe { GetLastError().0 }
                     )));
+                }
+                let up = unicode_input(unit, true);
+                let mut sent_up = unsafe { SendInput(std::slice::from_ref(&up), size) };
+                while sent_up == 0 {
+                    sent_up = unsafe { SendInput(std::slice::from_ref(&up), size) };
+                    if sent_up == 0 {
+                        return Err(PlatformError::Win32(format!(
+                            "SendInput (unicode text up) failed: {}",
+                            unsafe { GetLastError().0 }
+                        )));
+                    }
                 }
             }
             Ok(())

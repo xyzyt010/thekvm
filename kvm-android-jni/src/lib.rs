@@ -45,6 +45,42 @@ const CLICK_GUARD_MS: u64 = 70;
 /// becomes a pinch. Smaller changes are scroll jitter: treating them as
 /// pinch is what zoomed webpages while scrolling.
 const PINCH_ENTER_SCALE: f32 = 0.15;
+/// Density-independent pointer mapping. Java forwards touch positions in
+/// DP (physical pixels / display density), so one finger centimetre is
+/// ~63dp on every phone and tablet — the old raw-pixel feed made the
+/// same slider feel twice as fast on a 440dpi phone as on a 200dpi one.
+/// Desktop pixels travelled per dp at pointer gain 1.0 (before the
+/// velocity boost below); at the default gain 1.4 that is ~3.2 px/dp,
+/// the depth of the previous average device.
+const POINTER_DP_SCALE: f32 = 2.3;
+/// Smooth-wheel units per dp of two-finger travel at scroll gain 1.0.
+const SCROLL_DP_SCALE: f32 = 2.0;
+/// Crossing threshold: a two-finger swipe whose centre travels this far
+/// (dp) sideways crosses control to the next/previous connected
+/// computer — the phone equivalent of pushing the pointer through the
+/// shared edge to the neighbouring screen.
+const CROSS_SWIPE_MIN_DP: f32 = 130.0;
+
+/// Velocity boost for fast finger travel (desktop trackpads accelerate
+/// the same way): slow moves stay 1:1-precise, fast flicks travel
+/// further per centimetre. `speed` is smoothed finger speed in dp/s.
+fn accel_boost(speed_dp_s: f32) -> f32 {
+    1.0 + ((speed_dp_s - 300.0) / 1200.0).clamp(0.0, 1.3)
+}
+
+/// Which way a two-finger centre displacement crosses to another
+/// computer: -1 = previous, +1 = next, 0 = not a crossing swipe.
+/// Pure horizontal swipes only: vertical travel is scrolling.
+fn swipe_cross_direction(total_dx: f32, total_dy: f32) -> i32 {
+    if total_dx.abs() < CROSS_SWIPE_MIN_DP {
+        return 0;
+    }
+    if total_dx.abs() < 2.2 * total_dy.abs() {
+        return 0;
+    }
+    // Fingers sweep left = push through to the computer on the right.
+    if total_dx < 0.0 { 1 } else { -1 }
+}
 
 // ---------------------------------------------------------------------------
 // Bridge to Java: one JSON snapshot per update.
@@ -174,6 +210,15 @@ struct SettingsDto {
     horizontal_mode: bool,
 }
 
+/// One live session for the trackpad header: order is connection
+/// order (the crossing cycle order), `active` marks the driven one.
+#[derive(Clone, Serialize)]
+struct ConnectedDto {
+    name: String,
+    fingerprint: String,
+    active: bool,
+}
+
 #[derive(Serialize)]
 struct Snapshot {
     phase: String,
@@ -183,6 +228,7 @@ struct Snapshot {
     active: String,
     devices: Vec<DeviceDto>,
     remembered: Vec<RememberedDto>,
+    connected: Vec<ConnectedDto>,
     settings: SettingsDto,
 }
 
@@ -225,6 +271,9 @@ struct TouchState {
     dragging: bool,
     frac_dx: f32,
     frac_dy: f32,
+    /// Smoothed one-finger speed (dp/s) for the acceleration curve.
+    last_at: Option<Instant>,
+    speed_ema: f32,
 }
 
 struct GestureState {
@@ -241,6 +290,12 @@ struct GestureState {
     moved: f32,
     frac_x: f32,
     frac_y: f32,
+    /// Centre where the gesture began (dp): crossing swipes are
+    /// measured from here, and `crossed` latches one switch per gesture.
+    start_center: (f32, f32),
+    crossed: bool,
+    last_at: Option<Instant>,
+    speed_ema: f32,
 }
 
 impl Default for GestureState {
@@ -254,6 +309,10 @@ impl Default for GestureState {
             moved: 0.0,
             frac_x: 0.0,
             frac_y: 0.0,
+            start_center: (0.0, 0.0),
+            crossed: false,
+            last_at: None,
+            speed_ema: 0.0,
         }
     }
 }
@@ -289,6 +348,9 @@ struct Controller {
     reconnecting: AtomicBool,
     auto_disconnected: AtomicBool,
     devices: Mutex<Vec<DeviceDto>>,
+    /// Live sessions in connection order: the crossing cycle order for
+    /// two-finger swipe computer-switching and the header list.
+    session_order: Mutex<Vec<String>>,
 }
 
 impl Controller {
@@ -327,6 +389,7 @@ impl Controller {
             reconnecting: AtomicBool::new(false),
             auto_disconnected: AtomicBool::new(false),
             devices: Mutex::new(Vec::new()),
+            session_order: Mutex::new(Vec::new()),
         })
     }
 
@@ -381,14 +444,31 @@ impl Controller {
                 })
                 .collect()
         };
+        let active_fp = self.active.lock().unwrap().clone().unwrap_or_default();
+        let connected = {
+            let sessions = self.sessions.lock().unwrap();
+            self.session_order
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|fp| {
+                    sessions.get(fp).map(|device| ConnectedDto {
+                        name: device.name.clone(),
+                        fingerprint: fp.clone(),
+                        active: fp == &active_fp,
+                    })
+                })
+                .collect()
+        };
         let snapshot = Snapshot {
             phase: self.phase.lock().unwrap().clone(),
             status: self.status.lock().unwrap().clone(),
             connected_name: self.connected_name.lock().unwrap().clone(),
             reconnecting: self.reconnecting.load(Ordering::Relaxed),
-            active: self.active.lock().unwrap().clone().unwrap_or_default(),
+            active: active_fp,
             devices: self.devices.lock().unwrap().clone(),
             remembered,
+            connected,
             settings: SettingsDto {
                 pointer_speed: self.pointer_gain(),
                 scroll_speed: self.scroll_gain(),
@@ -464,6 +544,44 @@ impl Controller {
             self.connected_count()
         );
         self.emit();
+    }
+
+    /// Cross control to the next (+1) or previous (-1) connected
+    /// computer in session order — the two-finger swipe crossing, and
+    /// the trackpad header's Prev/Next buttons. No-op with <2 live.
+    fn switch_relative(&self, direction: i32) {
+        let order: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap();
+            self.session_order
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|fp| sessions.contains_key(fp.as_str()))
+                .cloned()
+                .collect()
+        };
+        if order.len() < 2 {
+            return;
+        }
+        let current = self.active.lock().unwrap().clone();
+        let index = current
+            .as_ref()
+            .and_then(|fp| order.iter().position(|candidate| candidate == fp))
+            .unwrap_or(0);
+        let len = order.len() as i32;
+        let next = order[((index as i32 + direction).rem_euclid(len)) as usize].clone();
+        self.activate(&next);
+        let name = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&next)
+            .map(|device| device.name.clone())
+            .unwrap_or_default();
+        self.set_status(format!(
+            "Live · Controlling {name} · {} connected · two-finger swipe sideways crosses to the next computer",
+            order.len()
+        ));
     }
 
     // ---- Feel settings -----------------------------------------------------
@@ -604,6 +722,8 @@ impl Controller {
                     touch.moved = 0.0;
                     touch.frac_dx = 0.0;
                     touch.frac_dy = 0.0;
+                    touch.last_at = None;
+                    touch.speed_ema = 0.0;
                     touch.multi = false;
                     touch.dragging = false;
                     self.multi_finger.store(false, Ordering::Relaxed);
@@ -640,10 +760,25 @@ impl Controller {
                 touch.moved += dx.abs() + dy.abs();
                 touch.points.insert(finger, (x, y));
                 if touch.points.len() == 1 && !self.multi_finger.load(Ordering::Relaxed) {
+                    // Velocity-tracked acceleration (dp in, desktop px
+                    // out): slow = precise 1:1 feel, fast flicks gain.
+                    let now = Instant::now();
+                    if let Some(last) = touch.last_at.replace(now) {
+                        let dt = now.duration_since(last).as_secs_f32();
+                        if dt > 0.001 {
+                            let speed = (dx.abs() + dy.abs()) / dt;
+                            touch.speed_ema = if touch.speed_ema <= 0.0 {
+                                speed
+                            } else {
+                                touch.speed_ema * 0.7 + speed * 0.3
+                            };
+                        }
+                    }
+                    let boost = accel_boost(touch.speed_ema);
+                    let factor = boost * self.pointer_gain() * POINTER_DP_SCALE;
                     let (rx, ry) = self.rotate(dx, dy);
-                    let gain = self.pointer_gain();
-                    let want_x = rx * gain + touch.frac_dx;
-                    let want_y = ry * gain + touch.frac_dy;
+                    let want_x = rx * factor + touch.frac_dx;
+                    let want_y = ry * factor + touch.frac_dy;
                     let out_dx = want_x.trunc() as i32;
                     let out_dy = want_y.trunc() as i32;
                     touch.frac_dx = want_x - out_dx as f32;
@@ -698,12 +833,16 @@ impl Controller {
         g.moved = 0.0;
         g.frac_x = 0.0;
         g.frac_y = 0.0;
+        g.start_center = (x, y);
+        g.crossed = false;
+        g.last_at = None;
+        g.speed_ema = 0.0;
         self.multi_finger.store(true, Ordering::Relaxed);
         self.cancel_pending();
     }
 
     fn gesture_update(&self, x: f32, y: f32, scale: f32) {
-        let (dx, dy, zoom, pinch_mode) = {
+        let (dx, dy, zoom, pinch_mode, boost) = {
             let mut g = self.gesture.lock().unwrap();
             if !g.active {
                 return;
@@ -717,11 +856,43 @@ impl Controller {
             if !g.pinch_mode && (scale - 1.0).abs() >= PINCH_ENTER_SCALE {
                 g.pinch_mode = true;
             }
+            // Crossing swipe: a long sideways two-finger travel (not a
+            // pinch, not yet crossed this gesture) hands control to
+            // the neighbouring connected computer, once per gesture.
+            // The rest of this gesture then sends nothing — the fingers
+            // are lifting off the old screen's trackpad, not scrolling
+            // the new one's page.
+            if !g.pinch_mode && !g.crossed {
+                let total_dx = x - g.start_center.0;
+                let total_dy = y - g.start_center.1;
+                let direction = swipe_cross_direction(total_dx, total_dy);
+                if direction != 0 && self.connected_count() >= 2 {
+                    g.crossed = true;
+                    drop(g);
+                    self.switch_relative(direction);
+                    return;
+                }
+            }
+            if g.crossed {
+                return;
+            }
+            let now = Instant::now();
+            if let Some(last) = g.last_at.replace(now) {
+                let dt = now.duration_since(last).as_secs_f32();
+                if dt > 0.001 {
+                    let speed = (dx.abs() + dy.abs()) / dt;
+                    g.speed_ema = if g.speed_ema <= 0.0 {
+                        speed
+                    } else {
+                        g.speed_ema * 0.7 + speed * 0.3
+                    };
+                }
+            }
             let zoom = if g.pinch_mode { raw_zoom } else { 0.0 };
-            (dx, dy, zoom, g.pinch_mode)
+            (dx, dy, zoom, g.pinch_mode, accel_boost(g.speed_ema))
         };
         let (rx, ry) = self.rotate(dx, dy);
-        let gain = self.scroll_gain();
+        let gain = self.scroll_gain() * SCROLL_DP_SCALE * boost;
         let natural = *self.natural_scroll.lock().unwrap();
         let want_x = if natural { -rx } else { rx } * gain;
         let want_y = if natural { -ry } else { ry } * gain;
@@ -902,6 +1073,7 @@ impl Controller {
                     motion_lane: false,
                     link_id: None,
                     udp_motion: false,
+                    overshoot_entry: false,
                 }),
             )
             .await?;
@@ -979,6 +1151,11 @@ impl Controller {
                 if let Some(old) = replaced {
                     old.session.close();
                 }
+                {
+                    let mut order = self.session_order.lock().unwrap();
+                    order.retain(|fp| fp != &fingerprint);
+                    order.push(fingerprint.clone());
+                }
                 *self.active.lock().unwrap() = Some(fingerprint.clone());
                 let mut store = self.store();
                 if !store.deleted.contains(&fingerprint) {
@@ -1031,6 +1208,10 @@ impl Controller {
                 device.session.close();
             }
         }
+        self.session_order
+            .lock()
+            .unwrap()
+            .retain(|fp| !targets.contains(fp));
         if !stops_active {
             self.emit();
             return;
@@ -1070,6 +1251,10 @@ impl Controller {
         if !removed {
             return;
         }
+        self.session_order
+            .lock()
+            .unwrap()
+            .retain(|fp| fp != fingerprint);
         if !self.auto_disconnected.load(Ordering::Relaxed)
             && !self.store().deleted.iter().any(|fp| fp == fingerprint)
         {
@@ -1110,12 +1295,14 @@ impl Controller {
         ));
     }
 
-    fn send_text(&self, text: String) {
+    /// Returns false when no computer is live, so Java can keep the
+    /// typed text instead of clearing a field whose text never sent.
+    fn send_text(&self, text: String) -> bool {
         let paste = *self.paste_mode.lock().unwrap();
         let Some(session) = self.active_session() else {
-            return;
+            return false;
         };
-        session.queue(WireMessage::TextInput { text, paste });
+        session.queue(WireMessage::TextInput { text, paste })
     }
 
     /// One press+release for the explicit Left/Right click buttons. Sent
@@ -1454,9 +1641,49 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeSendText(
     mut env: JNIEnv,
     _class: JClass,
     text: JString,
+) -> jboolean {
+    match controller() {
+        Some(controller) => controller.send_text(jstring(&mut env, text)) as jboolean,
+        None => 0,
+    }
+}
+
+/// `direction`: +1 next computer, -1 previous (two-finger swipe crossing
+/// and the header Prev/Next buttons share this path).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSwitchNext(
+    _env: JNIEnv,
+    _class: JClass,
+    direction: jint,
 ) {
     if let Some(controller) = controller() {
-        controller.send_text(jstring(&mut env, text));
+        controller.switch_relative(if direction < 0 { -1 } else { 1 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boost_is_calm_slow_and_capped_fast() {
+        assert_eq!(accel_boost(0.0), 1.0);
+        assert_eq!(accel_boost(300.0), 1.0);
+        assert!(accel_boost(900.0) > 1.4 && accel_boost(900.0) < 1.6);
+        assert_eq!(accel_boost(100_000.0), 2.3);
+    }
+
+    #[test]
+    fn crossing_swipe_needs_long_sideways_travel() {
+        // Fingers sweep left -> cross to the next computer (+1).
+        assert_eq!(swipe_cross_direction(-180.0, 10.0), 1);
+        // Fingers sweep right -> previous (-1).
+        assert_eq!(swipe_cross_direction(180.0, -10.0), -1);
+        // Short travel is a scroll wiggle, not a crossing.
+        assert_eq!(swipe_cross_direction(-60.0, 0.0), 0);
+        // Mostly-vertical travel scrolls; it must never cross.
+        assert_eq!(swipe_cross_direction(-200.0, 180.0), 0);
+        assert_eq!(swipe_cross_direction(0.0, -400.0), 0);
     }
 }
 

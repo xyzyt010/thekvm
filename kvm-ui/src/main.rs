@@ -271,6 +271,18 @@ fn main() -> Result<()> {
         ui.set_view(slint::SharedString::from("settings"));
         ui.set_settings_section(slint::SharedString::from("devices"));
     }
+    // First run ever: open on the graphical guide, exactly once. The
+    // seen marker is UI-local (like the theme), written by guide-done.
+    // THEKVM_START_VIEW=guide forces it for verification captures.
+    if std::env::var("THEKVM_START_VIEW").as_deref() == Ok("guide") {
+        ui.set_guide_return_view(slint::SharedString::from("main"));
+        ui.set_guide_page(0);
+        ui.set_view(slint::SharedString::from("guide"));
+    } else if !guide_seen() && std::env::var("THEKVM_START_VIEW").is_err() {
+        ui.set_guide_return_view(slint::SharedString::from("main"));
+        ui.set_guide_page(0);
+        ui.set_view(slint::SharedString::from("guide"));
+    }
     // Windows software-rendering repair: see spawn_repaint_guard.
     #[cfg(target_os = "windows")]
     spawn_repaint_guard(ui.as_weak());
@@ -1645,6 +1657,50 @@ fn main() -> Result<()> {
     ui.on_open_log_folder(move || {
         open_log_folder();
     });
+
+    // Logs viewer (Settings > General > Logs): tail the daemon/UI/link
+    // journals with a level filter. Registration is cheap; the file
+    // reads happen only on open/refresh/level-change.
+    {
+        let weak = ui.as_weak();
+        ui.on_refresh_logs(move || {
+            if let Some(ui) = weak.upgrade() {
+                let level = ui.get_log_level();
+                let (text, path) = read_log_tail(level);
+                ui.set_logs_text(SharedString::from(text));
+                ui.set_logs_path(SharedString::from(path));
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_set_log_level(move |level| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_log_level(level);
+                let (text, path) = read_log_tail(level);
+                ui.set_logs_text(SharedString::from(text));
+                ui.set_logs_path(SharedString::from(path));
+            }
+        });
+    }
+
+    // Guide completion: persist the seen marker (so first-run shows the
+    // tour exactly once) and return to wherever it was opened from.
+    {
+        let weak = ui.as_weak();
+        ui.on_guide_done(move || {
+            mark_guide_seen();
+            if let Some(ui) = weak.upgrade() {
+                let back = ui.get_guide_return_view();
+                ui.set_view(if back.is_empty() {
+                    SharedString::from("main")
+                } else {
+                    back
+                });
+                ui.set_guide_page(0);
+            }
+        });
+    }
 
     let weak = ui.as_weak();
     let disconnect_session = session_state.clone();
@@ -6730,6 +6786,152 @@ fn systemctl_unit_present(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// First-run guide marker (UI-local, next to ui.log).
+fn guide_seen_path() -> PathBuf {
+    data_dir().join("guide-seen.txt")
+}
+
+fn guide_seen() -> bool {
+    guide_seen_path().exists()
+}
+
+fn mark_guide_seen() {
+    let path = guide_seen_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, "seen\n");
+}
+
+/// Log level rank of one journal line (tracing's default format carries
+/// the level token). Lines without a token (continuations) rank INFO so
+/// multi-line messages stay attached to their first line.
+fn log_line_rank(line: &str) -> i32 {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR") {
+        3
+    } else if upper.contains("WARN") {
+        2
+    } else if upper.contains("DEBUG") || upper.contains("TRACE") {
+        0
+    } else {
+        1
+    }
+}
+
+/// Tail reader behind Settings > General > Logs (Deskflow-style): the
+/// daemon journal, this UI's journal and the newest link journal,
+/// last 150 lines each, level-filtered (0 all, 1 info+, 2 warn+,
+/// 3 error). Returns (canvas text, source list for the caption).
+fn read_log_tail(min_level: i32) -> (String, String) {
+    fn tail_lines(path: &std::path::Path, keep: usize, min_level: i32, out: &mut String) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let from = lines.len().saturating_sub(keep);
+        out.push_str(&format!("===== {} (latest {}) =====\n", path.display(), lines.len() - from));
+        let mut shown = 0usize;
+        for line in &lines[from..] {
+            if log_line_rank(line) < min_level {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            shown += 1;
+        }
+        if shown == 0 {
+            out.push_str("(no lines at this level)\n");
+        }
+        out.push('\n');
+    }
+
+    let data = data_dir();
+    let mut text = String::new();
+    let mut sources: Vec<String> = Vec::new();
+
+    // Daemon journal: the machine service log on Windows; the systemd
+    // journal on Linux (the service has no log file there).
+    #[cfg(target_os = "windows")]
+    {
+        let daemon_log = PathBuf::from(r"C:\ProgramData\TheKVM\Logs\daemon.log");
+        if daemon_log.exists() {
+            sources.push(daemon_log.display().to_string());
+            tail_lines(&daemon_log, 150, min_level, &mut text);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        sources.push("systemd journal · thekvmd.service".to_string());
+        text.push_str("===== systemd journal · thekvmd.service (latest 300) =====\n");
+        match std::process::Command::new("journalctl")
+            .args(["-u", "thekvmd", "-n", "300", "--no-pager", "-o", "short-iso"])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let body = String::from_utf8_lossy(&output.stdout);
+                let mut shown = 0usize;
+                for line in body.lines() {
+                    if log_line_rank(line) >= min_level {
+                        text.push_str(line);
+                        text.push('\n');
+                        shown += 1;
+                    }
+                }
+                if shown == 0 {
+                    text.push_str("(no lines at this level)\n");
+                }
+            }
+            Ok(output) => {
+                text.push_str(&format!(
+                    "(journalctl unavailable: {})\n",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) => {
+                text.push_str(&format!("(journalctl unavailable: {error})\n"));
+            }
+        }
+        text.push('\n');
+    }
+
+    let ui_log = data.join("ui.log");
+    if ui_log.exists() {
+        sources.push(ui_log.display().to_string());
+        tail_lines(&ui_log, 150, min_level, &mut text);
+    }
+
+    // Newest link journal (the supervised child's crossing records).
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&data) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("link-") && name.ends_with(".log") {
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                let replace = newest
+                    .as_ref()
+                    .is_none_or(|(at, _)| modified > *at);
+                if replace {
+                    newest = Some((modified, entry.path()));
+                }
+            }
+        }
+    }
+    if let Some((_, link_log)) = &newest {
+        sources.push(link_log.display().to_string());
+        tail_lines(link_log, 200, min_level, &mut text);
+    }
+
+    if text.trim().is_empty() {
+        text.push_str("No log files found yet. Start a connection and try Refresh.");
+    }
+    (text, sources.join("  ·  "))
+}
+
 /// Open the user state dir (ui.log lives here) in the OS file manager.
 /// Shared by the Settings button and the tray menu so both paths behave
 /// identically.
@@ -9247,5 +9449,19 @@ mod tests {
         assert!(local.contains("Disconnect"));
         assert!(mode_mismatch_guidance("peer is not paired", "x").is_none());
         assert!(mode_mismatch_guidance("link ended by this computer", "x").is_none());
+    }
+
+    #[test]
+    fn log_ranks_classify_journal_lines() {
+        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z ERROR kvm: boom"), 3);
+        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z WARN kvm: careful"), 2);
+        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z INFO kvm: fine"), 1);
+        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z DEBUG kvm: chatty"), 0);
+        // Continuation lines (no level token) stay at INFO so they are
+        // not silently dropped by the Info/Warning filters.
+        assert_eq!(super::log_line_rank("    at crate::foo (foo.rs:1)"), 1);
+        // The level filter ordering the Logs canvas uses.
+        assert!(super::log_line_rank("ERROR x") >= super::log_line_rank("WARN x"));
+        assert!(super::log_line_rank("WARN x") >= super::log_line_rank("INFO x"));
     }
 }

@@ -28,4 +28,23 @@
         <item name="cardCornerRadius">18dp</item>
         <item name="cardElevation">0dp</item>
     </style>
+
+    <!-- One button anatomy everywhere: 48dp touch height, 15sp bold,
+         14dp corners. Filled = the primary action; Outlined = its
+         neighbours, so a row reads as one family at any screen size. -->
+    <style name="Widget.TheKVM.Button" parent="Widget.Material3.Button">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">64dp</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="Widget.TheKVM.ButtonOutlined" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">64dp</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
 </resources>

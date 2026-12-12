@@ -29,6 +29,8 @@ public class MainActivity extends AppCompatActivity implements NativeBridge.List
             int id = item.getItemId();
             if (id == R.id.nav_trackpad) {
                 show(new TrackpadFragment());
+            } else if (id == R.id.nav_watch) {
+                show(new WatchFragment());
             } else if (id == R.id.nav_settings) {
                 show(new SettingsFragment());
             } else {

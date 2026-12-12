@@ -6,10 +6,11 @@ import android.view.MotionEvent;
 import android.view.View;
 
 /**
- * The trackpad surface. It does no gesture interpretation of its own: raw
- * pointers are forwarded to the engine, which owns the tap / drag / scroll /
- * pinch state machine (the same one proven in the Slint build). One finger
- * feeds the pointer; two fingers switch to the centre/scale gesture feed.
+ * The trackpad surface. Coordinates are converted to DP before they
+ * reach the engine: a finger centimetre is ~63dp on every device, so
+ * the pointer mapping (and the user's speed slider) means the same
+ * thing on a 200dpi tablet and a 440dpi phone. The engine owns the
+ * tap / drag / scroll / pinch / crossing state machine.
  */
 public class TrackpadView extends View {
 
@@ -21,17 +22,28 @@ public class TrackpadView extends View {
     private boolean twoFinger;
     private float startSpan = 1f;
     private boolean touched;
+    private final float density;
 
     public TrackpadView(Context context) {
         super(context);
+        density = Math.max(0.1f, context.getResources().getDisplayMetrics().density);
     }
 
     public TrackpadView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        density = Math.max(0.1f, context.getResources().getDisplayMetrics().density);
     }
 
     public void setListener(Listener listener) {
         this.listener = listener;
+    }
+
+    private float dpX(MotionEvent event, int index) {
+        return event.getX(index) / density;
+    }
+
+    private float dpY(MotionEvent event, int index) {
+        return event.getY(index) / density;
     }
 
     @Override
@@ -44,12 +56,12 @@ public class TrackpadView extends View {
         }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
-                Native.nativeTrackpad(0, event.getX(0), event.getY(0), event.getPointerId(0));
+                Native.nativeTrackpad(0, dpX(event, 0), dpY(event, 0), event.getPointerId(0));
                 break;
             }
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int index = event.getActionIndex();
-                Native.nativeTrackpad(0, event.getX(index), event.getY(index),
+                Native.nativeTrackpad(0, dpX(event, index), dpY(event, index),
                         event.getPointerId(index));
                 if (event.getPointerCount() == 2) {
                     twoFinger = true;
@@ -71,10 +83,10 @@ public class TrackpadView extends View {
                     // distance and shape (the "input doesn't go properly"
                     // feel on fast drags).
                     for (int h = 0; h < event.getHistorySize(); h++) {
-                        Native.nativeTrackpad(2, event.getHistoricalX(0, h),
-                                event.getHistoricalY(0, h), event.getPointerId(0));
+                        Native.nativeTrackpad(2, event.getHistoricalX(0, h) / density,
+                                event.getHistoricalY(0, h) / density, event.getPointerId(0));
                     }
-                    Native.nativeTrackpad(2, event.getX(0), event.getY(0), event.getPointerId(0));
+                    Native.nativeTrackpad(2, dpX(event, 0), dpY(event, 0), event.getPointerId(0));
                 }
                 break;
             }
@@ -95,7 +107,7 @@ public class TrackpadView extends View {
                     Native.nativeTrackpad(3, 0f, 0f, 0);
                     twoFinger = false;
                 } else {
-                    Native.nativeTrackpad(1, event.getX(0), event.getY(0),
+                    Native.nativeTrackpad(1, dpX(event, 0), dpY(event, 0),
                             event.getPointerId(0));
                 }
                 break;
@@ -118,11 +130,11 @@ public class TrackpadView extends View {
                 event.getY(0) - event.getY(1));
     }
 
-    private static float centerX(MotionEvent event) {
-        return (event.getX(0) + event.getX(1)) / 2f;
+    private float centerX(MotionEvent event) {
+        return (event.getX(0) + event.getX(1)) / 2f / density;
     }
 
-    private static float centerY(MotionEvent event) {
-        return (event.getY(0) + event.getY(1)) / 2f;
+    private float centerY(MotionEvent event) {
+        return (event.getY(0) + event.getY(1)) / 2f / density;
     }
 }
