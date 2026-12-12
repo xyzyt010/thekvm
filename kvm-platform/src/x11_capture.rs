@@ -1033,12 +1033,16 @@ impl X11Capture {
                 count_button_event(button_event(event.detail, false))
             }
             x11rb::protocol::Event::XinputRawMotion(event) => {
-                if self.grab_kind == GrabKind::Core {
-                    return None;
-                }
                 if self.is_own_source(event.sourceid) {
                     return None;
                 }
+                // Smooth-scroll valuators run BEFORE the Core-grab
+                // early-out below: servers that deliver raw events
+                // under a core grab keep smooth resolution while
+                // driving (the core stream alone would quantize every
+                // glide to whole detent button clicks). Pointer motion
+                // still stops at the Core check — the core stream owns
+                // it there, so nothing double-counts.
                 // Smooth-scroll valuators FIRST: a scroll gesture carries
                 // no pointer motion, and motion below derives nothing —
                 // but when both move, the wheel wins (a scroll that also
@@ -1062,6 +1066,9 @@ impl X11Capture {
                         });
                         return count_button_event(Some(wheel));
                     }
+                }
+                if self.grab_kind == GrabKind::Core {
+                    return None;
                 }
                 XI_MOTION.fetch_add(1, Ordering::Relaxed);
                 // Never-seen motion source: resolve its semantics once

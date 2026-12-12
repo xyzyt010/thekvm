@@ -348,6 +348,14 @@ fn main() -> Result<()> {
             .map(|state| state.mode.clone())
             .unwrap_or_else(|| "bidirectional".into()),
     ));
+    {
+        let state = mesh_state.lock().ok();
+        if let Some(state) = state.as_ref() {
+            ui.set_multi_h_edges(state.horizontal_edges);
+            ui.set_multi_v_edges(state.vertical_edges);
+            ui.set_wrap_edges(state.wrap_edges);
+        }
+    }
     refresh_grid_peers(&ui.as_weak(), &mesh_state);
 
     // A GUI-subsystem app has no console: without this hook any panicking
@@ -681,6 +689,7 @@ fn main() -> Result<()> {
         // arrangement mesh can draw role-accurate crossing arrows.
         let mut our_mode = Mode::Bidirectional;
         let mut peer_refresh_ticks: u32 = 0;
+        let mut mirror_ticks: u32 = 0;
         ui_log("poll thread started");
         loop {
             let iteration = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -755,6 +764,15 @@ fn main() -> Result<()> {
                         }
                         if status.active_session_count > 0 {
                             AUTOLINK_RETRY_ATTEMPTS.store(0, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // Received-grid mirror (split daemon/user dirs):
+                        // a mesh pushed BY a peer lands in the daemon
+                        // config; this machine's sender child reads the
+                        // user config — mirror the layout across so its
+                        // routing sees the same spatial grid.
+                        mirror_ticks = mirror_ticks.saturating_add(1);
+                        if mirror_ticks % 10 == 0 {
+                            mirror_received_layout();
                         }
                         let code_state = if status.pairing_code.is_empty() {
                             "station code unset"
@@ -2027,70 +2045,63 @@ fn main() -> Result<()> {
 
     let weak = ui.as_weak();
     let mesh_for_apply = mesh_state.clone();
+    let weak_for_apply = ui.as_weak();
     ui.on_apply_mesh(move || {
-        let entries = mesh_for_apply
-            .lock()
-            .ok()
-            .map(|state| state.entries.clone())
-            .unwrap_or_default();
-        let mode = mesh_for_apply
-            .lock()
-            .ok()
-            .map(|state| state.mode.clone())
-            .unwrap_or_else(|| "bidirectional".into());
-        let placed: Vec<MeshEntry> = entries
-            .into_iter()
-            .filter(|entry| entry.col >= 0 && entry.row >= 0)
-            .collect();
-        if placed.len() < 2 {
-            set_status(
-                &weak,
-                "Place at least two computers in the grid first".into(),
-            );
-            return;
-        }
-        let weak = weak.clone();
-        let _ = slint::invoke_from_event_loop({
-            let weak = weak.clone();
-            move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_mesh_applying(true);
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            save_mesh_layout_local(&placed);
-            let screens = placed
-                .iter()
-                .map(|entry| kvm_protocol::wire::MeshScreen {
-                    fingerprint_hex: entry.fingerprint.to_ascii_lowercase(),
-                    node_name: entry.name.clone(),
-                    col: entry.col,
-                    row: entry.row,
-                })
-                .collect::<Vec<_>>();
-            let mesh = kvm_protocol::wire::MeshConfig {
-                mode: mode.clone(),
-                screens,
-            };
-            let result = control_request(ControlRequest::PushMesh { mesh });
-            let message = match result {
-                Ok(ControlResponse::Applied { .. }) => format!(
-                    "Grid applied · {} computers · right edge wraps around",
-                    placed.len()
+        let (placed, mode, flags) = {
+            let state = mesh_for_apply.lock().ok();
+            match state.as_ref() {
+                Some(state) => (
+                    state
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.col >= 0 && entry.row >= 0)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    state.mode.clone(),
+                    (state.horizontal_edges, state.vertical_edges, state.wrap_edges),
                 ),
-                Ok(other) => format!("Mesh push unexpected reply: {other:?}"),
-                Err(error) => format!("Mesh push failed (saved locally): {error}"),
+                None => (Vec::new(), "bidirectional".to_owned(), (true, true, true)),
+            }
+        };
+        spawn_mesh_push(&weak_for_apply, placed, mode, flags);
+    });
+
+    // Spatial axis toggles (Devices multi-node): persist at once, and
+    // re-push the arrangement when a grid is already placed so live
+    // children pick the new gates up without another Apply press.
+    let mesh_for_axes = mesh_state.clone();
+    let weak_for_axes = ui.as_weak();
+    ui.on_apply_multi_edges(move |horizontal, vertical, wrap| {
+        let placed = {
+            let mut state = match mesh_for_axes.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
             };
-            ui_log(&format!("mesh: {message}"));
-            set_status(&weak, message);
-            let weak = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_mesh_applying(false);
-                }
-            });
-        });
+            state.horizontal_edges = horizontal;
+            state.vertical_edges = vertical;
+            state.wrap_edges = wrap;
+            save_mesh_state(&state);
+            state
+                .entries
+                .iter()
+                .filter(|entry| entry.col >= 0 && entry.row >= 0)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        if placed.len() >= 2 {
+            let mode = mesh_for_axes
+                .lock()
+                .ok()
+                .map(|state| state.mode.clone())
+                .unwrap_or_else(|| "bidirectional".to_owned());
+            spawn_mesh_push(&weak_for_axes, placed, mode, (horizontal, vertical, wrap));
+        } else {
+            set_status(
+                &weak_for_axes,
+                "Spatial edge settings saved — place computers in the grid, then press Apply"
+                    .into(),
+            );
+        }
     });
 
     let weak = ui.as_weak();
@@ -3532,12 +3543,26 @@ struct MeshStoreFile {
     multi_node: bool,
     mode: String,
     entries: Vec<MeshEntry>,
+    /// Spatial axis toggles (default ON when absent, like the daemon).
+    #[serde(default = "mesh_default_true")]
+    horizontal_edges: bool,
+    #[serde(default = "mesh_default_true")]
+    vertical_edges: bool,
+    #[serde(default = "mesh_default_true")]
+    wrap_edges: bool,
+}
+
+fn mesh_default_true() -> bool {
+    true
 }
 
 struct MeshState {
     multi_node: bool,
     mode: String,
     entries: Vec<MeshEntry>,
+    horizontal_edges: bool,
+    vertical_edges: bool,
+    wrap_edges: bool,
     grid_drag: Option<String>,
     grid_pending: String,
 }
@@ -3560,6 +3585,9 @@ fn load_mesh_state() -> MeshState {
             "bidirectional".to_owned()
         },
         entries: file.entries,
+        horizontal_edges: file.horizontal_edges,
+        vertical_edges: file.vertical_edges,
+        wrap_edges: file.wrap_edges,
         grid_drag: None,
         grid_pending: String::new(),
     }
@@ -3570,6 +3598,9 @@ fn save_mesh_state(state: &MeshState) {
         multi_node: state.multi_node,
         mode: state.mode.clone(),
         entries: state.entries.clone(),
+        horizontal_edges: state.horizontal_edges,
+        vertical_edges: state.vertical_edges,
+        wrap_edges: state.wrap_edges,
     };
     if let Ok(text) = serde_json::to_string_pretty(&file) {
         let _ = std::fs::write(mesh_store_path(), text);
@@ -3648,15 +3679,170 @@ fn refresh_grid_peers(weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<MeshState
     });
 }
 
-fn save_mesh_layout_local(entries: &[MeshEntry]) {
+/// Resolve display names/addresses + push the grid to every peer (and
+/// save the local layout). Runs the resolve on a worker thread: the
+/// peer book round-trip must never block the UI thread. Names come
+/// from the daemon's peer book (never fingerprint prefixes), so every
+/// receiver sees real device names and handoffs verify by name.
+fn spawn_mesh_push(
+    weak: &slint::Weak<AppWindow>,
+    placed: Vec<MeshEntry>,
+    mode: String,
+    flags: (bool, bool, bool),
+) {
+    if placed.len() < 2 {
+        set_status(
+            weak,
+            "Place at least two computers in the grid first".into(),
+        );
+        return;
+    }
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop({
+        let weak = weak.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_mesh_applying(true);
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let (horizontal, vertical, wrap) = flags;
+        // Resolve real names + dialable addresses from the peer book.
+        let book_peers = match control_request(ControlRequest::ListPeers) {
+            Ok(ControlResponse::Peers(peers)) => peers,
+            _ => Vec::new(),
+        };
+        let own_fingerprint = Identity::load_or_create(&data_dir())
+            .map(|identity| identity.fingerprint_hex().to_ascii_lowercase())
+            .unwrap_or_default();
+        let own_name = kvm_core::Config::load(&data_dir().join("config.json"))
+            .map(|config| config.device_name)
+            .unwrap_or_default();
+        let mut resolved: Vec<MeshEntry> = Vec::with_capacity(placed.len());
+        let mut screens: Vec<kvm_protocol::wire::MeshScreen> = Vec::with_capacity(placed.len());
+        for entry in &placed {
+            let fingerprint = entry.fingerprint.to_ascii_lowercase();
+            let is_me = !own_fingerprint.is_empty() && fingerprint == own_fingerprint;
+            let (name, address) = if is_me {
+                (
+                    if own_name.trim().is_empty() {
+                        entry.name.clone()
+                    } else {
+                        own_name.clone()
+                    },
+                    None,
+                )
+            } else if let Some(peer) = book_peers
+                .iter()
+                .find(|peer| peer.fingerprint_hex.eq_ignore_ascii_case(&fingerprint))
+            {
+                (
+                    if peer.name.trim().is_empty() {
+                        entry.name.clone()
+                    } else {
+                        peer.name.clone()
+                    },
+                    peer.address.clone(),
+                )
+            } else {
+                (entry.name.clone(), None)
+            };
+            let mut named = entry.clone();
+            named.name = name.clone();
+            resolved.push(named);
+            screens.push(kvm_protocol::wire::MeshScreen {
+                fingerprint_hex: fingerprint,
+                node_name: name,
+                col: entry.col,
+                row: entry.row,
+                address,
+            });
+        }
+        save_mesh_layout_local(&resolved, horizontal, vertical, wrap);
+        let mesh = kvm_protocol::wire::MeshConfig {
+            mode: mode.clone(),
+            screens,
+            horizontal_edges: horizontal,
+            vertical_edges: vertical,
+            wrap_edges: wrap,
+        };
+        let result = control_request(ControlRequest::PushMesh { mesh });
+        let message = match result {
+            Ok(ControlResponse::Applied { .. }) => format!(
+                "Grid applied · {} computers · outer edges wrap around",
+                placed.len()
+            ),
+            Ok(other) => format!("Mesh push unexpected reply: {other:?}"),
+            Err(error) => format!("Mesh push failed (saved locally): {error}"),
+        };
+        ui_log(&format!("mesh: {message}"));
+        set_status(&weak, message);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_mesh_applying(false);
+            }
+        });
+    });
+}
+
+/// Mirror a RECEIVED mesh layout (daemon config, written by
+/// apply_mesh_config on a push) into the user config the link child
+/// reads, so this machine's own sender routing uses the grid the
+/// pusher arranged. Called periodically from the status poll; a no-op
+/// when the layouts already agree.
+fn mirror_received_layout() {
+    let current = match control_request(ControlRequest::GetConfig) {
+        Ok(ControlResponse::Config(config)) => config,
+        _ => return,
+    };
+    if current.layout.screens.is_empty() {
+        return;
+    }
+    let user = kvm_core::Config::load(&data_dir().join("config.json")).unwrap_or_default();
+    if user.layout == current.layout {
+        return;
+    }
+    mirror_user_config(
+        &current.device_name,
+        current.mode,
+        current.allow_lock_screen_control,
+        current.clipboard_enabled,
+        None,
+        Some(current.layout.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    ui_log("mesh: mirrored received grid into user config for the link child");
+}
+
+fn save_mesh_layout_local(
+    entries: &[MeshEntry],
+    horizontal_edges: bool,
+    vertical_edges: bool,
+    wrap_edges: bool,
+) {
     let path = data_dir().join("config.json");
     let Ok(mut config) = kvm_core::Config::load(&path) else {
         return;
     };
+    // Self is identified by FINGERPRINT, never by name: a grid entry's
+    // display name can be a stale prefix, but the fingerprint is exact.
+    let own_fingerprint = Identity::load_or_create(&data_dir())
+        .map(|identity| identity.fingerprint_hex().to_ascii_lowercase())
+        .unwrap_or_default();
     let mut layout = kvm_core::Layout::default();
+    layout.horizontal_edges = horizontal_edges;
+    layout.vertical_edges = vertical_edges;
+    layout.wrap_edges = wrap_edges;
     let mut self_screen = None;
     for (index, entry) in entries.iter().enumerate() {
-        let is_me = config.device_name == entry.name;
+        let is_me = !own_fingerprint.is_empty()
+            && entry.fingerprint.eq_ignore_ascii_case(&own_fingerprint);
         layout.screens.push(kvm_core::Screen {
             id: kvm_core::ScreenId(index as u32 + 1),
             name: entry.name.clone(),
@@ -6819,10 +7005,37 @@ fn log_line_rank(line: &str) -> i32 {
     }
 }
 
+/// Concise-feed filter, Deskflow-style: the canvas shows only lines a
+/// user needs to diagnose a connection — session/link lifecycle,
+/// crossings, pairing, errors and warnings. Routine heartbeat chatter
+/// (clipboard relay offers, poll ticks, presence leases, repaint
+/// guards, scan summaries) is stripped at INFO rank; WARN/ERROR lines
+/// always pass, whatever they say.
+fn log_line_is_noise(rank: i32, line: &str) -> bool {
+    if rank >= 2 {
+        return false;
+    }
+    const NOISE: &[&str] = &[
+        "clipboard relay",
+        "poll:",
+        "poll thread",
+        "presence:",
+        "presence lease",
+        "repaint guard",
+        "discovery:",
+        "discovery sheet",
+        "startup scan",
+        "session: child inherits",
+        "clipboard: watching",
+    ];
+    NOISE.iter().any(|needle| line.contains(needle))
+}
+
 /// Tail reader behind Settings > General > Logs (Deskflow-style): the
 /// daemon journal, this UI's journal and the newest link journal,
-/// last 150 lines each, level-filtered (0 all, 1 info+, 2 warn+,
-/// 3 error). Returns (canvas text, source list for the caption).
+/// concisely filtered (see `log_line_is_noise`), level-filtered
+/// (0 all, 1 info+, 2 warn+, 3 error). Returns (canvas text, source
+/// list for the caption).
 fn read_log_tail(min_level: i32) -> (String, String) {
     fn tail_lines(path: &std::path::Path, keep: usize, min_level: i32, out: &mut String) {
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -6830,10 +7043,11 @@ fn read_log_tail(min_level: i32) -> (String, String) {
         };
         let lines: Vec<&str> = text.lines().collect();
         let from = lines.len().saturating_sub(keep);
-        out.push_str(&format!("===== {} (latest {}) =====\n", path.display(), lines.len() - from));
+        out.push_str(&format!("===== {} =====\n", path.display()));
         let mut shown = 0usize;
         for line in &lines[from..] {
-            if log_line_rank(line) < min_level {
+            let rank = log_line_rank(line);
+            if rank < min_level || log_line_is_noise(rank, line) {
                 continue;
             }
             out.push_str(line);
@@ -6857,7 +7071,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
         let daemon_log = PathBuf::from(r"C:\ProgramData\TheKVM\Logs\daemon.log");
         if daemon_log.exists() {
             sources.push(daemon_log.display().to_string());
-            tail_lines(&daemon_log, 150, min_level, &mut text);
+            tail_lines(&daemon_log, 80, min_level, &mut text);
         }
     }
     #[cfg(target_os = "linux")]
@@ -6872,7 +7086,8 @@ fn read_log_tail(min_level: i32) -> (String, String) {
                 let body = String::from_utf8_lossy(&output.stdout);
                 let mut shown = 0usize;
                 for line in body.lines() {
-                    if log_line_rank(line) >= min_level {
+                    let rank = log_line_rank(line);
+                    if rank >= min_level && !log_line_is_noise(rank, line) {
                         text.push_str(line);
                         text.push('\n');
                         shown += 1;
@@ -6898,7 +7113,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     let ui_log = data.join("ui.log");
     if ui_log.exists() {
         sources.push(ui_log.display().to_string());
-        tail_lines(&ui_log, 150, min_level, &mut text);
+        tail_lines(&ui_log, 60, min_level, &mut text);
     }
 
     // Newest link journal (the supervised child's crossing records).
@@ -6923,7 +7138,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     }
     if let Some((_, link_log)) = &newest {
         sources.push(link_log.display().to_string());
-        tail_lines(link_log, 200, min_level, &mut text);
+        tail_lines(link_log, 120, min_level, &mut text);
     }
 
     if text.trim().is_empty() {
@@ -9463,5 +9678,44 @@ mod tests {
         // The level filter ordering the Logs canvas uses.
         assert!(super::log_line_rank("ERROR x") >= super::log_line_rank("WARN x"));
         assert!(super::log_line_rank("WARN x") >= super::log_line_rank("INFO x"));
+    }
+
+    #[test]
+    fn logs_noise_filter_keeps_only_important_lines() {
+        // Heartbeat chatter is stripped at INFO rank...
+        assert!(super::log_line_is_noise(
+            1,
+            "1797\tclipboard relay: offered local text (93 bytes)"
+        ));
+        assert!(super::log_line_is_noise(
+            1,
+            "2026-12-12 INFO poll: first status ok (3 peers)"
+        ));
+        assert!(super::log_line_is_noise(
+            1,
+            "presence: daemon lease held; this computer is discoverable"
+        ));
+        // ...connection/crossing/session lines stay...
+        assert!(!super::log_line_is_noise(
+            1,
+            "2026-12-12 INFO kvm_daemon::service: edge push reaches router; opening crossing"
+        ));
+        assert!(!super::log_line_is_noise(
+            1,
+            "crossing record: homecoming warp target_x=8 verified_ok=true"
+        ));
+        assert!(!super::log_line_is_noise(
+            1,
+            "session verified with peerDESKTOP at 192.168.1.12"
+        ));
+        // ...and WARN/ERROR always pass, even when they mention noise words.
+        assert!(!super::log_line_is_noise(
+            3,
+            "ERROR clipboard relay: exploded"
+        ));
+        assert!(!super::log_line_is_noise(
+            2,
+            "WARN poll: status endpoint unreachable"
+        ));
     }
 }

@@ -224,6 +224,11 @@ pub struct MeshScreen {
     pub node_name: String,
     pub col: i32,
     pub row: i32,
+    /// Dialable address for this machine, when the pusher's book has
+    /// one (additive; older pushers omit it). Receivers pin it so
+    /// direct/chained spatial crossings to this neighbour can dial.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 /// Distribute an entire multi-node arrangement to a linked desktop.
@@ -238,6 +243,19 @@ pub struct MeshConfig {
     pub mode: String,
     #[serde(default)]
     pub screens: Vec<MeshScreen>,
+    /// Spatial axis gates (default ON for older pushers): horizontal
+    /// (left/right) and vertical (top/bottom) crossings, plus outer
+    /// edge wrap-around vs bare clamp.
+    #[serde(default = "default_mesh_true")]
+    pub horizontal_edges: bool,
+    #[serde(default = "default_mesh_true")]
+    pub vertical_edges: bool,
+    #[serde(default = "default_mesh_true")]
+    pub wrap_edges: bool,
+}
+
+fn default_mesh_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

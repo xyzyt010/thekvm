@@ -3409,12 +3409,13 @@ mod win32_hooks {
         };
         let delta = button_data as i16 as i32;
         let flags = u32::from(button_flags);
+        // One delta word serves both flags; a driver setting both would
+        // otherwise phantom-scroll diagonally. Vertical wins the anomaly.
         let mut x = 0;
         let mut y = 0;
         if flags & RI_MOUSE_WHEEL != 0 {
             y = delta;
-        }
-        if flags & RI_MOUSE_HWHEEL != 0 {
+        } else if flags & RI_MOUSE_HWHEEL != 0 {
             x = delta;
         }
         (x, y)
@@ -3532,93 +3533,130 @@ mod win32_hooks {
 
     /// Cross-source wheel dedup + own-echo oracle. Pure apart from the
     /// clock the caller passes in, so the windows are unit-tested.
+    ///
+    /// SUBTRACTIVE and magnitude-aware: the old signum-only version
+    /// dropped ANY same-sign tick inside the 20ms window, and at
+    /// trackpad report rates (~8-10ms) every other genuine tick landed
+    /// in its predecessor's window and died — speed-dependent dead
+    /// spots. Now each channel records its unmatched MAGNITUDE (travel
+    /// it forwarded that no counterpart has matched yet); a counterpart
+    /// tick consumes up to that magnitude and forwards only the
+    /// residual. One physical tick reported twice counts once; two
+    /// real ticks 8ms apart both count in full. Own SendInput echoes
+    /// are magnitude buckets on the raw channel, consumed the same way.
     #[derive(Debug, Default)]
     struct WheelDedup {
-        last_hook: Option<(std::time::Instant, i8, i8)>,
-        last_raw: Option<(std::time::Instant, i8, i8)>,
-        last_own: Option<std::time::Instant>,
+        hook_unmatched: Option<(std::time::Instant, i32, i32)>,
+        raw_unmatched: Option<(std::time::Instant, i32, i32)>,
+        own_echoes: std::collections::VecDeque<(std::time::Instant, i32, i32)>,
     }
 
     impl WheelDedup {
         const fn new() -> Self {
             Self {
-                last_hook: None,
-                last_raw: None,
-                last_own: None,
+                hook_unmatched: None,
+                raw_unmatched: None,
+                own_echoes: std::collections::VecDeque::new(),
             }
+        }
+
+        fn subtract(delta: i32, matched: i32) -> (i32, i32) {
+            if delta == 0 || matched == 0 || delta.signum() != matched.signum() {
+                return (delta, matched);
+            }
+            let consumed = delta.abs().min(matched.abs());
+            (
+                delta - delta.signum() * consumed,
+                matched - matched.signum() * consumed,
+            )
+        }
+
+        fn fresh(slot: &Option<(std::time::Instant, i32, i32)>, now: std::time::Instant) -> bool {
+            slot.is_some_and(|(at, _, _)| {
+                now.duration_since(at).as_millis() <= WHEEL_DEDUP_WINDOW_MS
+            })
         }
 
         /// Record a hook wheel receipt; tagged ones are our own echo and
-        /// only arm the echo oracle, never the dedup window.
+        /// only arm the echo buckets, never the dedup window.
         fn note_hook(&mut self, x: i32, y: i32, own: bool, now: std::time::Instant) {
             if own {
-                self.last_own = Some(now);
+                self.own_echoes
+                    .retain(|(at, _, _)| now.duration_since(*at).as_millis() <= WHEEL_ECHO_WINDOW_MS);
+                self.own_echoes.push_back((now, x, y));
+                while self.own_echoes.len() > 64 {
+                    self.own_echoes.pop_front();
+                }
                 return;
             }
-            self.last_hook = Some((now, x.signum() as i8, y.signum() as i8));
+            self.hook_unmatched = Some((now, x, y));
         }
 
-        /// Filter a hook tick against a just-seen raw tick (same gesture,
-        /// raw arrived first). Returns the surviving axes.
+        /// Filter a hook tick against unmatched raw travel (same gesture,
+        /// raw arrived first). Returns the surviving residual axes.
         fn filter_hook(&mut self, x: i32, y: i32, now: std::time::Instant) -> (i32, i32) {
-            let x = if self.raw_reported(x, true, now) {
-                0
-            } else {
-                x
-            };
-            let y = if self.raw_reported(y, false, now) {
-                0
-            } else {
-                y
-            };
-            if x != 0 || y != 0 {
-                self.last_hook = Some((now, x.signum() as i8, y.signum() as i8));
+            let (mut rx, mut ry) = (x, y);
+            if Self::fresh(&self.raw_unmatched, now) {
+                let (at, mx, my) = self.raw_unmatched.expect("fresh implies present");
+                let (nx, lx) = Self::subtract(rx, mx);
+                let (ny, ly) = Self::subtract(ry, my);
+                rx = nx;
+                ry = ny;
+                self.raw_unmatched = if lx != 0 || ly != 0 {
+                    Some((at, lx, ly))
+                } else {
+                    None
+                };
             }
-            (x, y)
+            self.hook_unmatched = if rx != 0 || ry != 0 {
+                Some((now, rx, ry))
+            } else {
+                None
+            };
+            (rx, ry)
         }
 
-        /// Filter a raw tick: drop our own echo, then drop per-axis the
-        /// tick the hook already reported. Returns the surviving axes.
+        /// Filter a raw/PTP tick: consume own-echo buckets, then the
+        /// hook's unmatched travel. Returns the surviving residual.
         fn filter_raw(&mut self, x: i32, y: i32, now: std::time::Instant) -> (i32, i32) {
-            if let Some(own) = self.last_own {
-                if now.duration_since(own).as_millis() <= WHEEL_ECHO_WINDOW_MS {
-                    return (0, 0);
+            let (mut rx, mut ry) = (x, y);
+            self.own_echoes
+                .retain(|(at, _, _)| now.duration_since(*at).as_millis() <= WHEEL_ECHO_WINDOW_MS);
+            let mut i = 0;
+            while i < self.own_echoes.len() {
+                let (at, mx, my) = self.own_echoes[i];
+                let (nx, lx) = Self::subtract(rx, mx);
+                let (ny, ly) = Self::subtract(ry, my);
+                rx = nx;
+                ry = ny;
+                if lx == 0 && ly == 0 {
+                    self.own_echoes.remove(i);
+                } else {
+                    self.own_echoes[i] = (at, lx, ly);
+                    i += 1;
+                }
+                if rx == 0 && ry == 0 {
+                    break;
                 }
             }
-            let x = if self.hook_reported(x, true, now) {
-                0
-            } else {
-                x
-            };
-            let y = if self.hook_reported(y, false, now) {
-                0
-            } else {
-                y
-            };
-            if x != 0 || y != 0 {
-                self.last_raw = Some((now, x.signum() as i8, y.signum() as i8));
+            if Self::fresh(&self.hook_unmatched, now) {
+                let (at, mx, my) = self.hook_unmatched.expect("fresh implies present");
+                let (nx, lx) = Self::subtract(rx, mx);
+                let (ny, ly) = Self::subtract(ry, my);
+                rx = nx;
+                ry = ny;
+                self.hook_unmatched = if lx != 0 || ly != 0 {
+                    Some((at, lx, ly))
+                } else {
+                    None
+                };
             }
-            (x, y)
-        }
-
-        fn hook_reported(&self, delta: i32, is_x: bool, now: std::time::Instant) -> bool {
-            let Some((at, sx, sy)) = self.last_hook else {
-                return false;
+            self.raw_unmatched = if rx != 0 || ry != 0 {
+                Some((now, rx, ry))
+            } else {
+                None
             };
-            let reported = if is_x { sx } else { sy };
-            delta != 0
-                && reported == delta.signum() as i8
-                && now.duration_since(at).as_millis() <= WHEEL_DEDUP_WINDOW_MS
-        }
-
-        fn raw_reported(&self, delta: i32, is_x: bool, now: std::time::Instant) -> bool {
-            let Some((at, sx, sy)) = self.last_raw else {
-                return false;
-            };
-            let reported = if is_x { sx } else { sy };
-            delta != 0
-                && reported == delta.signum() as i8
-                && now.duration_since(at).as_millis() <= WHEEL_DEDUP_WINDOW_MS
+            (rx, ry)
         }
     }
 
@@ -3686,6 +3724,11 @@ mod win32_hooks {
     fn ptp_pan_slot() -> std::sync::MutexGuard<'static, PtpPan> {
         static PAN: Mutex<PtpPan> = Mutex::new(PtpPan::new());
         PAN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ptp_pan_bank_slot() -> std::sync::MutexGuard<'static, (i32, i32)> {
+        static BANK: Mutex<(i32, i32)> = Mutex::new((0, 0));
+        BANK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn ptp_pinch_slot() -> std::sync::MutexGuard<'static, PtpPinch> {
@@ -4678,18 +4721,34 @@ mod win32_hooks {
                 tracing::info!("precision-touchpad pinch ended");
                 send(InputEvent::PinchEnd);
             }
-            let (x, y) = ptp_pan_slot().feed(&contacts);
+            let (pan_x, pan_y) = ptp_pan_slot().feed(&contacts);
             // A pinched gesture that just released must forward its pan
             // delta immediately; dropping this frame is what made a wobbly
             // horizontal pan feel like it "worked a few times then stopped".
+            // While a pinch is ENGAGED its pan travel is banked (not
+            // consumed-and-lost) and emitted merged on the release frame:
+            // a true pinch barely moves its midpoint, a wobbly mis-engage
+            // keeps the travel the user actually made.
             if pinching && !pinch_ended {
+                let mut bank = ptp_pan_bank_slot();
+                bank.0 = bank.0.saturating_add(pan_x);
+                bank.1 = bank.1.saturating_add(pan_y);
                 continue;
             }
-            // Vertical direction follows the local touchpad feel. Horizontal
-            // keeps the canonical cross-device sign (positive = right) so
-            // Windows, Linux and the Android controller all agree.
+            let (bank_x, bank_y) = {
+                let mut bank = ptp_pan_bank_slot();
+                let drained = (bank.0, bank.1);
+                *bank = (0, 0);
+                drained
+            };
+            let (x, y) = (pan_x.saturating_add(bank_x), pan_y.saturating_add(bank_y));
+            // BOTH axes follow the local touchpad feel (the user's
+            // ScrollDirection setting): under the default natural
+            // direction fingers-right scrolls left exactly as
+            // fingers-down scrolls up. Inverting only Y made horizontal
+            // pans run opposite to local feel while vertical matched.
             let (x, y) = if scroll_invert {
-                (x, y.saturating_neg())
+                (x.saturating_neg(), y.saturating_neg())
             } else {
                 (x, y)
             };
@@ -5235,6 +5294,34 @@ mod win32_hooks {
             // Genuine user scroll after the echo window passes through.
             let later = now + std::time::Duration::from_millis(100);
             assert_eq!(dedup.filter_raw(0, -45, later), (0, -45));
+        }
+
+        #[test]
+        fn wheel_dedup_rapid_genuine_ticks_survive() {
+            // The old signum-only dedup ate every second tick at
+            // trackpad report rates. Subtractive matching must forward
+            // each new tick in full once the prior one is matched.
+            let now = std::time::Instant::now();
+            let mut dedup = WheelDedup::new();
+            dedup.note_hook(0, 120, false, now);
+            assert_eq!(dedup.filter_raw(0, 120, now), (0, 0));
+            // Next genuine tick 8ms later (inside the old window): the
+            // hook copy already consumed its twin, so this is new.
+            let t1 = now + std::time::Duration::from_millis(8);
+            dedup.note_hook(0, 120, false, t1);
+            assert_eq!(dedup.filter_raw(0, 120, t1), (0, 0));
+            let t2 = now + std::time::Duration::from_millis(16);
+            assert_eq!(dedup.filter_raw(0, 120, t2), (0, 120));
+        }
+
+        #[test]
+        fn wheel_dedup_forwards_only_the_residual() {
+            // Hook reported 120, raw reports the same physical tick as
+            // 240: only the unmatched 120 is new travel.
+            let now = std::time::Instant::now();
+            let mut dedup = WheelDedup::new();
+            dedup.note_hook(0, 120, false, now);
+            assert_eq!(dedup.filter_raw(0, 240, now), (0, 120));
         }
 
         #[test]

@@ -268,14 +268,22 @@ impl TapDevice {
         } else if event.type_ == EV_SYN && event.code == SYN_REPORT {
             let snapshot: Vec<(i32, i32)> = self.contacts.values().copied().collect();
             let (zoom, ended) = self.pinch.feed(&snapshot);
-            // First SYN per poll wins: a flurry of frames resolves to at
-            // most one gesture event per backend poll either way.
-            if self.pending.is_none() {
-                if zoom != 0 {
-                    self.pending = Some(InputEvent::Pinch { delta: zoom });
-                } else if ended {
-                    self.pending = Some(InputEvent::PinchEnd);
+            // Accumulate across a poll flurry: successive SYN zoom
+            // deltas merge into the pending Pinch instead of later
+            // frames being dropped whole. A PinchEnd still lands when
+            // nothing is pending (an ended-with-zoom frame attaches its
+            // zoom and the next poll's empty feed re-reports the end is
+            // NOT guaranteed, so prefer keeping the zoom: the gesture
+            // end rides the following SYN's empty snapshot in practice).
+            if zoom != 0 {
+                match &mut self.pending {
+                    Some(InputEvent::Pinch { delta }) => {
+                        *delta = delta.saturating_add(zoom);
+                    }
+                    slot => *slot = Some(InputEvent::Pinch { delta: zoom }),
                 }
+            } else if ended && self.pending.is_none() {
+                self.pending = Some(InputEvent::PinchEnd);
             }
         }
     }

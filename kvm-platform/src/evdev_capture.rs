@@ -79,7 +79,7 @@ struct RawInputEvent {
     value: i32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct TouchpadState {
     mt_slot: usize,
     mt_slots: [(bool, i32, i32); 10],
@@ -93,6 +93,35 @@ struct TouchpadState {
     tap_max_move: i32,
     tap_two_finger: bool,
     right_click_remapped: bool,
+    /// Two-finger pan scaling: sensor units per wheel detent, from the
+    /// device's real ABS span at open (PTP parity: full span = 16
+    /// detents). 30.0 keeps the legacy x4-units behaviour when the
+    /// span query fails.
+    scroll_units_per_detent: f32,
+    scroll_frac_x: f32,
+    scroll_frac_y: f32,
+}
+
+impl Default for TouchpadState {
+    fn default() -> Self {
+        Self {
+            mt_slot: 0,
+            mt_slots: [(false, 0, 0); 10],
+            abs_x: 0,
+            abs_y: 0,
+            touch_down: false,
+            tool_fingers: 0,
+            last_single: None,
+            last_two_mid: None,
+            tap_start: None,
+            tap_max_move: 0,
+            tap_two_finger: false,
+            right_click_remapped: false,
+            scroll_units_per_detent: 30.0,
+            scroll_frac_x: 0.0,
+            scroll_frac_y: 0.0,
+        }
+    }
 }
 
 impl TouchpadState {
@@ -225,7 +254,13 @@ impl Device {
             is_mouse,
             is_touchpad,
             is_own_injector: false,
-            touchpad: TouchpadState::default(),
+            touchpad: {
+                let mut state = TouchpadState::default();
+                if is_touchpad {
+                    state.scroll_units_per_detent = abs_units_per_detent(&file);
+                }
+                state
+            },
             dx: 0,
             dy: 0,
             scroll_x_120ths: 0,
@@ -413,7 +448,12 @@ impl Device {
                         if let Some((lx, ly)) = self.touchpad.last_single {
                             let rdx = x - lx;
                             let rdy = y - ly;
-                            if rdx.abs() <= 300 && rdy.abs() <= 300 && (rdx != 0 || rdy != 0) {
+                            // No magnitude gate: a fast flick's first chunk
+                            // used to be discarded wholesale (and the anchor
+                            // moved past it), losing exactly the fastest
+                            // travel. Contact-count changes already reset
+                            // the anchor, so teleport protection is redundant.
+                            if rdx != 0 || rdy != 0 {
                                 let speed = rdx.abs().saturating_add(rdy.abs());
                                 let gain = if speed > 16 {
                                     4
@@ -445,19 +485,24 @@ impl Device {
                         if let Some((lmx, lmy)) = self.touchpad.last_two_mid {
                             let sx = mx - lmx;
                             let sy = my - lmy;
-                            if sx.abs() <= 300 && sy.abs() <= 300 && (sx != 0 || sy != 0) {
-                                // Two-finger pan in 120ths: moving fingers up
-                                // (sy < 0) scrolls up (+y), moving right
-                                // (sx > 0) scrolls right (+x). BOTH axes are
-                                // forwarded every frame: the old either/or
-                                // pick dropped the minority axis, so a
-                                // horizontal pan with any vertical wobble
-                                // lost its horizontal component entirely and
-                                // cross-OS horizontal scroll never arrived.
-                                self.scroll_y_120ths =
-                                    self.scroll_y_120ths.saturating_add((-sy).saturating_mul(4));
-                                self.scroll_x_120ths =
-                                    self.scroll_x_120ths.saturating_add(sx.saturating_mul(4));
+                            if sx != 0 || sy != 0 {
+                                // Two-finger pan in 120ths, span-normalized
+                                // (PTP parity): moving fingers up (sy < 0)
+                                // scrolls up (+y), moving right (sx > 0)
+                                // scrolls right (+x); fractional 120ths bank
+                                // across SYNs so slow glides never truncate.
+                                // BOTH axes forwarded every frame (the old
+                                // either/or pick dropped the minority axis).
+                                let per_unit =
+                                    120.0 / self.touchpad.scroll_units_per_detent.max(1.0);
+                                self.touchpad.scroll_frac_y += -sy as f32 * per_unit;
+                                self.touchpad.scroll_frac_x += sx as f32 * per_unit;
+                                let whole_y = self.touchpad.scroll_frac_y.trunc() as i32;
+                                let whole_x = self.touchpad.scroll_frac_x.trunc() as i32;
+                                self.touchpad.scroll_frac_y -= whole_y as f32;
+                                self.touchpad.scroll_frac_x -= whole_x as f32;
+                                self.scroll_y_120ths = self.scroll_y_120ths.saturating_add(whole_y);
+                                self.scroll_x_120ths = self.scroll_x_120ths.saturating_add(whole_x);
                             }
                         }
                         self.touchpad.last_two_mid = Some((mx, my));
@@ -472,16 +517,25 @@ impl Device {
                         dy: self.dy,
                     });
                 }
-                if self.scroll_x_120ths != 0 || self.scroll_y_120ths != 0 {
+                // Per-axis precedence: hi-res travel on an axis covers
+                // that axis's detent ticks this SYN; the OTHER axis's
+                // legacy detent still forwards (the old global-OR flush
+                // silently discarded a horizontal detent whenever any
+                // vertical hi-res arrived in the same SYN).
+                let flush_x = if self.scroll_x_120ths != 0 {
+                    self.scroll_x_120ths
+                } else {
+                    self.wheel_detent_x.saturating_mul(120)
+                };
+                let flush_y = if self.scroll_y_120ths != 0 {
+                    self.scroll_y_120ths
+                } else {
+                    self.wheel_detent_y.saturating_mul(120)
+                };
+                if flush_x != 0 || flush_y != 0 {
                     output.push(InputEvent::SmoothWheel {
-                        x: self.scroll_x_120ths,
-                        y: self.scroll_y_120ths,
-                    });
-                } else if self.wheel_detent_x != 0 || self.wheel_detent_y != 0 {
-                    // No hi-res this SYN: one legacy detent is one notch.
-                    output.push(InputEvent::SmoothWheel {
-                        x: self.wheel_detent_x.saturating_mul(120),
-                        y: self.wheel_detent_y.saturating_mul(120),
+                        x: flush_x,
+                        y: flush_y,
                     });
                 }
                 self.dx = 0;
@@ -1115,6 +1169,52 @@ const fn eviocgbit(event_type: u32, length: usize) -> IoctlRequest {
 
 const fn eviocgname(length: usize) -> IoctlRequest {
     ioc(IOC_READ, b'E' as u32, 0x06, length)
+}
+
+const fn eviocgabs(abs: u32) -> IoctlRequest {
+    ioc(IOC_READ, b'E' as u32, 0x40 + abs, 24)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+fn abs_span(file: &File, code: u16) -> Option<i32> {
+    let mut info = AbsInfo::default();
+    let result = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            eviocgabs(u32::from(code)),
+            &mut info as *mut AbsInfo,
+        )
+    };
+    if result < 0 {
+        return None;
+    }
+    let span = info.maximum.saturating_sub(info.minimum);
+    (span > 0).then_some(span)
+}
+
+/// Sensor units per wheel detent for two-finger pan: full span earns
+/// 16 detents (Windows PTP parity), clamped to a sane band. Falls back
+/// to the legacy 30 units/detent (x4 per unit) when unqueryable.
+fn abs_units_per_detent(file: &File) -> f32 {
+    let span = [abs_span(file, ABS_X), abs_span(file, ABS_Y)]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    if span <= 0 {
+        return 30.0;
+    }
+    (span as f32 / 16.0).clamp(8.0, 240.0)
 }
 
 #[cfg(test)]

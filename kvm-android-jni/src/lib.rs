@@ -290,6 +290,9 @@ struct GestureState {
     moved: f32,
     frac_x: f32,
     frac_y: f32,
+    /// Sub-detent pinch remainder: per-frame scale steps below one
+    /// detent (1/240) bank here instead of truncating away forever.
+    frac_zoom: f32,
     /// Centre where the gesture began (dp): crossing swipes are
     /// measured from here, and `crossed` latches one switch per gesture.
     start_center: (f32, f32),
@@ -309,6 +312,7 @@ impl Default for GestureState {
             moved: 0.0,
             frac_x: 0.0,
             frac_y: 0.0,
+            frac_zoom: 0.0,
             start_center: (0.0, 0.0),
             crossed: false,
             last_at: None,
@@ -833,6 +837,7 @@ impl Controller {
         g.moved = 0.0;
         g.frac_x = 0.0;
         g.frac_y = 0.0;
+        g.frac_zoom = 0.0;
         g.start_center = (x, y);
         g.crossed = false;
         g.last_at = None;
@@ -909,8 +914,15 @@ impl Controller {
         if !pinch_mode && (sx != 0 || sy != 0) {
             let _ = self.events.send(InputEvent::SmoothWheel { x: sx, y: sy });
         }
-        if pinch_mode && zoom.abs() >= 1.0 {
-            let _ = self.events.send(InputEvent::Pinch { delta: zoom as i32 });
+        if pinch_mode {
+            let mut g = self.gesture.lock().unwrap();
+            let want = zoom + g.frac_zoom;
+            let out = want.trunc() as i32;
+            g.frac_zoom = want - out as f32;
+            drop(g);
+            if out != 0 {
+                let _ = self.events.send(InputEvent::Pinch { delta: out });
+            }
         }
     }
 

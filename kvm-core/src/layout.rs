@@ -8,11 +8,41 @@ use serde::{Deserialize, Serialize};
 /// peer 2 (Swap sides only moves grid positions, never ids). Handoffs name
 /// screens by device name across the wire — numbers must never decide
 /// identity, because one side's numbering says nothing about the other's.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub screens: Vec<Screen>,
     /// Which screen is "me" (the one this config lives on).
     pub self_screen: Option<ScreenId>,
+    /// Spatial axis gates (multi-node grid): horizontal crossings
+    /// (Left/Right) and vertical crossings (Top/Bottom) can each be
+    /// turned off independently. Both default ON so existing layouts
+    /// keep crossing exactly as they did before the toggles existed.
+    #[serde(default = "default_true_axis")]
+    pub horizontal_edges: bool,
+    #[serde(default = "default_true_axis")]
+    pub vertical_edges: bool,
+    /// Wrap-around on the OUTER edges of a 3+-screen arrangement:
+    /// pushing off the far right of a row re-enters that row's first
+    /// screen from its left (and likewise on every outer edge,
+    /// including Top/Bottom columns). OFF = bare clamp at outer edges.
+    #[serde(default = "default_true_axis")]
+    pub wrap_edges: bool,
+}
+
+fn default_true_axis() -> bool {
+    true
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            screens: Vec::new(),
+            self_screen: None,
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +71,44 @@ pub struct Screen {
     /// screen has no peer fingerprint.
     #[serde(default)]
     pub peer_fingerprint: Option<String>,
+}
+
+/// One physical monitor's rectangle in signed virtual-screen coords
+/// (multi-monitor recognition, phase 0/1). Pure geometry used to map
+/// OS cursor truth to the monitor it sits on; routing adopts these
+/// per-monitor in a later phase. Legacy single-screen setups have one
+/// rect at the origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MonitorRect {
+    pub fn contains(&self, vx: i32, vy: i32) -> bool {
+        vx >= self.origin_x
+            && vy >= self.origin_y
+            && vx < self.origin_x + self.width as i32
+            && vy < self.origin_y + self.height as i32
+    }
+
+    /// Virtual point -> monitor-local pixel (None outside).
+    pub fn local_point(&self, vx: i32, vy: i32) -> Option<(u32, u32)> {
+        self.contains(vx, vy)
+            .then(|| ((vx - self.origin_x) as u32, (vy - self.origin_y) as u32))
+    }
+
+    /// Monitor-local pixel -> virtual point.
+    pub fn virtual_point(&self, lx: u32, ly: u32) -> (i32, i32) {
+        (self.origin_x + lx as i32, self.origin_y + ly as i32)
+    }
+}
+
+/// The monitor containing a signed virtual point, if any.
+pub fn containing_monitor(monitors: &[MonitorRect], vx: i32, vy: i32) -> Option<&MonitorRect> {
+    monitors.iter().find(|m| m.contains(vx, vy))
 }
 
 const fn default_screen_width() -> u32 {
@@ -89,6 +157,13 @@ impl Layout {
     /// Given my current cursor position and a movement crossing my edge,
     /// decide which neighbouring screen (if any) receives control.
     pub fn neighbor_for_edge(&self, me: ScreenId, edge: Edge) -> Option<ScreenId> {
+        // Spatial axis toggles: a disabled axis has no neighbours at
+        // all (the router then clamps at that edge, like a bare desk edge).
+        match edge {
+            Edge::Left | Edge::Right if !self.horizontal_edges => return None,
+            Edge::Top | Edge::Bottom if !self.vertical_edges => return None,
+            _ => {}
+        }
         let mine = self.screens.iter().find(|s| s.id == me)?;
         let (dx, dy) = match edge {
             Edge::Left => (-1, 0),
@@ -138,21 +213,46 @@ impl Layout {
         // computer on a row re-enters the first computer's left edge (and
         // vice versa). Two-device links deliberately keep strict clamping —
         // wrapping there would let a right-edge brush teleport home.
-        if self.screens.len() >= 3 {
-            let row: Vec<&Screen> = self.screens.iter().filter(|s| s.y == mine.y).collect();
-            let min_x = row.iter().map(|s| s.x).min();
-            let max_x = row.iter().map(|s| s.x).max();
-            let wrapped = match edge {
-                Edge::Right if max_x == Some(mine.x) => min_x,
-                Edge::Left if min_x == Some(mine.x) => max_x,
-                _ => None,
-            };
-            if let Some(x) = wrapped {
-                return self
-                    .screens
-                    .iter()
-                    .find(|s| s.x == x && s.y == mine.y)
-                    .map(|s| s.id);
+        if self.wrap_edges && self.screens.len() >= 3 {
+            match edge {
+                Edge::Left | Edge::Right => {
+                    let row: Vec<&Screen> =
+                        self.screens.iter().filter(|s| s.y == mine.y).collect();
+                    let min_x = row.iter().map(|s| s.x).min();
+                    let max_x = row.iter().map(|s| s.x).max();
+                    let wrapped = match edge {
+                        Edge::Right if max_x == Some(mine.x) => min_x,
+                        Edge::Left if min_x == Some(mine.x) => max_x,
+                        _ => None,
+                    };
+                    if let Some(x) = wrapped {
+                        return self
+                            .screens
+                            .iter()
+                            .find(|s| s.x == x && s.y == mine.y)
+                            .map(|s| s.id);
+                    }
+                }
+                Edge::Top | Edge::Bottom => {
+                    // Same wrap on columns: the bottom of the last row
+                    // re-enters the top of the first row (and vice versa).
+                    let col: Vec<&Screen> =
+                        self.screens.iter().filter(|s| s.x == mine.x).collect();
+                    let min_y = col.iter().map(|s| s.y).min();
+                    let max_y = col.iter().map(|s| s.y).max();
+                    let wrapped = match edge {
+                        Edge::Bottom if max_y == Some(mine.y) => min_y,
+                        Edge::Top if min_y == Some(mine.y) => max_y,
+                        _ => None,
+                    };
+                    if let Some(y) = wrapped {
+                        return self
+                            .screens
+                            .iter()
+                            .find(|s| s.x == mine.x && s.y == y)
+                            .map(|s| s.id);
+                    }
+                }
             }
         }
         None
@@ -247,6 +347,9 @@ impl Layout {
                 },
             ],
             self_screen: Some(SELF_SCREEN_ID),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         }
     }
 
@@ -1694,6 +1797,15 @@ impl EdgeRouter {
             && (self.edge_mode == EdgeMode::Single || self.double_style == DoubleEdgeStyle::Mirror)
         {
             edge.opposite()
+        } else if matches!(edge, Edge::Top | Edge::Bottom)
+            && self.layout.neighbor_for_edge(from, edge) == Some(local)
+        {
+            // Vertical FACING return (the peer sits directly above/below
+            // home): exiting the peer's Bottom must land on THIS
+            // screen's Top — the edge that faces the peer — not on its
+            // Bottom. Non-facing vertical reports (peer beside home)
+            // keep the same-edge mapping pinned by the existing tests.
+            edge.opposite()
         } else {
             edge
         };
@@ -2179,6 +2291,9 @@ mod tests {
                 screen(3, "c", 2, 0),
             ],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         assert_eq!(
             layout.neighbor_for_edge(ScreenId(3), Edge::Right),
@@ -2192,6 +2307,9 @@ mod tests {
         let two = Layout {
             screens: vec![screen(1, "a", 0, 0), screen(2, "b", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         assert_eq!(two.neighbor_for_edge(ScreenId(2), Edge::Right), None);
     }
@@ -2201,6 +2319,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         assert_eq!(layout.validate(), Ok(()));
         assert_eq!(
@@ -2210,17 +2331,171 @@ mod tests {
         assert_eq!(layout.neighbor_for_edge(ScreenId(1), Edge::Left), None);
     }
 
+    fn spatial_2x2() -> Layout {
+        Layout {
+            screens: vec![
+                screen(1, "tl", 0, 0),
+                screen(2, "tr", 1, 0),
+                screen(3, "bl", 0, 1),
+                screen(4, "br", 1, 1),
+            ],
+            self_screen: Some(ScreenId(3)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
+        }
+    }
+
+    #[test]
+    fn monitor_rect_maps_signed_virtual_points() {
+        let rects = [
+            MonitorRect {
+                origin_x: -1920,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                origin_x: 0,
+                origin_y: -1080,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(
+            containing_monitor(&rects, -5, 100).map(|m| m.origin_x),
+            Some(-1920)
+        );
+        assert_eq!(
+            containing_monitor(&rects, 100, -5).map(|m| m.origin_y),
+            Some(-1080)
+        );
+        assert_eq!(containing_monitor(&rects, 5000, 100), None);
+        let top = containing_monitor(&rects, 100, -5).unwrap();
+        assert_eq!(top.local_point(100, -5), Some((100, 1075)));
+        assert_eq!(top.virtual_point(100, 1075), (100, -5));
+    }
+
+    #[test]
+    fn spatial_grid_finds_all_four_neighbours() {
+        let layout = spatial_2x2();
+        // This PC is bottom-left (3): 1 above, 4 right.
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(3), Edge::Top),
+            Some(ScreenId(1))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(3), Edge::Right),
+            Some(ScreenId(4))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(1), Edge::Bottom),
+            Some(ScreenId(3))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(2), Edge::Bottom),
+            Some(ScreenId(4))
+        );
+    }
+
+    #[test]
+    fn axis_toggles_gate_their_directions_only() {
+        let mut layout = spatial_2x2();
+        layout.vertical_edges = false;
+        assert_eq!(layout.neighbor_for_edge(ScreenId(3), Edge::Top), None);
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(3), Edge::Right),
+            Some(ScreenId(4))
+        );
+        let mut layout = spatial_2x2();
+        layout.horizontal_edges = false;
+        assert_eq!(layout.neighbor_for_edge(ScreenId(3), Edge::Right), None);
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(3), Edge::Top),
+            Some(ScreenId(1))
+        );
+    }
+
+    #[test]
+    fn outer_edges_wrap_by_row_and_column_until_disabled() {
+        let layout = spatial_2x2();
+        // Right edge of 2 (top-right) wraps to the left edge of 1;
+        // right edge of 4 wraps to the left edge of 3. Same on columns:
+        // bottom of 3 wraps to the top of 1, top of 2 wraps to 4.
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(2), Edge::Right),
+            Some(ScreenId(1))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(4), Edge::Right),
+            Some(ScreenId(3))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(3), Edge::Bottom),
+            Some(ScreenId(1))
+        );
+        assert_eq!(
+            layout.neighbor_for_edge(ScreenId(2), Edge::Top),
+            Some(ScreenId(4))
+        );
+        let mut clamped = spatial_2x2();
+        clamped.wrap_edges = false;
+        assert_eq!(clamped.neighbor_for_edge(ScreenId(2), Edge::Right), None);
+        assert_eq!(clamped.neighbor_for_edge(ScreenId(3), Edge::Bottom), None);
+        // Facing neighbours still cross with wrap off.
+        assert_eq!(
+            clamped.neighbor_for_edge(ScreenId(3), Edge::Top),
+            Some(ScreenId(1))
+        );
+    }
+
+    #[test]
+    fn facing_vertical_return_lands_on_the_facing_edge() {
+        // Self at bottom-left (0,1), peer directly above at (0,0).
+        let mut peer = screen(2, "above", 0, 0);
+        peer.peer_fingerprint = Some("ab".repeat(32));
+        let layout = Layout {
+            screens: vec![screen(1, "me", 0, 1), peer],
+            self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
+        };
+        let mut router = EdgeRouter::new(layout).unwrap();
+        router.place_local_cursor(960, 12).unwrap();
+        let _ = router.route(InputEvent::MouseMove { dx: 0, dy: -5000 });
+        let remote = router.active_remote().expect("drive must be active");
+        let _ = router.route(InputEvent::MouseMove { dx: 0, dy: -300 });
+        // Peer exits ITS bottom (toward home): the return must land on
+        // THIS screen's TOP edge (the facing edge), not its bottom.
+        let landed = router.return_from_peer_report(remote, (0, 5)).unwrap();
+        assert_eq!(landed.1, RETURN_INSET_PX);
+        assert_eq!(router.post_return_edge, Some(Edge::Top));
+    }
+
     #[test]
     fn rejects_duplicate_positions_and_missing_self() {
         let duplicate = Layout {
             screens: vec![screen(1, "one", 0, 0), screen(2, "two", 0, 0)],
             self_screen: None,
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         assert!(duplicate.validate().is_err());
 
         let missing_self = Layout {
             screens: vec![screen(1, "one", 0, 0)],
             self_screen: Some(ScreenId(9)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         assert!(missing_self.validate().is_err());
     }
@@ -2233,6 +2508,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), right],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         // Crossing runs start at the border (see PHANTOM_START_GUARD_PX):
@@ -2385,6 +2663,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         // Seeded at the facing edge: the fresh-entry gate holds the
@@ -2415,6 +2696,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.place_local_cursor(960, 540).unwrap();
@@ -2442,6 +2726,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.place_local_cursor(1915, 540).unwrap();
@@ -2466,6 +2753,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         // Controller (re)starts with the pointer already parked at the
@@ -2502,6 +2792,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         // Seed at the facing edge (gate on, like a (re)start there).
@@ -2530,6 +2823,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.place_local_cursor(1900, 540).unwrap();
@@ -2571,6 +2867,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.place_local_cursor(1900, 540).unwrap();
@@ -3208,6 +3507,9 @@ mod tests {
                 },
             ],
             self_screen: Some(ScreenId(2)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.place_local_cursor(20, 540).unwrap();
@@ -3495,6 +3797,9 @@ mod tests {
                 },
             ],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.set_edge_mode(EdgeMode::Double);
@@ -3685,6 +3990,9 @@ mod tests {
                 },
             ],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         // Exit right from near the edge (crossing runs start there).
@@ -4269,6 +4577,9 @@ mod tests {
         let layout = Layout {
             screens: vec![screen(1, "main", 0, 0), screen(2, "right", 1, 0)],
             self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         assert!(matches!(

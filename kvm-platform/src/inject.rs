@@ -1718,6 +1718,12 @@ mod win32_inject {
         pressed_buttons: Mutex<BTreeSet<MouseButton>>,
         absolute: Mutex<AbsoluteState>,
         pinch: Mutex<PinchTouch>,
+        /// Scroll travel beyond the per-call 100-notch bound, in
+        /// 120ths (x, y). Carried into the next wheel call instead of
+        /// being clamped away: a >100-notch delta only arrives after
+        /// a stall merged a whole glide, and dropping its tail made
+        /// long scrolls fall short of the sender's distance.
+        wheel_debt: Mutex<(i32, i32)>,
     }
 
     /// Ballistics-proof absolute-motion state. Windows applies pointer
@@ -1987,6 +1993,7 @@ mod win32_inject {
                 pressed_buttons: Mutex::new(BTreeSet::new()),
                 absolute: Mutex::new(AbsoluteState::default()),
                 pinch: Mutex::new(PinchTouch::default()),
+                wheel_debt: Mutex::new((0, 0)),
             })
         }
 
@@ -2372,11 +2379,11 @@ mod win32_inject {
                 }
                 // Detent wheel: one WHEEL_DELTA (120) per detent, both axes.
                 InputEvent::Wheel(delta) => {
-                    wheel_inputs(delta.y as i32 * 120, delta.x as i32 * 120)
+                    self.wheel_with_debt(delta.y as i32 * 120, delta.x as i32 * 120)
                 }
                 // Touchpad smooth scroll: already in 120ths, injected raw so
                 // apps receive the same fine motion as local scrolling.
-                InputEvent::SmoothWheel { x, y } => wheel_inputs(y, x),
+                InputEvent::SmoothWheel { x, y } => self.wheel_with_debt(y, x),
                 // Native OS-level pinch (see inject_pinch): a real two-finger
                 // touch gesture at the cursor — every gesture-aware app
                 // responds exactly as to a local trackpad pinch. Touch
@@ -2549,6 +2556,12 @@ mod win32_inject {
             // failed, stranding a held button that reads as "clicks dead"
             // while motion keeps injecting. A stuck modifier/drag is the
             // freeze shape; collect the first error but always finish.
+            if let Ok(mut debt) = self.wheel_debt.lock() {
+                *debt = (0, 0);
+            }
+            if let Ok(mut debt) = self.wheel_debt.lock() {
+                *debt = (0, 0);
+            }
             self.end_pinch();
             let keys = self
                 .pressed_keys
@@ -2592,6 +2605,28 @@ mod win32_inject {
     impl Drop for Win32Injector {
         fn drop(&mut self) {
             let _ = self.release_all();
+        }
+    }
+
+    impl Win32Injector {
+        /// Wheel injection with debt carry: merge banked travel, send
+        /// at most the per-call bound (100 notches/axis, see
+        /// `wheel_chunks`), and bank the remainder for the next call
+        /// instead of clamping it away.
+        fn wheel_with_debt(&self, vertical_120ths: i32, horizontal_120ths: i32) -> Vec<INPUT> {
+            const BOUND: i32 = 120 * 100;
+            let mut debt = self
+                .wheel_debt
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let total_y = debt.1.saturating_add(vertical_120ths);
+            let total_x = debt.0.saturating_add(horizontal_120ths);
+            let send_y = total_y.clamp(-BOUND, BOUND);
+            let send_x = total_x.clamp(-BOUND, BOUND);
+            debt.1 = total_y - send_y;
+            debt.0 = total_x - send_x;
+            drop(debt);
+            wheel_inputs(send_y, send_x)
         }
     }
 

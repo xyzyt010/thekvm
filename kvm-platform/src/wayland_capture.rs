@@ -291,20 +291,26 @@ fn translate_event(event: Event, accumulator: &mut EventAccumulator) -> Option<I
             })
         }
         Event::Pointer(PointerEvent::Axis { axis, value, .. }) => {
-            // libei axis values are already in 120ths; keep sub-detent
-            // touchpad motion (take_integer banks the fraction) and emit
-            // smooth units, never truncated detents.
+            // libei continuous axis values are logical PIXEL units, not
+            // 120ths (only AxisDiscrete120 is 120ths): scale ~8px per
+            // detent into 120ths and bank the fraction. Vertical sign:
+            // libei/Wayland positive = scroll DOWN, SmoothWheel positive
+            // = up — negate Y (X is right-positive in both). The scale
+            // is a calibration constant needing on-device confirmation.
+            const AXIS_120THS_PER_UNIT: f64 = 8.0;
+            let value = value * AXIS_120THS_PER_UNIT;
             let (x, y) = match axis {
-                0 => (0, take_integer(&mut accumulator.wheel_y, value)),
+                0 => (0, take_integer(&mut accumulator.wheel_y, -value)),
                 1 => (take_integer(&mut accumulator.wheel_x, value), 0),
                 _ => return None,
             };
             (x != 0 || y != 0).then_some(InputEvent::SmoothWheel { x, y })
         }
         Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
+            // Already 120ths; vertical still needs the sign flip.
             let value = f64::from(value);
             let (x, y) = match axis {
-                0 => (0, take_integer(&mut accumulator.wheel_y, value)),
+                0 => (0, take_integer(&mut accumulator.wheel_y, -value)),
                 1 => (take_integer(&mut accumulator.wheel_x, value), 0),
                 _ => return None,
             };

@@ -99,53 +99,30 @@ component ChevronGlyph inherits Rectangle {
     }
 }
 
-// Settings gear that can genuinely turn: the software renderer ignores
-// Path rotation (see SpinnerArc/ChevronGlyph), so the eight teeth are
-// straight strokes whose endpoints are recomputed from `spin` every
-// frame. The ring and hub are rotation-invariant circles; the teeth
-// carry the motion. Pressing Settings spins +20deg clockwise, then the
-// spring timer returns it to 0deg counter-clockwise.
+// The original minimal gear, restored: same outline path as before.
+// Rotation is baked: `spin` (0..20deg, animated on hover) selects among
+// pre-rotated literal paths every 2deg — the software renderer ignores
+// Path transforms, and per-point expressions overflow the Slint
+// compiler, so the points are rotated here at build-design time.
 component GearGlyph inherits Rectangle {
-    in property <angle> spin: 0deg;
+    in-out property <angle> spin: 0deg;
     in property <color> glyph-color: Theme.text;
+    animate spin { duration: 250ms; easing: ease-out; }
     width: 27px;
     height: 27px;
     background: transparent;
-    // Outer ring (r=7.8 about centre 12,12 in a 24 viewBox).
     Path {
-        width: 100%; height: 100%;
-        viewbox-width: 24; viewbox-height: 24;
-        stroke: root.glyph-color;
-        stroke-width: 1.7px;
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
         fill: transparent;
-        commands: "M 12 4.2 A 7.8 7.8 0 1 1 12 19.8 A 7.8 7.8 0 1 1 12 4.2";
-    }
-    // Hub hole (r=3.3).
-    Path {
-        width: 100%; height: 100%;
-        viewbox-width: 24; viewbox-height: 24;
         stroke: root.glyph-color;
-        stroke-width: 1.7px;
-        fill: transparent;
-        commands: "M 12 8.7 A 3.3 3.3 0 1 1 12 15.3 A 3.3 3.3 0 1 1 12 8.7";
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: root.spin <= 1deg ? "M 19.14 12.94 C 19.18 12.64 19.20 12.33 19.20 12.00 C 19.20 11.68 19.18 11.36 19.13 11.06 L 21.16 9.48 C 21.34 9.34 21.39 9.07 21.28 8.87 L 19.36 5.55 C 19.24 5.33 18.99 5.26 18.77 5.33 L 16.38 6.29 C 15.88 5.91 15.35 5.59 14.76 5.35 L 14.40 2.81 C 14.36 2.57 14.16 2.40 13.92 2.40 L 10.08 2.40 C 9.84 2.40 9.65 2.57 9.61 2.81 L 9.25 5.35 C 8.66 5.59 8.12 5.92 7.63 6.29 L 5.24 5.33 C 5.02 5.25 4.77 5.33 4.65 5.55 L 2.74 8.87 C 2.62 9.08 2.66 9.34 2.86 9.48 L 4.89 11.06 C 4.84 11.36 4.80 11.69 4.80 12.00 C 4.80 12.31 4.82 12.64 4.87 12.94 L 2.84 14.52 C 2.66 14.66 2.61 14.93 2.72 15.13 L 4.64 18.45 C 4.76 18.67 5.01 18.74 5.23 18.67 L 7.62 17.71 C 8.12 18.09 8.65 18.41 9.24 18.65 L 9.60 21.19 C 9.65 21.43 9.84 21.60 10.08 21.60 L 13.92 21.60 C 14.16 21.60 14.36 21.43 14.39 21.19 L 14.75 18.65 C 15.34 18.41 15.88 18.09 16.37 17.71 L 18.76 18.67 C 18.98 18.75 19.23 18.67 19.35 18.45 L 21.27 15.13 C 21.39 14.91 21.34 14.66 21.15 14.52 L 19.12 12.94 Z M 12.00 15.60 C 10.02 15.60 8.40 13.98 8.40 12.00 C 8.40 10.02 10.02 8.40 12.00 8.40 C 13.98 8.40 15.60 10.02 15.60 12.00 C 15.60 13.98 13.98 15.60 12.00 15.60 Z" : root.spin <= 3deg ? "M 19.10 13.19 C 19.15 12.89 19.18 12.58 19.20 12.25 C 19.21 11.93 19.20 11.61 19.16 11.31 L 21.24 9.80 C 21.43 9.67 21.49 9.40 21.38 9.20 L 19.58 5.81 C 19.47 5.59 19.22 5.51 19.00 5.57 L 16.58 6.45 C 16.09 6.05 15.57 5.71 14.99 5.45 L 14.72 2.90 C 14.69 2.66 14.49 2.48 14.25 2.47 L 10.42 2.34 C 10.18 2.33 9.98 2.49 9.93 2.73 L 9.48 5.26 C 8.89 5.48 8.33 5.79 7.83 6.14 L 5.48 5.10 C 5.26 5.01 5.01 5.08 4.88 5.30 L 2.85 8.55 C 2.73 8.75 2.76 9.02 2.95 9.16 L 4.93 10.81 C 4.87 11.11 4.82 11.44 4.80 11.75 C 4.79 12.06 4.80 12.39 4.84 12.69 L 2.76 14.20 C 2.57 14.33 2.51 14.60 2.62 14.80 L 4.42 18.19 C 4.53 18.41 4.78 18.49 5.00 18.43 L 7.42 17.55 C 7.91 17.95 8.43 18.29 9.01 18.55 L 9.28 21.10 C 9.32 21.34 9.51 21.52 9.75 21.53 L 13.58 21.66 C 13.82 21.67 14.03 21.51 14.07 21.27 L 14.52 18.74 C 15.11 18.52 15.67 18.22 16.17 17.86 L 18.52 18.90 C 18.74 18.99 18.99 18.92 19.12 18.70 L 21.16 15.45 C 21.28 15.24 21.24 14.98 21.06 14.84 L 19.08 13.19 Z M 11.87 15.60 C 9.90 15.53 8.33 13.85 8.40 11.87 C 8.47 9.90 10.15 8.33 12.13 8.40 C 14.10 8.47 15.67 10.15 15.60 12.13 C 15.53 14.10 13.85 15.67 11.87 15.60 Z" : root.spin <= 5deg ? "M 19.06 13.44 C 19.12 13.14 19.16 12.83 19.18 12.50 C 19.20 12.18 19.21 11.86 19.18 11.56 L 21.31 10.13 C 21.50 10.00 21.57 9.73 21.48 9.52 L 19.79 6.08 C 19.69 5.85 19.44 5.76 19.22 5.82 L 16.77 6.61 C 16.30 6.20 15.79 5.84 15.22 5.56 L 15.04 3.00 C 15.01 2.76 14.82 2.57 14.58 2.56 L 10.75 2.29 C 10.51 2.27 10.31 2.43 10.26 2.67 L 9.72 5.17 C 9.12 5.37 8.55 5.66 8.04 6.00 L 5.72 4.87 C 5.51 4.78 5.25 4.84 5.12 5.05 L 2.98 8.23 C 2.85 8.43 2.87 8.69 3.06 8.85 L 4.97 10.57 C 4.90 10.86 4.84 11.19 4.82 11.50 C 4.80 11.81 4.79 12.14 4.82 12.44 L 2.69 13.87 C 2.50 14.00 2.43 14.27 2.52 14.48 L 4.21 17.92 C 4.31 18.15 4.56 18.24 4.78 18.18 L 7.23 17.39 C 7.70 17.80 8.21 18.16 8.78 18.44 L 8.96 21.00 C 9.00 21.24 9.18 21.43 9.42 21.44 L 13.25 21.71 C 13.49 21.73 13.70 21.57 13.74 21.33 L 14.28 18.83 C 14.88 18.63 15.45 18.35 15.96 18.00 L 18.28 19.13 C 18.49 19.22 18.75 19.16 18.88 18.95 L 21.03 15.77 C 21.16 15.56 21.13 15.31 20.95 15.15 L 19.04 13.43 Z M 11.75 15.59 C 9.77 15.45 8.27 13.72 8.41 11.75 C 8.55 9.77 10.28 8.27 12.25 8.41 C 14.23 8.55 15.73 10.28 15.59 12.25 C 15.45 14.23 13.72 15.73 11.75 15.59 Z" : root.spin <= 7deg ? "M 19.00 13.68 C 19.07 13.39 19.13 13.08 19.16 12.75 C 19.19 12.43 19.21 12.11 19.19 11.81 L 21.37 10.45 C 21.57 10.33 21.64 10.07 21.56 9.86 L 19.99 6.35 C 19.90 6.12 19.66 6.03 19.43 6.07 L 16.95 6.78 C 16.50 6.35 16.00 5.98 15.44 5.67 L 15.35 3.11 C 15.33 2.87 15.15 2.68 14.91 2.65 L 11.09 2.25 C 10.86 2.23 10.65 2.38 10.58 2.61 L 9.96 5.10 C 9.35 5.28 8.78 5.55 8.25 5.86 L 5.97 4.66 C 5.76 4.56 5.51 4.61 5.36 4.82 L 3.12 7.92 C 2.98 8.12 2.99 8.38 3.17 8.54 L 5.03 10.32 C 4.95 10.62 4.87 10.94 4.84 11.25 C 4.81 11.56 4.79 11.89 4.81 12.19 L 2.63 13.55 C 2.43 13.67 2.36 13.93 2.44 14.14 L 4.01 17.65 C 4.10 17.88 4.34 17.97 4.57 17.93 L 7.05 17.22 C 7.50 17.65 8.00 18.02 8.56 18.33 L 8.65 20.89 C 8.68 21.13 8.85 21.32 9.09 21.35 L 12.91 21.75 C 13.14 21.77 13.36 21.63 13.42 21.39 L 14.04 18.90 C 14.65 18.72 15.22 18.46 15.75 18.14 L 18.03 19.34 C 18.24 19.44 18.49 19.39 18.64 19.18 L 20.89 16.08 C 21.03 15.88 21.01 15.62 20.84 15.46 L 18.98 13.68 Z M 11.62 15.58 C 9.65 15.37 8.21 13.59 8.42 11.62 C 8.63 9.65 10.41 8.21 12.38 8.42 C 14.35 8.63 15.79 10.41 15.58 12.38 C 15.37 14.35 13.59 15.79 11.62 15.58 Z" : root.spin <= 9deg ? "M 18.94 13.92 C 19.02 13.63 19.08 13.33 19.13 13.00 C 19.17 12.69 19.20 12.37 19.19 12.06 L 21.42 10.78 C 21.62 10.67 21.71 10.41 21.63 10.19 L 20.19 6.64 C 20.10 6.40 19.86 6.30 19.63 6.34 L 17.13 6.96 C 16.69 6.51 16.21 6.12 15.66 5.80 L 15.66 3.23 C 15.65 2.99 15.48 2.79 15.24 2.76 L 11.43 2.23 C 11.20 2.19 10.99 2.33 10.91 2.57 L 10.20 5.03 C 9.58 5.19 9.00 5.44 8.47 5.74 L 6.23 4.45 C 6.03 4.34 5.77 4.39 5.62 4.59 L 3.27 7.61 C 3.12 7.80 3.12 8.07 3.30 8.23 L 5.09 10.08 C 5.00 10.37 4.91 10.69 4.87 11.00 C 4.83 11.30 4.80 11.63 4.81 11.94 L 2.58 13.22 C 2.38 13.33 2.29 13.59 2.37 13.81 L 3.81 17.36 C 3.90 17.60 4.14 17.70 4.37 17.66 L 6.87 17.04 C 7.31 17.49 7.79 17.88 8.34 18.20 L 8.34 20.77 C 8.36 21.01 8.52 21.21 8.76 21.24 L 12.57 21.77 C 12.80 21.81 13.02 21.67 13.09 21.43 L 13.80 18.97 C 14.42 18.81 14.99 18.57 15.53 18.26 L 17.77 19.55 C 17.97 19.66 18.23 19.61 18.38 19.41 L 20.74 16.39 C 20.89 16.19 20.88 15.93 20.71 15.77 L 18.92 13.92 Z M 11.50 15.56 C 9.54 15.29 8.16 13.46 8.44 11.50 C 8.71 9.54 10.54 8.16 12.50 8.44 C 14.46 8.71 15.84 10.54 15.56 12.50 C 15.29 14.46 13.46 15.84 11.50 15.56 Z" : root.spin <= 11deg ? "M 18.87 14.17 C 18.96 13.88 19.03 13.58 19.09 13.25 C 19.15 12.94 19.18 12.62 19.18 12.31 L 21.46 11.11 C 21.66 11.00 21.76 10.75 21.68 10.53 L 20.37 6.93 C 20.29 6.69 20.05 6.58 19.83 6.61 L 17.30 7.14 C 16.88 6.68 16.41 6.27 15.87 5.93 L 15.96 3.37 C 15.96 3.12 15.79 2.92 15.56 2.88 L 11.78 2.21 C 11.54 2.17 11.32 2.31 11.24 2.53 L 10.45 4.97 C 9.82 5.11 9.23 5.34 8.69 5.62 L 6.50 4.26 C 6.30 4.14 6.04 4.18 5.88 4.37 L 3.42 7.31 C 3.27 7.50 3.26 7.76 3.44 7.93 L 5.16 9.84 C 5.06 10.13 4.96 10.44 4.91 10.75 C 4.86 11.06 4.82 11.38 4.82 11.69 L 2.54 12.89 C 2.34 13.00 2.24 13.25 2.32 13.47 L 3.63 17.07 C 3.71 17.31 3.95 17.42 4.17 17.39 L 6.70 16.86 C 7.12 17.32 7.59 17.73 8.13 18.07 L 8.04 20.63 C 8.05 20.88 8.21 21.08 8.44 21.12 L 12.22 21.79 C 12.46 21.83 12.69 21.70 12.76 21.47 L 13.55 19.03 C 14.18 18.89 14.76 18.67 15.31 18.38 L 17.50 19.74 C 17.70 19.86 17.96 19.82 18.12 19.63 L 20.59 16.69 C 20.74 16.50 20.74 16.24 20.57 16.07 L 18.85 14.16 Z M 11.37 15.55 C 9.42 15.20 8.11 13.32 8.45 11.37 C 8.80 9.42 10.68 8.11 12.63 8.45 C 14.58 8.80 15.89 10.68 15.55 12.63 C 15.20 14.58 13.32 15.89 11.37 15.55 Z" : root.spin <= 13deg ? "M 18.79 14.40 C 18.89 14.12 18.97 13.82 19.04 13.50 C 19.11 13.18 19.16 12.87 19.17 12.56 L 21.48 11.44 C 21.69 11.34 21.79 11.09 21.73 10.87 L 20.54 7.22 C 20.47 6.98 20.24 6.86 20.01 6.88 L 17.47 7.33 C 17.06 6.85 16.61 6.43 16.08 6.07 L 16.26 3.51 C 16.27 3.27 16.11 3.06 15.87 3.01 L 12.12 2.21 C 11.88 2.16 11.66 2.29 11.57 2.51 L 10.69 4.92 C 10.07 5.04 9.47 5.25 8.91 5.51 L 6.77 4.07 C 6.58 3.95 6.31 3.97 6.15 4.16 L 3.59 7.01 C 3.43 7.19 3.42 7.46 3.58 7.63 L 5.24 9.60 C 5.13 9.89 5.02 10.20 4.96 10.50 C 4.89 10.81 4.84 11.13 4.83 11.44 L 2.52 12.56 C 2.31 12.66 2.21 12.91 2.27 13.13 L 3.46 16.78 C 3.53 17.02 3.76 17.14 3.99 17.12 L 6.53 16.67 C 6.94 17.15 7.39 17.57 7.92 17.93 L 7.74 20.49 C 7.74 20.74 7.89 20.94 8.13 20.99 L 11.88 21.79 C 12.12 21.84 12.35 21.71 12.43 21.49 L 13.31 19.08 C 13.93 18.96 14.53 18.76 15.09 18.49 L 17.23 19.93 C 17.42 20.05 17.69 20.03 17.85 19.84 L 20.42 16.99 C 20.58 16.80 20.58 16.54 20.43 16.37 L 18.77 14.40 Z M 11.25 15.52 C 9.31 15.11 8.07 13.19 8.48 11.25 C 8.89 9.31 10.81 8.07 12.75 8.48 C 14.69 8.89 15.93 10.81 15.52 12.75 C 15.11 14.69 13.19 15.93 11.25 15.52 Z" : root.spin <= 15deg ? "M 18.70 14.64 C 18.81 14.36 18.91 14.06 18.99 13.74 C 19.06 13.43 19.12 13.12 19.15 12.81 L 21.50 11.77 C 21.71 11.68 21.82 11.43 21.76 11.21 L 20.70 7.52 C 20.64 7.28 20.41 7.15 20.18 7.17 L 17.63 7.52 C 17.24 7.03 16.80 6.59 16.29 6.22 L 16.55 3.66 C 16.57 3.42 16.42 3.21 16.19 3.15 L 12.46 2.22 C 12.23 2.16 12.00 2.28 11.90 2.50 L 10.94 4.88 C 10.31 4.97 9.71 5.16 9.14 5.40 L 7.05 3.89 C 6.86 3.76 6.60 3.78 6.43 3.96 L 3.77 6.72 C 3.61 6.90 3.58 7.16 3.74 7.34 L 5.33 9.37 C 5.21 9.65 5.09 9.96 5.01 10.26 C 4.94 10.56 4.88 10.88 4.85 11.19 L 2.50 12.23 C 2.29 12.32 2.18 12.57 2.24 12.79 L 3.30 16.48 C 3.36 16.72 3.59 16.85 3.82 16.83 L 6.37 16.48 C 6.76 16.97 7.20 17.41 7.71 17.78 L 7.45 20.34 C 7.44 20.58 7.58 20.79 7.81 20.85 L 11.54 21.78 C 11.77 21.84 12.01 21.72 12.10 21.50 L 13.06 19.12 C 13.69 19.03 14.29 18.85 14.86 18.60 L 16.95 20.11 C 17.14 20.24 17.40 20.22 17.57 20.04 L 20.24 17.28 C 20.41 17.10 20.42 16.84 20.27 16.66 L 18.68 14.63 Z M 11.13 15.49 C 9.21 15.01 8.03 13.05 8.51 11.13 C 8.99 9.21 10.95 8.03 12.87 8.51 C 14.79 8.99 15.97 10.95 15.49 12.87 C 15.01 14.79 13.05 15.97 11.13 15.49 Z" : root.spin <= 17deg ? "M 18.60 14.87 C 18.73 14.59 18.83 14.30 18.92 13.98 C 19.01 13.68 19.08 13.36 19.11 13.06 L 21.50 12.10 C 21.71 12.02 21.83 11.77 21.78 11.55 L 20.85 7.83 C 20.80 7.58 20.58 7.45 20.35 7.45 L 17.78 7.72 C 17.41 7.22 16.99 6.76 16.49 6.37 L 16.84 3.83 C 16.87 3.59 16.72 3.37 16.49 3.30 L 12.80 2.24 C 12.57 2.18 12.34 2.29 12.24 2.51 L 11.19 4.85 C 10.56 4.92 9.95 5.09 9.37 5.31 L 7.34 3.73 C 7.15 3.59 6.89 3.60 6.71 3.77 L 3.96 6.44 C 3.79 6.61 3.76 6.87 3.91 7.06 L 5.42 9.14 C 5.29 9.41 5.16 9.72 5.08 10.02 C 4.99 10.31 4.92 10.64 4.89 10.94 L 2.50 11.90 C 2.29 11.98 2.17 12.23 2.22 12.45 L 3.15 16.17 C 3.20 16.42 3.42 16.55 3.65 16.55 L 6.22 16.28 C 6.59 16.78 7.01 17.24 7.51 17.63 L 7.16 20.17 C 7.14 20.42 7.28 20.63 7.51 20.70 L 11.20 21.76 C 11.43 21.82 11.67 21.72 11.76 21.49 L 12.81 19.15 C 13.44 19.08 14.05 18.92 14.63 18.69 L 16.66 20.27 C 16.85 20.41 17.11 20.40 17.29 20.23 L 20.05 17.56 C 20.22 17.39 20.24 17.13 20.10 16.94 L 18.59 14.87 Z M 11.01 15.46 C 9.10 14.91 7.99 12.91 8.54 11.01 C 9.09 9.10 11.09 7.99 12.99 8.54 C 14.90 9.09 16.01 11.09 15.46 12.99 C 14.91 14.90 12.91 16.01 11.01 15.46 Z" : root.spin <= 19deg ? "M 18.50 15.10 C 18.63 14.83 18.75 14.54 18.85 14.22 C 18.95 13.92 19.03 13.61 19.07 13.31 L 21.49 12.43 C 21.70 12.36 21.84 12.12 21.79 11.89 L 20.99 8.14 C 20.95 7.89 20.73 7.75 20.50 7.75 L 17.93 7.92 C 17.57 7.41 17.17 6.94 16.68 6.53 L 17.12 4.00 C 17.16 3.76 17.02 3.54 16.79 3.46 L 13.14 2.28 C 12.91 2.20 12.68 2.31 12.57 2.52 L 11.44 4.83 C 10.80 4.87 10.19 5.02 9.61 5.22 L 7.63 3.57 C 7.45 3.42 7.19 3.42 7.00 3.59 L 4.16 6.16 C 3.98 6.32 3.94 6.58 4.09 6.78 L 5.53 8.91 C 5.39 9.18 5.25 9.48 5.15 9.78 C 5.06 10.07 4.97 10.39 4.93 10.69 L 2.51 11.57 C 2.30 11.64 2.16 11.88 2.21 12.11 L 3.01 15.86 C 3.05 16.11 3.27 16.25 3.50 16.25 L 6.07 16.08 C 6.43 16.59 6.83 17.06 7.32 17.47 L 6.88 20.00 C 6.85 20.24 6.98 20.46 7.21 20.54 L 10.86 21.72 C 11.09 21.80 11.33 21.70 11.43 21.48 L 12.56 19.17 C 13.20 19.13 13.81 18.99 14.39 18.78 L 16.37 20.43 C 16.55 20.58 16.81 20.58 17.00 20.41 L 19.85 17.84 C 20.03 17.67 20.06 17.42 19.92 17.22 L 18.48 15.09 Z M 10.89 15.42 C 9.00 14.81 7.96 12.77 8.58 10.89 C 9.19 9.00 11.23 7.96 13.11 8.58 C 15.00 9.19 16.04 11.23 15.42 13.11 C 14.81 15.00 12.77 16.04 10.89 15.42 Z" : "M 18.39 15.33 C 18.53 15.06 18.65 14.77 18.77 14.46 C 18.88 14.16 18.97 13.85 19.02 13.56 L 21.47 12.76 C 21.69 12.69 21.83 12.46 21.79 12.23 L 21.12 8.46 C 21.08 8.21 20.87 8.06 20.64 8.05 L 18.07 8.13 C 17.73 7.60 17.34 7.12 16.87 6.70 L 17.40 4.19 C 17.44 3.95 17.31 3.72 17.09 3.64 L 13.48 2.32 C 13.25 2.24 13.02 2.33 12.90 2.55 L 11.69 4.81 C 11.05 4.83 10.43 4.96 9.85 5.14 L 7.93 3.42 C 7.75 3.27 7.49 3.26 7.30 3.43 L 4.37 5.89 C 4.18 6.05 4.13 6.31 4.27 6.51 L 5.64 8.68 C 5.49 8.95 5.34 9.25 5.23 9.54 C 5.13 9.83 5.03 10.15 4.98 10.44 L 2.53 11.24 C 2.31 11.31 2.17 11.54 2.21 11.77 L 2.88 15.54 C 2.92 15.79 3.13 15.94 3.36 15.95 L 5.93 15.87 C 6.27 16.40 6.66 16.88 7.13 17.30 L 6.60 19.81 C 6.57 20.06 6.69 20.28 6.91 20.36 L 10.52 21.68 C 10.75 21.76 10.99 21.67 11.10 21.45 L 12.31 19.19 C 12.95 19.17 13.56 19.05 14.15 18.86 L 16.07 20.58 C 16.25 20.73 16.51 20.74 16.70 20.57 L 19.64 18.11 C 19.83 17.95 19.87 17.69 19.74 17.50 L 18.37 15.32 Z M 10.77 15.38 C 8.91 14.71 7.94 12.63 8.62 10.77 C 9.29 8.91 11.37 7.94 13.23 8.62 C 15.09 9.29 16.06 11.37 15.38 13.23 C 14.71 15.09 12.63 16.06 10.77 15.38 Z";
     }
-    // Eight teeth, r 6.4 -> 10.4, endpoints recomputed from spin.
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 45deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 45deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 45deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 45deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 90deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 90deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 90deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 90deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 135deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 135deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 135deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 135deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 180deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 180deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 180deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 180deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 225deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 225deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 225deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 225deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 270deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 270deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 270deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 270deg)) * 100) / 100); }
-    Path { width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24; stroke: root.glyph-color; stroke-width: 3.2px; stroke-line-cap: round; fill: transparent;
-        commands: "M " + (round((12 + 6.4 * cos(root.spin + 315deg)) * 100) / 100) + " " + (round((12 + 6.4 * sin(root.spin + 315deg)) * 100) / 100) + " L " + (round((12 + 10.4 * cos(root.spin + 315deg)) * 100) / 100) + " " + (round((12 + 10.4 * sin(root.spin + 315deg)) * 100) / 100); }
 }
 
 // Single source of truth for both themes (same palette as the Android
@@ -559,7 +536,13 @@ component KvmButton inherits Rectangle {
     label := Text {
         width: parent.width;
         text: root.text;
-        color: (root.primary || root.danger) && root.enabled ? #ffffff : Theme.text;
+        // Contrast: bright green fill takes near-black text in the dark
+        // theme (white on #22c55e is only ~2.5:1); white stays correct
+        // on the light theme's deeper green. Danger red keeps white.
+        color: !root.enabled ? Theme.text
+            : root.primary ? (Theme.dark ? #052e16 : #ffffff)
+            : root.danger ? #ffffff
+            : Theme.text;
         font-size: 15px;
         font-weight: 600;
         vertical-alignment: center;
@@ -641,7 +624,7 @@ component DeviceDropdown inherits Rectangle {
         text: root.labels.length > 0 && root.current-index >= 0 && root.current-index < root.labels.length
             ? root.labels[root.current-index] : "No nearby computers";
         color: root.labels.length > 0 ? Theme.text : Theme.faint;
-        font-size: 15px;
+        font-size: 16px;
         font-weight: 600;
         vertical-alignment: center;
         overflow: elide;
@@ -691,7 +674,7 @@ component DeviceDropdown inherits Rectangle {
                         width: parent.width - 20px;
                         text: label;
                         color: Theme.text-2;
-                        font-size: 15px;
+                        font-size: 16px;
                         font-weight: i == root.current-index ? 700 : 500;
                         vertical-alignment: center;
                         overflow: elide;
@@ -843,6 +826,12 @@ component MonitorCard inherits Rectangle {
     in property <bool> exit-right: false;
     in property <bool> enter-left: false;
     in property <bool> enter-right: false;
+    // Spatial (multi-node grid) vertical edges: top/bottom bars mirror
+    // the left/right ones, for the 2D arrangement diagrams.
+    in property <bool> exit-top: false;
+    in property <bool> exit-bottom: false;
+    in property <bool> enter-top: false;
+    in property <bool> enter-bottom: false;
     in property <bool> hovered: false;
     in property <bool> dragging: false;
     in property <bool> dimmed: false;
@@ -900,6 +889,16 @@ component MonitorCard inherits Rectangle {
             if root.exit-right : Path { x: 129px; y: 35px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; stroke: #22c55e; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 2 L 7 5 L 2 8"; }
             if root.enter-left : Path { x: 7px; y: 35px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; stroke: #5eead4; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 3 2 L 8 5 L 3 8"; }
             if root.enter-right : Path { x: 129px; y: 35px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; stroke: #5eead4; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 8 2 L 3 5 L 8 8"; }
+            // Vertical edge bars (top/bottom of the screen area) with
+            // matching chevrons: up = exit up, down = enter from above.
+            if root.exit-top : Rectangle { x: 47px; y: 0; width: 52px; height: 3px; border-radius: 2px; background: root.crossing-pulse ? #86efac : #22c55e; }
+            if root.exit-bottom : Rectangle { x: 47px; y: 77px; width: 52px; height: 3px; border-radius: 2px; background: root.crossing-pulse ? #86efac : #22c55e; }
+            if root.enter-top : Rectangle { x: 47px; y: 0; width: 52px; height: 3px; border-radius: 2px; background: root.crossing-pulse ? #99f6e4 : #5eead4; }
+            if root.enter-bottom : Rectangle { x: 47px; y: 77px; width: 52px; height: 3px; border-radius: 2px; background: root.crossing-pulse ? #99f6e4 : #5eead4; }
+            if root.exit-top : Path { x: 65px; y: 5px; width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10; stroke: #22c55e; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 3 8 L 8 3 L 13 8"; }
+            if root.exit-bottom : Path { x: 65px; y: 65px; width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10; stroke: #22c55e; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 3 2 L 8 7 L 13 2"; }
+            if root.enter-top : Path { x: 65px; y: 5px; width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10; stroke: #5eead4; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 3 2 L 8 7 L 13 2"; }
+            if root.enter-bottom : Path { x: 65px; y: 65px; width: 16px; height: 10px; viewbox-width: 16; viewbox-height: 10; stroke: #5eead4; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 3 8 L 8 3 L 13 8"; }
             Text {
                 x: 10px;
                 y: 6px;
@@ -1761,9 +1760,9 @@ component RoleRow inherits Rectangle {
             Text {
                 text: root.label;
                 color: Theme.text;
-                // Same 13px size as every other label: the role name is
+                // Same 16px size as every other label: the role name is
                 // the same size closed and expanded.
-                font-size: 15px;
+                font-size: 16px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -1894,9 +1893,9 @@ component RoleDropdown inherits Rectangle {
             Text {
                 text: root.current;
                 color: Theme.text;
-                // Same 13px size as the closed pill: the role name never
+                // Same 16px size as the closed pill: the role name never
                 // changes size between closed and open.
-                font-size: 15px;
+                font-size: 16px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -2216,26 +2215,6 @@ export component AppWindow inherits Window {
     // hide→show or minimize→restore.
     in-out property <int> repaint-tick: 0;
     in-out property <bool> advanced-open: false;
-    // Settings gear pulse: +20deg clockwise on press, springing back to
-    // 0deg (counter-clockwise) via gear-timer. DS-07: reduced motion
-    // keeps it still.
-    in-out property <angle> gear-spin: 0deg;
-    animate gear-spin { duration: 220ms; easing: ease-out; }
-    gear-timer := Timer {
-        interval: 300ms;
-        running: false;
-        triggered => { root.gear-spin = 0deg; }
-    }
-    // Pulse counter bumped by the Settings button (nested elements
-    // cannot restart a root Timer); the changed handler here — at the
-    // level that owns the timer — fires the +20deg spin.
-    in-out property <int> gear-pulse: 0;
-    changed gear-pulse => {
-        if (!Theme.reduced) {
-            root.gear-spin = 20deg;
-            gear-timer.restart();
-        }
-    }
     // Logs viewer (Settings > General > Logs, above Advanced): the tail
     // of the daemon/UI/link journals, level-filtered, in a small
     // scrollable canvas. Filled by Rust (refresh-logs / set-log-level).
@@ -2255,6 +2234,13 @@ export component AppWindow inherits Window {
     // Multi-node grid: opt-in in Devices. Placement persists locally and
     // applies to every pinned peer via the daemon push.
     in-out property <bool> multi-node: false;
+    // Spatial axis gates for the multi-node grid (Devices): horizontal
+    // crossings (left/right), vertical crossings (top/bottom), and
+    // wrap-around on outer edges vs bare clamp. All default ON.
+    in-out property <bool> multi-h-edges: true;
+    in-out property <bool> multi-v-edges: true;
+    in-out property <bool> wrap-edges: true;
+    callback apply-multi-edges(bool /* horizontal */, bool /* vertical */, bool /* wrap */);
     in-out property <string> mesh-mode: "bidirectional";
     in-out property <[GridPeer]> grid-peers: [];
     in-out property <string> grid-drag: "";
@@ -2545,10 +2531,7 @@ export component AppWindow inherits Window {
                         border-color: settings-hit.has-hover ? Theme.border : transparent;
                         settings-hit := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => {
-                                root.gear-pulse = root.gear-pulse + 1;
-                                root.view = "settings";
-                            }
+                            clicked => { root.view = "settings"; }
                         }
                         accessible-role: button;
                         accessible-label: "Open settings";
@@ -2564,15 +2547,19 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 28px;
                                 height: parent.height;
-                                 // The turning gear: endpoints recomputed from gear-spin so the
-                                 // software renderer paints every frame of the 20deg pulse.
-                                 GearGlyph {
-                                     x: 1px;
-                                     y: (parent.height - 27px) / 2;
-                                     width: 27px;
-                                     height: 27px;
-                                     spin: root.gear-spin;
-                                 }
+                                // The original minimal gear. It turns
+                                // ONLY while the button is hovered (the
+                                // whole button highlights too) — clicking
+                                // never rotates it. 20deg about its axis,
+                                // springing back counter-clockwise on
+                                // hover-out; still under reduced motion.
+                                GearGlyph {
+                                    x: 1px;
+                                    y: (parent.height - 27px) / 2;
+                                    width: 27px;
+                                    height: 27px;
+                                    spin: settings-hit.has-hover && !Theme.reduced ? 20deg : 0deg;
+                                }
                             }
                             Text {
                                 height: parent.height;
@@ -3947,6 +3934,65 @@ export component AppWindow inherits Window {
                         tooltip: root.mesh-applying ? "The current arrangement is still being applied" : "";
                         clicked => { root.open-mesh-grid(); }
                     }
+                    // Spatial axis gates: which directions may cross in
+                    // the grid, and whether outer edges wrap (right edge
+                    // of the last column re-enters the first column's
+                    // left edge — same on rows) or clamp bare.
+                    if root.multi-node : HorizontalLayout {
+                        vertical-stretch: 0;
+                        height: 36px;
+                        spacing: 10px;
+                        Text {
+                            text: "Horizontal edges (left / right)";
+                            color: Theme.text-2;
+                            font-size: 16px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked <=> root.multi-h-edges;
+                            toggled => { root.apply-multi-edges(root.multi-h-edges, root.multi-v-edges, root.wrap-edges); }
+                        }
+                    }
+                    if root.multi-node : HorizontalLayout {
+                        vertical-stretch: 0;
+                        height: 36px;
+                        spacing: 10px;
+                        Text {
+                            text: "Vertical edges (top / bottom)";
+                            color: Theme.text-2;
+                            font-size: 16px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked <=> root.multi-v-edges;
+                            toggled => { root.apply-multi-edges(root.multi-h-edges, root.multi-v-edges, root.wrap-edges); }
+                        }
+                    }
+                    if root.multi-node : HorizontalLayout {
+                        vertical-stretch: 0;
+                        height: 36px;
+                        spacing: 10px;
+                        Text {
+                            text: "Wrap around outer edges";
+                            color: Theme.text-2;
+                            font-size: 16px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked <=> root.wrap-edges;
+                            toggled => { root.apply-multi-edges(root.multi-h-edges, root.multi-v-edges, root.wrap-edges); }
+                        }
+                    }
+                    if root.multi-node : Text {
+                        vertical-stretch: 0;
+                        text: "Wrap on: push off a bare outer edge and the pointer re-enters the opposite edge of that row/column. Wrap off: outer edges clamp, like a real desk edge.";
+                        color: Theme.faint;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
 
                     Rectangle { height: 28px; background: transparent; }
                 }
@@ -4726,7 +4772,7 @@ export component AppWindow inherits Window {
                         }
                         log-canvas := Rectangle {
                             vertical-stretch: 0;
-                            height: 240px;
+                            height: 280px;
                             background: Theme.dark ? #111113 : #ffffff;
                             border-radius: 10px;
                             border-width: 1px;
@@ -4751,10 +4797,50 @@ export component AppWindow inherits Window {
                                         width: parent.width - 20px;
                                         text: root.logs-text;
                                         color: Theme.text-2;
-                                        font-size: 12px;
+                                        font-size: 14px;
                                         font-family: "Consolas, monospace";
                                         wrap: word-wrap;
                                     }
+                                }
+                            }
+                            // Proper scrollbar: same overlay language as
+                            // the page scroller — a hairline position
+                            // mark at rest, a draggable thumb on hover.
+                            if logbody.height > logflick.height : Rectangle {
+                                x: parent.width - 12px;
+                                width: 12px;
+                                height: parent.height;
+                                background: transparent;
+                                log-drag := TouchArea {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    mouse-cursor: default;
+                                    property <length> log-press-abs-y: 0px;
+                                    property <length> log-press-view-y: 0px;
+                                    pointer-event(event) => {
+                                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                            self.log-press-abs-y = self.absolute-position.y + self.mouse-y;
+                                            self.log-press-view-y = logflick.viewport-y;
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && parent.height > log-thumb.height) {
+                                            let dy = (self.absolute-position.y + self.mouse-y) - self.log-press-abs-y;
+                                            logflick.viewport-y = max(-log-canvas.log-max, min(0px, self.log-press-view-y - dy * log-canvas.log-max / (parent.height - log-thumb.height)));
+                                        }
+                                    }
+                                }
+                                log-thumb := Rectangle {
+                                    x: parent.width - self.width;
+                                    width: log-drag.has-hover || log-drag.pressed ? 7px : 3px;
+                                    height: max(28px, parent.height * logflick.height / max(1px, logflick.viewport-height));
+                                    y: (parent.height - self.height) * (-logflick.viewport-y / max(1px, log-canvas.log-max));
+                                    border-radius: 3px;
+                                    background: log-drag.has-hover || log-drag.pressed
+                                        ? Theme.dark ? #c9d1d9 : #3a4657
+                                        : Theme.dark ? #9ca3af80 : #5b667580;
+                                    animate width { duration: 160ms; easing: ease-out; }
+                                    animate background { duration: 160ms; easing: ease-out; }
                                 }
                             }
                         }
@@ -4996,19 +5082,19 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 12px;
                                 alignment: start;
-                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "1"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-panel; border-width: 1px; border-color: Theme.accent-border; Text { width: parent.width; height: parent.height; text: "1"; color: Theme.accent-text; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
                                 Text { text: "Press Scan on the main page. Nearby computers appear in the list."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
                             }
                             HorizontalLayout {
                                 spacing: 12px;
                                 alignment: start;
-                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "2"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-panel; border-width: 1px; border-color: Theme.accent-border; Text { width: parent.width; height: parent.height; text: "2"; color: Theme.accent-text; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
                                 Text { text: "Pick the computer and press Connect. On the other computer, press Allow when it asks — that approval is the pairing."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
                             }
                             HorizontalLayout {
                                 spacing: 12px;
                                 alignment: start;
-                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-strong; Text { width: parent.width; height: parent.height; text: "3"; color: #ffffff; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
+                                Rectangle { width: 30px; height: 30px; border-radius: 15px; background: Theme.accent-panel; border-width: 1px; border-color: Theme.accent-border; Text { width: parent.width; height: parent.height; text: "3"; color: Theme.accent-text; font-size: 16px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; } }
                                 Text { text: "Arrange the screens in Settings > Devices if needed, then push the pointer through the shared edge. Push it back through the same edge to return."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
                             }
                             Text { text: "Typed IP addresses and pairing codes live behind Manual control in Settings > General — everyday connecting never needs them."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
@@ -5060,23 +5146,80 @@ export component AppWindow inherits Window {
                         if root.guide-page == 4 : VerticalLayout {
                             spacing: 14px;
                             alignment: start;
-                            Text { text: "Several computers at once"; color: Theme.text; font-size: 27px; font-weight: 800; }
-                            Text { text: "Turn on Multi-node in Settings > Devices and place every linked computer around this one — left, right, above, below. The pointer crosses into whichever neighbour sits past that edge, like monitors on one desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Spatial mode: several computers in a grid"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Turn on Multi-node in Settings > Devices and place every computer where it really is — left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 x 2 grid; three in an L-shape works the same way."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            // The spatial picture: 1 and 2 on TOP, 3 and 4
+                            // below; 1 and 3 on the LEFT, 2 and 4 on the
+                            // RIGHT. This PC is 3 (bottom-left): its lit
+                            // top edge faces computer 1 above it, its lit
+                            // right edge faces computer 4 beside it.
                             HorizontalLayout {
                                 alignment: center;
-                                spacing: 18px;
-                                MonitorCard { title: "TOP"; name: "Above"; enter-right: true; }
-                                MonitorCard { title: "THIS PC"; name: "Your computer"; local: true; exit-right: true; enter-left: true; }
-                                MonitorCard { title: "RIGHT"; name: "Side screen"; enter-left: true; }
+                                spacing: 10px;
+                                MonitorCard { title: "1 · TOP-LEFT"; name: "Computer 1"; enter-bottom: true; }
+                                Rectangle {
+                                    width: 36px; height: 118px;
+                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13 M 30 7 H 4 M 4 7 L 11 1 M 4 7 L 11 13"; }
+                                }
+                                MonitorCard { title: "2 · TOP-RIGHT"; name: "Computer 2"; enter-left: true; enter-bottom: true; }
                             }
-                            Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4… jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 160px; height: 24px;
+                                    Path { x: 66px; y: 2px; width: 28px; height: 20px; viewbox-width: 28; viewbox-height: 20; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 14 2 V 18 M 14 18 L 8 12 M 14 18 L 20 12 M 14 18 V 2 M 14 2 L 8 8 M 14 2 L 20 8"; }
+                                }
+                                Rectangle { width: 36px; height: 24px; }
+                                Rectangle {
+                                    width: 160px; height: 24px;
+                                    Path { x: 66px; y: 2px; width: 28px; height: 20px; viewbox-width: 28; viewbox-height: 20; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 14 2 V 18 M 14 18 L 8 12 M 14 18 L 20 12 M 14 18 V 2 M 14 2 L 8 8 M 14 2 L 20 8"; }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                MonitorCard { title: "3 · THIS PC"; name: "Your computer"; local: true; exit-top: true; exit-right: true; }
+                                Rectangle {
+                                    width: 36px; height: 118px;
+                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13 M 30 7 H 4 M 4 7 L 11 1 M 4 7 L 11 13"; }
+                                }
+                                MonitorCard { title: "4 · BOTTOM-RIGHT"; name: "Computer 4"; enter-left: true; enter-top: true; }
+                            }
+                            Text { text: "From this computer: push UP to cross to computer 1, RIGHT to computer 4. The same works in reverse — every lit edge crosses both ways."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            // The two axis toggles, shown as they sit in
+                            // Settings > Devices (multi-node): restrict
+                            // crossings to one axis by turning the other off.
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Text { text: "Horizontal edges (left / right)"; color: Theme.text-2; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                ToggleSwitch { checked: true; enabled: false; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Text { text: "Vertical edges (top / bottom)"; color: Theme.text-2; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                ToggleSwitch { checked: true; enabled: false; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Text { text: "Wrap around outer edges"; color: Theme.text-2; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                ToggleSwitch { checked: true; enabled: false; }
+                            }
+                            Text { text: "Both axes on = full spatial crossing in all four directions. Turn one off to keep crossings left/right only, or up/down only. With wrap on, pushing off a bare outer edge (right of 2 or 4, bottom of 3 or 4) re-enters the opposite edge of that row or column; wrap off clamps at the edge like a real desk."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
+                            Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4... jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
                         }
 
                         if root.guide-page == 5 : VerticalLayout {
                             spacing: 12px;
                             alignment: start;
-                            Text { text: "Good to know"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 27px; font-weight: 800; wrap: word-wrap; }
                             Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "Lock & login screens: the \"Control login, lock and startup screens\" switch (Settings > General) lets a linked computer reach this one even at the login screen — off by default."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }

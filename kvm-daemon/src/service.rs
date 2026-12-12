@@ -3992,7 +3992,9 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
             // the auto-connect peer immediately LEFT of self (the other
             // machine arranges us on its right, so the two views mirror),
             // and line any other peers up to the right.
-            if repaired {
+            // Never collapse a saved spatial mesh to a pair: the
+            // retain/reposition below is a two-machine repair only.
+            if repaired && config.layout.screens.len() <= 2 {
                 if let (Some(book), Some(id), Some(address)) = (
                     book.as_ref(),
                     config.layout.self_screen,
@@ -4646,9 +4648,12 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 // enforces continued proof).
                                 last_peer_progress = None;
                                 unacked_pings = 0;
+                                let target_geometry_fp = router
+                                    .screen(target)
+                                    .and_then(|s| s.peer_fingerprint.clone());
                                 adopt_peer_geometry(
                                     &mut router,
-                                    link.as_ref().map(|link| link.fingerprint.as_str()),
+                                    target_geometry_fp.as_deref(),
                                     session.peer_geometry,
                                 );
                                 router.set_overshoot_entry(session.peer_overshoot_entry);
@@ -5146,7 +5151,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     // Touchpad scroll bursts: a two-finger glide queues many
                     // small SmoothWheel events that each cost a QUIC frame.
                     // Fold a FEW consecutively queued smooth wheels into one
-                    // packet — fewer frames, but the fold STAYS SMALL (8, not
+                    // packet — fewer frames, but the fold STAYS SMALL (3, not
                     // 32 like motion): merging a whole glide into one giant
                     // delta makes the receiver inject it as a single jump,
                     // which is exactly the chunky non-native scroll feel. A
@@ -5155,7 +5160,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     // Motion stops the fold (scroll position relative to
                     // motion is preserved).
                     let mut folded = 0u32;
-                    while folded < 8 {
+                    while folded < 3 {
                         match motion_rx.try_recv() {
                             Ok(next) => match next.event {
                                 InputEvent::SmoothWheel { x: nx, y: ny } => {
@@ -5715,6 +5720,11 @@ struct TopologySession {
     /// survives the session (the teardown ReleaseAll frees it anyway).
     pinch_held: bool,
     wheel_debt: WheelDowngrade,
+    /// Scroll travel (120ths) whose best-effort send stalled and was
+    /// banked instead of dropped. Scroll is INCREMENTAL — unlike
+    /// pointer position, a dropped delta is lost distance forever —
+    /// so a stall re-queues it merged into the next wheel send.
+    wheel_stall_debt: (i32, i32),
     /// Sender-side scroll census: captured vs forwarded wheel events. Logged
     /// at teardown next to the receiver's census, so each side's journal
     /// proves where scroll lived or died.
@@ -7505,9 +7515,12 @@ async fn handle_topology_event(
                     *last_outbound_input = Some(std::time::Instant::now());
                     *send_strikes = 0;
                     *send_stall_since = None;
+                    let target_geometry_fp = router
+                        .screen(target)
+                        .and_then(|s| s.peer_fingerprint.clone());
                     adopt_peer_geometry(
                         router,
-                        link.map(|link| link.fingerprint.as_str()),
+                        target_geometry_fp.as_deref(),
                         session.peer_geometry,
                     );
                     router.set_overshoot_entry(session.peer_overshoot_entry);
@@ -7890,11 +7903,40 @@ async fn handle_topology_event(
                     }
                     _ => {}
                 }
-                let Some(outgoing) =
+                let Some(mut outgoing) =
                     outgoing_wheel_event(event, session.peer_smooth, &mut session.wheel_debt)
                 else {
                     continue;
                 };
+                // Banked stall travel rides along with the next wheel
+                // send (merged, in 120ths; detents re-quantized with
+                // the remainder staying banked).
+                if session.wheel_stall_debt != (0, 0) {
+                    let (dx120, dy120) = session.wheel_stall_debt;
+                    outgoing = match outgoing {
+                        InputEvent::SmoothWheel { x, y } => InputEvent::SmoothWheel {
+                            x: x.saturating_add(dx120),
+                            y: y.saturating_add(dy120),
+                        },
+                        InputEvent::Wheel(delta) => {
+                            let tx = i32::from(delta.x) * 120 + dx120;
+                            let ty = i32::from(delta.y) * 120 + dy120;
+                            session.wheel_stall_debt = (tx % 120, ty % 120);
+                            InputEvent::Wheel(kvm_core::WheelDelta {
+                                x: (tx / 120).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                                y: (ty / 120).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            })
+                        }
+                        other => other,
+                    };
+                    // SmoothWheel carries the banked 120ths in full;
+                    // the detent arm above already kept only its
+                    // sub-detent remainder banked. Motion events leave
+                    // the bank untouched for the next wheel send.
+                    if matches!(outgoing, InputEvent::SmoothWheel { .. }) {
+                        session.wheel_stall_debt = (0, 0);
+                    }
+                }
                 if matches!(
                     outgoing,
                     InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. }
@@ -8031,6 +8073,20 @@ async fn handle_topology_event(
                             session.motion_dropped_stall += 1;
                         } else if outgoing_is_wheel {
                             session.wheel_dropped_stall += 1;
+                            // Bank the travel (120ths per axis) instead of
+                            // losing the distance: the next wheel send
+                            // carries it merged (see the merge above).
+                            let (bx, by) = match outgoing {
+                                InputEvent::SmoothWheel { x, y } => (x, y),
+                                InputEvent::Wheel(delta) => {
+                                    (i32::from(delta.x) * 120, i32::from(delta.y) * 120)
+                                }
+                                _ => (0, 0),
+                            };
+                            session.wheel_stall_debt.0 =
+                                session.wheel_stall_debt.0.saturating_add(bx);
+                            session.wheel_stall_debt.1 =
+                                session.wheel_stall_debt.1.saturating_add(by);
                         } else {
                             session.input_dropped_stall += 1;
                             tracing::warn!(
@@ -8189,13 +8245,23 @@ async fn handle_topology_event(
                 overshoot_entry = router.overshoot_entry_enabled(),
                 "edge push reaches router; opening crossing"
             );
-            // MWB connected-guard: a linked child drives ONLY its verified
-            // linked peer. Anything else is a stranger — clamp back local.
+            // MWB connected-guard, spatial edition: a linked child drives
+            // its verified linked peer AND any other PLACED neighbour that
+            // is pinned in the peer book (the 2x2 case: up to the linked
+            // peer, right to the other linked neighbour). TLS pinning at
+            // dial time still verifies the fingerprint. Anything else is
+            // a stranger — clamp back local.
             if let Some(link) = link {
-                let linked = router
+                let target_fp = router
                     .screen(target)
-                    .and_then(|screen| screen.peer_fingerprint.as_deref())
-                    == Some(link.fingerprint.as_str());
+                    .and_then(|screen| screen.peer_fingerprint.clone());
+                let linked = target_fp.as_deref().is_some_and(|fp| fp == link.fingerprint)
+                    || target_fp.as_deref().is_some_and(|fp| {
+                        load_merged_peer_book(dir)
+                            .peers
+                            .iter()
+                            .any(|peer| peer.fingerprint_hex.eq_ignore_ascii_case(fp))
+                    });
                 if !linked {
                     // INFO, not debug: a refused push reads as a freeze
                     // ("drag back and nothing happens"), so every refusal
@@ -8436,9 +8502,12 @@ async fn handle_topology_event(
                 // per-event multi-second waits.
                 *send_strikes = 0;
                 *send_stall_since = None;
+                let target_geometry_fp = router
+                    .screen(target)
+                    .and_then(|s| s.peer_fingerprint.clone());
                 adopt_peer_geometry(
                     router,
-                    link.map(|link| link.fingerprint.as_str()),
+                    target_geometry_fp.as_deref(),
                     session.peer_geometry,
                 );
                 router.set_overshoot_entry(session.peer_overshoot_entry);
@@ -9299,6 +9368,7 @@ fn spawn_episode_driver(
         peer_geometry: capabilities.screen_geometry,
         handed_off: false,
         wheel_debt: WheelDowngrade::default(),
+        wheel_stall_debt: (0, 0),
         wheel_captured: 0,
         smooth_captured: 0,
         wheel_forwarded: 0,
@@ -9871,8 +9941,27 @@ fn start_capture(
                     }
                     continue;
                 }
-                // Any other event: give an accumulated move its chance to
-                // flush first (room may have appeared), then proceed.
+                // Any other event: give accumulated wheel + move travel
+                // their chance to flush first (room may have appeared),
+                // then proceed. Wheel flushes FIRST (it is older travel
+                // than the move accumulated after it).
+                if let Some((px, py, pid)) = pending_wheel.take() {
+                    let flush = CapturedEvent {
+                        event: InputEvent::SmoothWheel { x: px, y: py },
+                        event_id: pid,
+                    };
+                    match motion_tx.try_send(flush) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                            if priority_tx.try_send(back).is_err() {
+                                pending_wheel = Some((px, py, pid));
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            break 'capture;
+                        }
+                    }
+                }
                 if let Some((px, py, pid)) = pending_move.take() {
                     let flush = CapturedEvent {
                         event: InputEvent::MouseMove { dx: px, dy: py },
@@ -9885,6 +9974,24 @@ fn start_capture(
                 if motion_tx.try_send(captured).is_err() && motion_tx.is_closed() {
                     break 'capture;
                 }
+            }
+            // Capture is ending: last-chance flush of parked travel so a
+            // glide tail never strands behind a dead queue.
+            if let Some((px, py, pid)) = pending_wheel.take() {
+                let flush = CapturedEvent {
+                    event: InputEvent::SmoothWheel { x: px, y: py },
+                    event_id: pid,
+                };
+                if motion_tx.try_send(flush).is_err() {
+                    let _ = priority_tx.try_send(flush);
+                }
+            }
+            if let Some((px, py, pid)) = pending_move.take() {
+                let flush = CapturedEvent {
+                    event: InputEvent::MouseMove { dx: px, dy: py },
+                    event_id: pid,
+                };
+                let _ = motion_tx.try_send(flush);
             }
             if let Some(active) = backend.as_mut() {
                 let _ = active.set_exclusive(false);
@@ -12245,12 +12352,21 @@ async fn run_capture_stream(
                     }
                     let mut send_failed: Option<anyhow::Error> = None;
                     let reversed = apply_reverse_scroll(captured.event, reverse_scroll);
-                    for outgoing in pinch_for_send(
+                    for expanded in pinch_for_send(
                         reversed,
                         peer_pinch,
                         ctrl_shadow,
                         &mut pinch_held,
                     ) {
+                        // Same smooth->detent downgrade as the motion arm:
+                        // overflow SmoothWheel parked on the priority queue
+                        // must never cross raw to a pre-smooth peer (its
+                        // decoder would reject the frame and kill the link).
+                        let Some(outgoing) =
+                            outgoing_wheel_event(expanded, peer_smooth, &mut wheel_debt)
+                        else {
+                            continue;
+                        };
                         // Expanded synthetic Ctrl presses flow like any key
                         // (ordered with their wheels on this one reliable
                         // stream); native Pinch passes through untouched.
@@ -12547,6 +12663,37 @@ async fn run_capture_stream(
 
 pub async fn run() -> Result<()> {
     let dir = data_dir();
+    // Multi-monitor recognition (phase 1: detection + logging only —
+    // per-monitor routing lands in a later phase). In the Windows
+    // service (session 0) enumeration may see only the primary; the
+    // session child publishes the full set in the geometry sidecar.
+    {
+        let displays = kvm_platform::display::enumerate_displays();
+        if displays.is_empty() {
+            tracing::info!("display enumeration unavailable in this session (single-rect fallback)");
+        } else {
+            let summary: Vec<String> = displays
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{} {}x{}+{}+{}{} @{:.2}x",
+                        d.key,
+                        d.width,
+                        d.height,
+                        d.origin_x,
+                        d.origin_y,
+                        if d.primary { " primary" } else { "" },
+                        d.scale
+                    )
+                })
+                .collect();
+            tracing::info!(
+                count = displays.len(),
+                monitors = %summary.join(", "),
+                "displays enumerated"
+            );
+        }
+    }
     // Deliberate-Disconnect bans survive restarts (see
     // ended_links.json): without this a restart resurrects a dead link
     // — now that recently seen inbound peers auto-dial-back.
@@ -15497,7 +15644,10 @@ fn receiver_edge_truth_veto(
 /// whose fingerprint matches our own becomes the local screen, and every
 /// other placed machine becomes a peer screen. The existing edge router
 /// then derives adjacency (including right-edge wrap) from grid positions.
-async fn apply_mesh_config(mesh: &MeshConfig, shared: &tokio::sync::RwLock<Config>) -> Result<()> {
+pub(crate) async fn apply_mesh_config(
+    mesh: &MeshConfig,
+    shared: &tokio::sync::RwLock<Config>,
+) -> Result<()> {
     if mesh.screens.len() > 15 {
         bail!("mesh arrangement exceeds 15 machines");
     }
@@ -15532,6 +15682,9 @@ async fn apply_mesh_config(mesh: &MeshConfig, shared: &tokio::sync::RwLock<Confi
         }
     }
     layout.self_screen = self_screen;
+    layout.horizontal_edges = mesh.horizontal_edges;
+    layout.vertical_edges = mesh.vertical_edges;
+    layout.wrap_edges = mesh.wrap_edges;
     layout.validate().map_err(anyhow::Error::msg)?;
 
     let mode = match mesh.mode.as_str() {
@@ -15542,6 +15695,16 @@ async fn apply_mesh_config(mesh: &MeshConfig, shared: &tokio::sync::RwLock<Confi
     };
     {
         let mut config = shared.write().await;
+        // The self screen carries THIS machine's real device name, never
+        // the pusher's label for it (a fingerprint-prefix name here made
+        // receivers reject handoffs and misidentify the self screen).
+        if !config.device_name.trim().is_empty() {
+            if let Some(self_id) = self_screen {
+                if let Some(screen) = layout.screens.iter_mut().find(|s| s.id == self_id) {
+                    screen.name = config.device_name.clone();
+                }
+            }
+        }
         config.layout = layout;
         // In one-way modes every node derives its role from the first
         // placed machine, which is the designated server.
@@ -15551,6 +15714,45 @@ async fn apply_mesh_config(mesh: &MeshConfig, shared: &tokio::sync::RwLock<Confi
             _ => Mode::ClientOnly,
         };
         config.save(&data_dir().join("config.json"))?;
+    }
+    // Pin any neighbour whose dialable address rode along, so direct
+    // and chained spatial crossings to it can resolve an address
+    // instead of failing at resolve time. Best effort: a book hiccup
+    // must never refuse the arrangement itself.
+    {
+        let addressed: Vec<(String, String, String)> = mesh
+            .screens
+            .iter()
+            .filter(|entry| !entry.fingerprint_hex.eq_ignore_ascii_case(&me))
+            .filter_map(|entry| {
+                entry.address.as_ref().filter(|a| !a.trim().is_empty()).map(|a| {
+                    (
+                        entry.fingerprint_hex.to_ascii_lowercase(),
+                        entry.node_name.clone(),
+                        a.clone(),
+                    )
+                })
+            })
+            .collect();
+        if !addressed.is_empty() {
+            match PeerBook::load_or_create(&data_dir()) {
+                Ok(mut book) => {
+                    for (fingerprint, name, address) in &addressed {
+                        let label = if name.trim().is_empty() {
+                            format!("peer-{}", &fingerprint[..8.min(fingerprint.len())])
+                        } else {
+                            name.clone()
+                        };
+                        if let Err(error) = book.pin_with_address(label, fingerprint.clone(), Some(address.clone())) {
+                            tracing::warn!(%error, peer = %fingerprint, "mesh address pin failed");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "mesh address pin: peer book unavailable");
+                }
+            }
+        }
     }
     bump_config_revision();
     tracing::info!(mode = ?mode, nodes = mesh.screens.len(), "mesh arrangement applied");
@@ -17465,7 +17667,37 @@ fn publish_local_geometry(router: &EdgeRouter) {
     let xauthority = std::env::var("XAUTHORITY")
         .ok()
         .filter(|path| !path.trim().is_empty() && path.len() <= 256);
-    let body = serde_json::json!({ "width": geometry.width, "height": geometry.height, "display": display, "xauthority": xauthority }).to_string();
+    // Multi-monitor recognition (phase 1): publish every detected
+    // physical display (key, signed origin, logical size, scale) next
+    // to the primary dims so the headless daemon can log/adopt the
+    // real topology. Detection only — routing is unchanged this phase.
+    let displays = kvm_platform::display::enumerate_displays();
+    let displays_json: Vec<serde_json::Value> = displays
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "key": d.key,
+                "origin_x": d.origin_x,
+                "origin_y": d.origin_y,
+                "width": d.width,
+                "height": d.height,
+                "primary": d.primary,
+                "scale": d.scale,
+            })
+        })
+        .collect();
+    if !displays.is_empty() {
+        tracing::info!(
+            count = displays.len(),
+            monitors = %displays
+                .iter()
+                .map(|d| format!("{}@{}x{}+{}+{}", d.key, d.width, d.height, d.origin_x, d.origin_y))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "displays enumerated (session)"
+        );
+    }
+    let body = serde_json::json!({ "width": geometry.width, "height": geometry.height, "display": display, "xauthority": xauthority, "displays": displays_json }).to_string();
     if let Err(error) = std::fs::write(
         std::path::Path::new(&daemon_dir).join(GEOMETRY_SIDECAR),
         body,
@@ -18254,6 +18486,9 @@ mod tests {
                 },
             ],
             self_screen: Some(kvm_core::ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
         router.set_local_cursor_position(1919, 540).unwrap();
@@ -18788,6 +19023,9 @@ mod tests {
                 },
             ],
             self_screen: Some(ScreenId(2)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         let hello = Some(kvm_protocol::wire::ScreenGeometry {
             screen_id: 7,

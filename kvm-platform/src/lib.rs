@@ -10,6 +10,7 @@ pub mod autostart;
 pub mod capture;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub mod clipboard;
+pub mod display;
 pub mod diagnostics;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod evdev_capture;

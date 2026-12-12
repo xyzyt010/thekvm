@@ -1353,6 +1353,12 @@ where
             }
         }
         ControlRequest::PushMesh { mesh } => {
+            // Apply to OURSELVES first: the pusher's own receiver routing
+            // must use the new grid immediately, not the stale layout it
+            // happened to boot with (until now only peers got it).
+            if let Err(error) = crate::service::apply_mesh_config(&mesh, &config).await {
+                tracing::warn!(%error, "mesh self-apply failed; peers still pushed");
+            }
             // Deliver the shared 5x3 arrangement to every pinned peer that
             // has a dialable address. Best-effort per peer: a peer that is
             // off, unapproved, or link-approval-gated simply misses this
