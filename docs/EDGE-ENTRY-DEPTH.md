@@ -98,10 +98,57 @@ that read as uncontrolled jumps near edges. Known remaining divergence
 ReturnHome fallback remains when the receiver link is dead — normal
 two-machine returns are receiver-hop driven, Deskflow-secondary style.
 
+## Fast-fling round (same day, user-reported centre re-entry at speed)
+
+The user reported the centre re-entry persisted on SUPER-FAST flings
+from the Windows left edge and back, and asked for proper scaffolding
+logs instead of slow synthetic pokes. Instrumentation added first,
+evidence second, fixes third:
+
+**Scaffolding (permanent).** Every homecoming warp now leaves a
+`crossing record: homecoming warp` line (target, ack wait, verified
+verdict). Every executed helper park warp is relayed home
+(`helper PARK WARP relayed count=N block_local_at_warp=B`) with the
+BLOCK_LOCAL state captured AT warp execution. A post-warp probe
+samples the OS cursor at +60/+180/+400ms after ack-gated warps and
+warns on park relapse (gated to not-driving samples). Crossing commits
+log wire target + router virtual + remainder; receiver entries log
+negotiated mode + hop floor; receiver hop decisions log the truth gap
+(debug). Grep `crossing record` in
+`%APPDATA%\TheKVM\link-192_168_1_12_42110.log` (Windows sender) —
+a relapse shows as `POST-WARP PARK RELAPSE` or a park warp with
+`block_local_at_warp=false`.
+
+**Evidence at fling speed.** Most homecoming warps reported
+`verified_ok=false`: the ±8px readback cannot pass while the hand is
+still moving (cursor legitimately travels between retries), and one
+probe caught the cursor back at exact park after a verified warp.
+
+**Fixes from the evidence.**
+- Verified-warp acceptance is now two-tier: exact (±8px) OR
+  park-relative (far from park >64px and closer to target than park =
+  landed-and-carried). A relapse (cursor AT park) fails both tiers and
+  keeps retrying — the anti-relapse guarantee is what verification
+  actually needed; still-hand precision is tier 1 when it applies.
+- Post-pin delta clamp: after an OS-truth pin, the routed delta is
+  clamped to ±96px from truth, killing synthetic park-relative
+  mega-deltas (queued fling-tail events sampled against the park,
+  recorded after the homecoming barrier) that phantom-crossed
+  instantly from the landing (~50µs after return in live records).
+- Probe gating fixed (discard samples taken while a new drive is
+  legitimately parked), dead glue path BLOCK_LOCAL-gated.
+
+**Verification.** Fast-fling harness (scripted ±48px bursts at 6ms):
+8/8 cycles clean — all park warps `block_local_at_warp=true` (drive
+starts only), all homecomings `verified_ok=true`, zero relapses,
+landings exact modulo hand-travel tail. Final physical verification
+at real hand speed remains the user's, now with one-line diagnosis
+available from the records if anything recurs.
+
 ## Tests
 
 kvm-core 82 (3 new overshoot tests + mapping updates), kvm-daemon 112,
 kvm-platform 54, kvm-protocol 54 — all passing. Linux-only paths
 (sidecar query, ungated snap) compile-verified via the Mint build.
 Live synthetic verification (settled landings, Mint entry positions,
-back-and-forth costs) recorded in the session report.
+back-and-forth costs, fast-fling harness) recorded in the session report.
