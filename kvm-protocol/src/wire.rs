@@ -205,6 +205,15 @@ pub struct Hello {
     /// enables it by replying with `udp_motion` in Accepted.
     #[serde(default)]
     pub udp_motion: bool,
+    /// The sender computes handoff wirepoints with the Deskflow overshoot
+    /// model: wire = peer edge pixel, remainder delta carries the tracked
+    /// cursor to the overshoot-derived landing (sender virtual == receiver
+    /// tracked). The receiver must NOT edge-snap such wirepoints. Absent/
+    /// false on older peers, which send the legacy fixed-inset wirepoint
+    /// (receiver snaps + hop debit applies). Enabled by replying with
+    /// `overshoot_entry` in Accepted.
+    #[serde(default)]
+    pub overshoot_entry: bool,
 }
 
 /// One machine placed in the multi-node grid. `col`/`row` are 0-based
@@ -294,6 +303,11 @@ pub enum WireMessage {
         /// (see Hello `udp_motion`). Absent/false on older peers.
         #[serde(default)]
         udp_motion: bool,
+        /// The receiver accepts overshoot-model handoff wirepoints (see
+        /// Hello `overshoot_entry`): no edge snap, no hop debit.
+        /// Absent/false on older peers.
+        #[serde(default)]
+        overshoot_entry: bool,
     },
     Input(InputPacket),
     /// Arbitrary Unicode text from a controller-only client (the Android
@@ -1175,6 +1189,7 @@ mod tests {
             motion_lane: false,
             link_id: None,
             udp_motion: false,
+            overshoot_entry: false,
         }))
         .is_err());
     }
@@ -1193,6 +1208,7 @@ mod tests {
             motion_lane: false,
             link_id: None,
             udp_motion: false,
+            overshoot_entry: false,
         }))
         .is_err());
         assert!(validate_message(&WireMessage::PairRequest {

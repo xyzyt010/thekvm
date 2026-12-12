@@ -37,6 +37,17 @@ pub trait CaptureBackend: Send {
     fn exclusive_applied_flag(&self) -> Option<std::sync::Arc<AtomicBool>> {
         None
     }
+
+    /// Shared "show the local cursor now" request flag for backends
+    /// whose park/shield lives in ANOTHER process (SYSTEM helper): the
+    /// sender sets it after its homecoming landing warp; the backend's
+    /// next_event loop frames it to the helper, which lifts the shield
+    /// hold so the arrow appears AT the landing (see
+    /// win32_hooks::show_cursor). In-process backends show directly via
+    /// `crate::capture::show_cursor` and return None here.
+    fn show_cursor_flag(&self) -> Option<std::sync::Arc<AtomicBool>> {
+        None
+    }
 }
 
 /// Warp the local pointer when a topology handoff returns control. Windows
@@ -107,6 +118,18 @@ pub fn force_release_local_input() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn force_release_local_input() {}
+
+/// Lift the drive-park shield hold so the local cursor becomes visible
+/// (see win32_hooks::show_cursor). The daemon calls this right after a
+/// homecoming landing warp: warp-while-hidden, then show AT the landing.
+/// No-op where no park exists.
+#[cfg(target_os = "windows")]
+pub fn show_cursor() {
+    win32_hooks::show_cursor();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_cursor() {}
 
 /// One-shot homecoming hint from the Windows drive park: the point the
 /// cursor was glued to while driving, valid only while the cursor is still
@@ -483,6 +506,49 @@ pub fn current_cursor_position() -> Result<Option<(u32, u32)>, PlatformError> {
     Ok(Some((reply.root_x as u32, reply.root_y as u32)))
 }
 
+/// Pointer query on an EXPLICIT display (the session sidecar's), for
+/// callers whose process has no usable `$DISPLAY` — the headless Mint
+/// receiver daemon. `current_cursor_position()` connects via the
+/// process environment, which fails there, silently disabling the
+/// receiver truth veto. Per-call connect: vetoes run at hop rate, not
+/// per packet. XAUTHORITY comes from the process env (seeded by the
+/// daemon from the sidecar before calling, same as the entry warp).
+#[cfg(target_os = "linux")]
+pub fn current_cursor_position_on(
+    display: Option<&str>,
+) -> Result<Option<(u32, u32)>, PlatformError> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    if is_wayland_session() {
+        return Ok(None);
+    }
+    let (connection, screen) = x11rb::connect(display).map_err(|error| {
+        PlatformError::Capture(format!("connect to X11 for pointer query: {error}"))
+    })?;
+    let root = connection
+        .setup()
+        .roots
+        .get(screen)
+        .ok_or_else(|| PlatformError::Capture("X11 screen does not exist".into()))?
+        .root;
+    let reply = connection
+        .query_pointer(root)
+        .map_err(|error| PlatformError::Capture(format!("query X11 pointer: {error}")))?
+        .reply()
+        .map_err(|error| PlatformError::Capture(format!("read X11 pointer: {error}")))?;
+    if reply.root_x < 0 || reply.root_y < 0 {
+        return Ok(None);
+    }
+    Ok(Some((reply.root_x as u32, reply.root_y as u32)))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn current_cursor_position_on(
+    _display: Option<&str>,
+) -> Result<Option<(u32, u32)>, PlatformError> {
+    current_cursor_position()
+}
+
 /// Measured X11 root size in pixels (see the Windows twin above). Reuses
 /// the cached X11 connection instead of opening a new socket per call.
 #[cfg(target_os = "linux")]
@@ -784,7 +850,8 @@ mod win32_hooks {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
-        LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
+        KillTimer, LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor,
+        SetCursorPos, SetTimer,
         SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
         IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
@@ -792,7 +859,7 @@ mod win32_hooks {
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
         WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
     };
@@ -1042,6 +1109,35 @@ mod win32_hooks {
     /// pixel after the drive ended (that parked a guard over the freed
     /// desktop and ate local scroll for a second).
     const WM_THEKVM_GUARD_RETRY: u32 = 0x8000 + 12;
+    /// Thread-timer id for the deferred shield destruction (see
+    /// SHIELD_HOLD_UNTIL_MS): armed when a release defers the destroy,
+    /// fires the destroy once the hold lapses if no show_cursor came.
+    const SHIELD_TIMER_ID: usize = 0x7_544D;
+    /// Shield-destruction hold (ms): set_exclusive(false) keeps the
+    /// guard shield (and thus the cursor's transparent shape) alive for
+    /// this long AFTER suppression releases, so the daemon's landing
+    /// warp completes while the cursor is still concealed and the arrow
+    /// appears AT THE LANDING, not at the park centre. show_cursor()
+    /// (called by the daemon right after its warp) destroys immediately;
+    /// the timer destroys on expiry for crash/no-warp paths. Input is
+    /// NOT held: BLOCK_LOCAL flips immediately, only the visual shield
+    /// lingers.
+    const SHIELD_HOLD_MS: u64 = 600;
+    static SHIELD_HOLD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    static SHIELD_FORCE_DESTROY: AtomicBool = AtomicBool::new(false);
+
+    fn uptime_ms() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    fn shield_release_due() -> bool {
+        SHIELD_FORCE_DESTROY.load(Ordering::Acquire)
+            || uptime_ms() >= SHIELD_HOLD_UNTIL_MS.load(Ordering::Acquire)
+    }
 
     /// Backend receipt census: what each OS channel actually delivered
     /// into our channel (hook keys/buttons/fallback-motion/wheel, raw
@@ -1174,6 +1270,19 @@ mod win32_hooks {
                 Ordering::Release,
             );
         }
+        // Shield hold (see SHIELD_HOLD_UNTIL_MS): a release keeps the
+        // cursor concealed at the park until the daemon's landing warp
+        // signals show_cursor(); an arm clears any pending hold.
+        if exclusive {
+            SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
+            SHIELD_FORCE_DESTROY.store(false, Ordering::Release);
+        } else {
+            SHIELD_FORCE_DESTROY.store(false, Ordering::Release);
+            SHIELD_HOLD_UNTIL_MS.store(
+                uptime_ms().saturating_add(SHIELD_HOLD_MS),
+                Ordering::Release,
+            );
+        }
         // Re-seed the hook's motion anchor on the next event, both ways:
         // arming moves the cursor to its park point, and releasing lets the
         // daemon warp it to the landing edge. A delta measured across
@@ -1221,6 +1330,26 @@ mod win32_hooks {
         SUPPRESSION_FORCE_RELEASE.store(true, Ordering::Release);
         BLOCK_LOCAL.store(false, Ordering::Release);
         reset_motion_anchor();
+        // Emergency release: no shield hold — the user needs a visible
+        // cursor NOW, not after a landing warp that may never come.
+        SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
+        SHIELD_FORCE_DESTROY.store(true, Ordering::Release);
+    }
+
+    /// Lift the shield hold and destroy the shield now (see
+    /// SHIELD_HOLD_UNTIL_MS): the daemon calls this right after its
+    /// homecoming landing warp, so the arrow becomes visible AT the
+    /// landing edge instead of flashing at the park centre.
+    pub(super) fn show_cursor() {
+        SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
+        SHIELD_FORCE_DESTROY.store(true, Ordering::Release);
+        let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if thread_id != 0 {
+            unsafe {
+                let _ =
+                    PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// Drop the hook's last-seen pointer position so the next event only
@@ -1446,6 +1575,20 @@ mod win32_hooks {
             if message.hwnd.0.is_null() && message.message == WM_THEKVM_GUARD_RETRY {
                 if BLOCK_LOCAL.load(Ordering::Acquire) {
                     let _ = scroll_guard_pixel(true);
+                } else if GUARD_PIXEL.load(Ordering::Acquire) != 0 {
+                    // Deferred shield destruction whose hold lapsed (the
+                    // call self-gates on hold expiry / force).
+                    let _ = scroll_guard_pixel(false);
+                }
+                continue;
+            }
+            // Shield-hold expiry timer (see SHIELD_HOLD_UNTIL_MS): destroy
+            // the deferred shield unless a new drive re-armed meanwhile.
+            if message.hwnd.0.is_null() && message.message == WM_TIMER {
+                if !BLOCK_LOCAL.load(Ordering::Acquire)
+                    && GUARD_PIXEL.load(Ordering::Acquire) != 0
+                {
+                    let _ = scroll_guard_pixel(false);
                 }
                 continue;
             }
@@ -1459,6 +1602,9 @@ mod win32_hooks {
             let _ = UnhookWindowsHookEx(mouse);
             // Thread-owned windows die with it, but lift suppression state
             // explicitly so a lingering flag can never outlive the hooks.
+            // Forced: a dying thread must not leave a held shield behind.
+            SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
+            SHIELD_FORCE_DESTROY.store(true, Ordering::Release);
             let _ = scroll_guard_pixel(false);
             RAW_INPUT_ACTIVE.store(false, Ordering::Release);
             RAW_NOLEGACY.store(false, Ordering::Release);
@@ -1972,6 +2118,19 @@ mod win32_hooks {
         }
         unsafe {
             if !show {
+                // Shield hold: suppression has already released (input is
+                // free — BLOCK_LOCAL flips independently), but keep the
+                // cursor CONCEALED at the park until the daemon's landing
+                // warp signals show_cursor(). Without this the arrow
+                // appears at screen centre the moment the shield dies and
+                // only then teleports to the landing edge (visible centre
+                // flash on every return, up to ~300ms). A timer destroys
+                // the shield if no show ever comes (crash paths).
+                if !shield_release_due() && GUARD_PIXEL.load(Ordering::Acquire) != 0 {
+                    let _ = SetTimer(HWND::default(), SHIELD_TIMER_ID, 650, None);
+                    return true;
+                }
+                let _ = KillTimer(HWND::default(), SHIELD_TIMER_ID);
                 GUARD_SHIELD.store(false, Ordering::Release);
                 let raw = GUARD_PIXEL.swap(0, Ordering::AcqRel);
                 if raw != 0 {
@@ -1994,6 +2153,10 @@ mod win32_hooks {
                 return true;
             }
             if GUARD_PIXEL.load(Ordering::Acquire) != 0 {
+                // Shield survived a deferred release (hold still
+                // pending): a re-arm cancels the destroy timer and the
+                // existing shield/park stay valid as-is.
+                let _ = KillTimer(HWND::default(), SHIELD_TIMER_ID);
                 return true;
             }
             // Park at the CENTER of the virtual desktop. Deskflow does the
@@ -2021,35 +2184,15 @@ mod win32_hooks {
             } else {
                 PARKED_FROM_VALID.store(false, Ordering::Release);
             }
-            unsafe {
-                let _ = SetCursorPos(point.x, point.y);
-            }
-            // The park point doubles as the cursor glue below (see
-            // glue_cursor_to_park). PARK_VALID is set only after the window is
-            // really created: a blind glue would yank the cursor while nothing
-            // catches the PTP translation.
-            let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
-            PARK_POINT.store(packed_point, Ordering::Release);
-            if motion_diag_enabled() {
-                let from = if PARKED_FROM_VALID.load(Ordering::Acquire) {
-                    let packed = PARKED_FROM.load(Ordering::Acquire);
-                    Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
-                } else {
-                    None
-                };
-                tracing::info!(
-                    target: "thekvm::motion_diag",
-                    source = "park",
-                    park_x = point.x,
-                    park_y = point.y,
-                    from_x = from.map(|p| p.0),
-                    from_y = from.map(|p| p.1),
-                    "motion diag"
-                );
-            }
-            if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
-                *last = Some(point);
-            }
+            // NOTE (conceal-before-warp): the shield is created AND the
+            // transparent cursor shape is forced BEFORE the SetCursorPos
+            // to the park below. Previously the warp ran first and the
+            // shield after, so the normal arrow was drawn at screen
+            // centre for at least a frame on EVERY crossing — this hook
+            // thread cannot conceal anything while it is executing this
+            // function. The park point store / LAST_POINT seed likewise
+            // move after the shield: PARK_VALID (set at the tail) remains
+            // the single "glue may run" gate.
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             const GUARD_CLASS: &[u16] = &[
                 'T' as u16, 'h' as u16, 'e' as u16, 'K' as u16, 'v' as u16, 'm' as u16, 'G' as u16,
@@ -2081,7 +2224,7 @@ mod win32_hooks {
                 instance,
                 None,
             );
-            match hwnd {
+            let shield_ok = match hwnd {
                 Ok(window) => {
                     // Alpha 1: invisible to the user, still hit-testable
                     // (alpha 0 would make the window click-through and the
@@ -2100,7 +2243,6 @@ mod win32_hooks {
                     GUARD_POS.store(u64::MAX, Ordering::Release);
                     GUARD_PIXEL.store(window.0 as isize, Ordering::Release);
                     GUARD_SHIELD.store(true, Ordering::Release);
-                    PARK_VALID.store(true, Ordering::Release);
                     log_park_window(point);
                     tracing::debug!("scroll-guard shield covering the virtual screen");
                     true
@@ -2117,7 +2259,46 @@ mod win32_hooks {
                     }
                     false
                 }
+            };
+            // Conceal, THEN warp: the shield (topmost, transparent class
+            // cursor) is up and this thread's cursor shape is forced
+            // transparent, so the teleport to the park centre is never
+            // drawn. The hook re-asserts the same shape on every pumped
+            // event while driving.
+            unsafe {
+                let _ = SetCursor(driving_cursor());
+                let _ = SetCursorPos(point.x, point.y);
             }
+            // The park point doubles as the cursor glue below (see
+            // glue_cursor_to_park). PARK_VALID is set only now that the
+            // window really exists: a blind glue would yank the cursor
+            // while nothing catches the PTP translation.
+            let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
+            PARK_POINT.store(packed_point, Ordering::Release);
+            if motion_diag_enabled() {
+                let from = if PARKED_FROM_VALID.load(Ordering::Acquire) {
+                    let packed = PARKED_FROM.load(Ordering::Acquire);
+                    Some((packed as u32 as i32, (packed >> 32) as u32 as i32))
+                } else {
+                    None
+                };
+                tracing::info!(
+                    target: "thekvm::motion_diag",
+                    source = "park",
+                    park_x = point.x,
+                    park_y = point.y,
+                    from_x = from.map(|p| p.0),
+                    from_y = from.map(|p| p.1),
+                    "motion diag"
+                );
+            }
+            if let Ok(mut last) = LAST_POINT.get_or_init(|| Mutex::new(None)).lock() {
+                *last = Some(point);
+            }
+            if shield_ok {
+                PARK_VALID.store(true, Ordering::Release);
+            }
+            shield_ok
         }
     }
 
@@ -5152,6 +5333,10 @@ mod win32_hooks {
                     "the shield must be the topmost window under the cursor"
                 );
             }
+            // Force the lift: a parallel test may have armed the shield
+            // hold (600ms deferral), which would defer this destroy.
+            super::SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
+            super::SHIELD_FORCE_DESTROY.store(true, Ordering::Release);
             assert!(scroll_guard_pixel(false));
             assert_eq!(GUARD_PIXEL.load(Ordering::Acquire), 0);
             assert!(!GUARD_SHIELD.load(Ordering::Acquire));

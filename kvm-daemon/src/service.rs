@@ -4462,7 +4462,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                     if let Some(from) = router.active_remote() {
                                         let _ = router.restore_local(from);
                                     }
-                                    resync_home_to_truth(&mut router);
+                                    resync_home_to_truth(&mut router, &capture_control);
                                     let (x, y) = router.cursor_position();
                                     let _ = capture_control.warp_cursor(x, y);
                                     eprintln!("THEKVM_STATUS local");
@@ -4630,7 +4630,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                         return Err(error);
                                     }
                                     let _ = router.restore_local(target);
-                                    resync_home_to_truth(&mut router);
+                                    resync_home_to_truth(&mut router, &capture_control);
                                     let (x, y) = router.cursor_position();
                                     let _ = capture_control.warp_cursor(x, y);
                                     tracing::warn!(%error, ?target, "topology handoff target unavailable; returned control locally");
@@ -4651,6 +4651,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                     link.as_ref().map(|link| link.fingerprint.as_str()),
                                     session.peer_geometry,
                                 );
+                                router.set_overshoot_entry(session.peer_overshoot_entry);
                                 active = Some(session);
                                 let name = router
                                     .screen(target)
@@ -5026,7 +5027,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                             discarded_event_barrier = discarded_event_barrier
                                 .max(capture_control.snapshot().last_event_id);
                             let _ = router.restore_local(target);
-                            resync_home_to_truth(&mut router);
+                            resync_home_to_truth(&mut router, &capture_control);
                             let (x, y) = router.cursor_position();
                             let _ = capture_control.warp_cursor(x, y);
                             tracing::warn!(?target, "topology peer closed; returned control locally");
@@ -5329,7 +5330,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 discarded_event_barrier = discarded_event_barrier
                                     .max(capture_control.snapshot().last_event_id);
                                 let _ = router.restore_local(target);
-                                resync_home_to_truth(&mut router);
+                                resync_home_to_truth(&mut router, &capture_control);
                                 let (x, y) = router.cursor_position();
                                 let _ = capture_control.warp_cursor(x, y);
                                 last_failed_episode = Some(std::time::Instant::now());
@@ -5434,6 +5435,19 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     stamp_task_heartbeat();
                     let target = active.as_ref().map(|session| session.target);
                     release_suppression(&capture_control, Some(&mut suppression_requested));
+                    // Warp BEFORE the ReleaseAll await (warp-while-hidden):
+                    // the shield hold keeps the cursor concealed until the
+                    // warp lands; awaiting first showed the arrow at the
+                    // park centre for the wait's duration.
+                    discarded_event_barrier = discarded_event_barrier
+                        .max(capture_control.snapshot().last_event_id);
+                    last_transfer = Some(std::time::Instant::now());
+                    if let Some(target) = target {
+                        let _ = router.restore_local(target);
+                    }
+                    resync_home_to_truth(&mut router, &capture_control);
+                    let (x, y) = router.cursor_position();
+                    let _ = capture_control.warp_cursor(x, y);
                     if let Some(session) = active.as_mut() {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(300),
@@ -5446,15 +5460,6 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                             tokio::spawn(stale.finish());
                         }
                     }
-                    discarded_event_barrier = discarded_event_barrier
-                        .max(capture_control.snapshot().last_event_id);
-                    last_transfer = Some(std::time::Instant::now());
-                    if let Some(target) = target {
-                        let _ = router.restore_local(target);
-                    }
-                    resync_home_to_truth(&mut router);
-                    let (x, y) = router.cursor_position();
-                    let _ = capture_control.warp_cursor(x, y);
                     tracing::info!(
                         idle_secs = idle_for.as_secs(),
                         "drive sat idle; control returned home automatically (push out again to re-drive)"
@@ -5579,7 +5584,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         discarded_event_barrier = discarded_event_barrier
                             .max(capture_control.snapshot().last_event_id);
                         let _ = router.restore_local(target);
-                        resync_home_to_truth(&mut router);
+                        resync_home_to_truth(&mut router, &capture_control);
                         let (x, y) = router.cursor_position();
                         let _ = capture_control.warp_cursor(x, y);
                         eprintln!("THEKVM_STATUS local");
@@ -5700,6 +5705,10 @@ struct TopologySession {
     /// does not (older peers), gestures are expanded into Ctrl+wheel at
     /// send time (see `pinch_for_send`).
     peer_pinch: bool,
+    /// Whether this peer accepted overshoot-model handoff wirepoints
+    /// (negotiated; see Hello). Drives the router's entry mode while this
+    /// session is active.
+    peer_overshoot_entry: bool,
     /// OUR synthetic pinch-zoom Ctrl hold for THIS session's legacy
     /// expansion (old peers only): pressed on gesture start, released on
     /// gesture end. Never touches a physically held Ctrl, and never
@@ -6085,7 +6094,7 @@ fn adopt_local_truth(router: &mut EdgeRouter, x: u32, y: u32) -> bool {
     true
 }
 
-fn resync_home_to_truth(router: &mut EdgeRouter) {
+fn resync_home_to_truth(router: &mut EdgeRouter, capture_control: &CaptureGuard) {
     // A cursor still sitting on the drive park is not desktop truth: the
     // park is the screen center while driving, while the router already
     // knows where control landed. Every caller warps to
@@ -6135,7 +6144,11 @@ fn resync_home_to_truth(router: &mut EdgeRouter) {
         let at_centre = false;
         if at_park_hint || at_centre {
             let (landing_x, landing_y) = router.cursor_position();
-            let _ = kvm_platform::capture::warp_cursor_verified(landing_x, landing_y);
+            // Through CaptureGuard (ack-wait + show-after-warp), NOT the
+            // platform direct warp: a direct warp here raced the helper
+            // glue (centre→edge→centre→edge dance) and bypassed the
+            // shield-hold sequencing entirely.
+            let _ = capture_control.warp_cursor(landing_x, landing_y);
             return;
         }
         adopt_local_truth(router, x, y);
@@ -6729,21 +6742,24 @@ fn idle_rest_yields() -> bool {
 /// dead peer flaps control local→driving→local at event rate. With it the
 /// user simply keeps pushing — a fresh, deliberate crossing retries.
 fn park_inside(router: &mut EdgeRouter, edge: kvm_core::Edge) {
-    const PARK_PX: u32 = 8;
-    let (mut x, mut y) = router.cursor_position();
-    match edge {
-        kvm_core::Edge::Left => x = x.saturating_add(PARK_PX),
-        kvm_core::Edge::Right => x = x.saturating_sub(PARK_PX),
-        kvm_core::Edge::Top => y = y.saturating_add(PARK_PX),
-        kvm_core::Edge::Bottom => y = y.saturating_sub(PARK_PX),
-    }
+    // Deskflow denial semantics: a refused crossing pins the cursor
+    // exactly ON the border pixel — the user is visibly pushing against
+    // the edge they are trying to cross. (This used to step 8px INSIDE;
+    // that created an invisible dead zone the next push had to re-travel
+    // and read as "exit fires before/after the edge feels wrong".)
+    // The along-edge coordinate is the tracked one, unchanged.
+    let (x, y) = router.cursor_position();
+    let (px, py) = match router.layout().screen(router.local_screen()) {
+        Some(screen) => exit_border_point(edge, (x, y), screen.width, screen.height),
+        None => (x, y),
+    };
     // Best effort: a failure here just leaves the cursor where it was.
     // Deliberately gate-free (see place_local_cursor): this pin exists
-    // so the next outward push retries from just inside, and arming the
-    // fresh-entry gate here would swallow exactly that push — the
+    // so the next outward push retries from the edge itself, and arming
+    // the fresh-entry gate here would swallow exactly that push — the
     // "stuck at the edge until wiggled inside" shape. The short transfer
     // debounce already paces re-crossings; no state gate is needed.
-    let _ = router.place_local_cursor(x, y);
+    let _ = router.place_local_cursor(px, py);
 }
 
 /// Handoff-remainder shape test: true when ONE fling event carried the
@@ -6895,6 +6911,17 @@ async fn yield_drive_to_inbound(
     // this order (never a bare set_exclusive(false) either — see
     // release_suppression).
     release_suppression(capture_control, Some(&mut *suppression_requested));
+    // Warp BEFORE the ReleaseAll await (warp-while-hidden, see the idle
+    // arm): the shield hold keeps the cursor concealed until the warp
+    // lands at the edge.
+    *discarded_event_barrier =
+        (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
+    *last_transfer = Some(std::time::Instant::now());
+    *last_yield = Some(std::time::Instant::now());
+    let _ = router.restore_local(target);
+    resync_home_to_truth(router, capture_control);
+    let (x, y) = router.cursor_position();
+    let _ = capture_control.warp_cursor(x, y);
     // Parked streams keep pinging, so held state would outlive the yield
     // (see the ReturnHome arm): release it before parking, bounded.
     let _ = tokio::time::timeout(
@@ -6905,14 +6932,6 @@ async fn yield_drive_to_inbound(
     if let Some(stale) = parked.replace(session) {
         tokio::spawn(stale.finish());
     }
-    *discarded_event_barrier =
-        (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
-    *last_transfer = Some(std::time::Instant::now());
-    *last_yield = Some(std::time::Instant::now());
-    let _ = router.restore_local(target);
-    resync_home_to_truth(router);
-    let (x, y) = router.cursor_position();
-    let _ = capture_control.warp_cursor(x, y);
     // Retreat latch: the local cursor is back at the facing edge with the
     // peer actively driving — an instant re-push would re-open into their
     // drive and ping-pong (yield, park, re-push, slow fresh open, repeat).
@@ -7402,7 +7421,7 @@ async fn handle_topology_event(
                     *discarded_event_barrier =
                         (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                     let _ = router.restore_local(from);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
                     *last_transfer = Some(std::time::Instant::now());
@@ -7429,7 +7448,7 @@ async fn handle_topology_event(
                 *discarded_event_barrier =
                     (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                 let _ = router.restore_local(from);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
             }
             if let Some(stale) = parked.take() {
                 tokio::spawn(stale.finish());
@@ -7491,6 +7510,7 @@ async fn handle_topology_event(
                         link.map(|link| link.fingerprint.as_str()),
                         session.peer_geometry,
                     );
+                    router.set_overshoot_entry(session.peer_overshoot_entry);
                     *active = Some(session);
                     *divert_baseline = kvm_platform::capture::inbound_while_driving_count();
                     *inbound_baselines_fresh = false;
@@ -7512,7 +7532,7 @@ async fn handle_topology_event(
                     *last_failed_episode = Some(std::time::Instant::now());
                     release_suppression(capture_control, Some(&mut *suppression_requested));
                     let _ = router.restore_local(target);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
                     tracing::warn!(%error, ?target, number, "hotkey switch failed; control remains local");
@@ -7521,7 +7541,7 @@ async fn handle_topology_event(
                     *last_failed_episode = Some(std::time::Instant::now());
                     release_suppression(capture_control, Some(&mut *suppression_requested));
                     let _ = router.restore_local(target);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
                     tracing::warn!(
@@ -7635,7 +7655,7 @@ async fn handle_topology_event(
                 *discarded_event_barrier =
                     (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                 let _ = router.restore_local(target);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
                 let (x, y) = router.cursor_position();
                 let _ = capture_control.warp_cursor(x, y);
             }
@@ -7776,7 +7796,7 @@ async fn handle_topology_event(
         RoutedEvent::Forward { target, event } => {
             let Some(session) = active.as_mut() else {
                 let _ = router.restore_local(target);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
                 let (x, y) = router.cursor_position();
                 let _ = capture_control.warp_cursor(x, y);
                 return Ok(());
@@ -8037,7 +8057,7 @@ async fn handle_topology_event(
                     *discarded_event_barrier =
                         (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
                     let _ = router.restore_local(target);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
                     *last_failed_episode = Some(std::time::Instant::now());
@@ -8067,11 +8087,22 @@ async fn handle_topology_event(
             // yield_drive_to_inbound): local input never waits on
             // network teardown.
             release_suppression(capture_control, Some(&mut *suppression_requested));
+            // Warp BEFORE the ReleaseAll await (warp-while-hidden): the
+            // shield hold keeps the cursor concealed at the park until
+            // this warp lands it at the edge. Awaiting first showed the
+            // arrow at screen centre for the await's duration — the
+            // visible "cursor taken to the middle, then concealed" flash.
+            *discarded_event_barrier =
+                (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
+            *last_transfer = Some(std::time::Instant::now());
+            drive_step(9);
+            let (x, y) = router.cursor_position();
+            let _ = capture_control.warp_cursor(x, y);
             // A return parks the stream (and keeps pinging it), so any key
             // or button still held at the crossing would stay held on the
             // peer until the NEXT return replaces the park: the physical
             // release is routed locally and never reaches the peer. Send
-            // ReleaseAll first, bounded, so a half-dead stream cannot gate
+            // ReleaseAll now (bounded), so a half-dead stream cannot gate
             // the homecoming (suppression is already released above).
             if let Some(session) = active.as_mut() {
                 let _ = tokio::time::timeout(
@@ -8085,12 +8116,6 @@ async fn handle_topology_event(
                     tokio::spawn(stale.finish());
                 }
             }
-            *discarded_event_barrier =
-                (*discarded_event_barrier).max(capture_control.snapshot().last_event_id);
-            *last_transfer = Some(std::time::Instant::now());
-            drive_step(9);
-            let (x, y) = router.cursor_position();
-            let _ = capture_control.warp_cursor(x, y);
             // Pre-restore Schmitt state rides the variant (see layout):
             // `armed=false` here means the drive never settled
             // (escape-hatch or peer-placed return); `armed=true` means
@@ -8158,7 +8183,7 @@ async fn handle_topology_event(
                         "crossing_refused: edge faces an unlinked screen; staying local"
                     );
                     let _ = router.restore_local(target);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     park_inside(router, edge);
                     return Ok(());
                 }
@@ -8171,7 +8196,7 @@ async fn handle_topology_event(
                     "crossing_refused: edge push debounced after a transfer"
                 );
                 let _ = router.restore_local(target);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
                 park_inside(router, edge);
                 return Ok(());
             }
@@ -8186,7 +8211,7 @@ async fn handle_topology_event(
                     "crossing_refused: edge push in yield cooldown after yielding to inbound"
                 );
                 let _ = router.restore_local(target);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
                 park_inside(router, edge);
                 return Ok(());
             }
@@ -8203,7 +8228,7 @@ async fn handle_topology_event(
             if let Some((truth_x, truth_y)) = veto {
                 tracing::info!(?target, ?edge, truth_x, truth_y, single_fling, "crossing_refused: OS pointer truth is not at the edge; keep pushing deliberately to cross");
                 let _ = router.restore_local(target);
-                resync_home_to_truth(router);
+                resync_home_to_truth(router, capture_control);
                 router.resync_if_local(truth_x, truth_y);
                 if single_fling {
                     // A phantom flick must not re-fire on its own tail:
@@ -8279,7 +8304,7 @@ async fn handle_topology_event(
                         "crossing_refused: edge push in failed-episode cooldown"
                     );
                     let _ = router.restore_local(target);
-                    resync_home_to_truth(router);
+                    resync_home_to_truth(router, capture_control);
                     park_inside(router, edge);
                     return Ok(());
                 }
@@ -8335,7 +8360,7 @@ async fn handle_topology_event(
                         // heals any hold that outlives this either way.
                         release_suppression(capture_control, Some(&mut *suppression_requested));
                         let _ = router.restore_local(target);
-                        resync_home_to_truth(router);
+                        resync_home_to_truth(router, capture_control);
                         park_inside(router, edge);
                         tracing::warn!(%error, ?target, "topology target unavailable; control remains local");
                     }
@@ -8348,7 +8373,7 @@ async fn handle_topology_event(
                         *last_failed_episode = Some(std::time::Instant::now());
                         release_suppression(capture_control, Some(&mut *suppression_requested));
                         let _ = router.restore_local(target);
-                        resync_home_to_truth(router);
+                        resync_home_to_truth(router, capture_control);
                         park_inside(router, edge);
                         tracing::warn!(
                             ?target,
@@ -8394,6 +8419,7 @@ async fn handle_topology_event(
                     link.map(|link| link.fingerprint.as_str()),
                     session.peer_geometry,
                 );
+                router.set_overshoot_entry(session.peer_overshoot_entry);
                 *active = Some(session);
                 arm_motion_trace();
                 // Baseline the inbound-while-driving signal for this
@@ -9246,6 +9272,7 @@ fn spawn_episode_driver(
         remote_clipboard_revision: 0,
         peer_smooth: capabilities.smooth_scroll,
         peer_pinch: capabilities.pinch_zoom,
+        peer_overshoot_entry: capabilities.overshoot_entry,
         pinch_held: false,
         peer_geometry: capabilities.screen_geometry,
         handed_off: false,
@@ -9539,6 +9566,7 @@ fn start_capture(
 )> {
     let mut capture = create_sender_capture(prefer_wayland, exclusive)?;
     let applied_exclusive = capture.exclusive_applied_flag();
+    let show_cursor_flag = capture.show_cursor_flag();
     capture
         .set_exclusive(exclusive)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -9850,6 +9878,7 @@ fn start_capture(
             release,
             state,
             applied_exclusive,
+            show_cursor: show_cursor_flag,
             join: Some(thread),
         },
     ))
@@ -11719,6 +11748,11 @@ struct CaptureGuard {
     /// warp_cursor waits (bounded) for a pending release to flip this
     /// flag before warping — see warp_cursor.
     applied_exclusive: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// "Show the local cursor now" request flag for SYSTEM-helper
+    /// backends (None in-process, where warp_cursor calls the platform
+    /// show directly). Set after every successful warp: the helper
+    /// lifts its shield hold so the arrow appears AT the landing.
+    show_cursor: Option<Arc<std::sync::atomic::AtomicBool>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -11969,7 +12003,21 @@ impl CaptureGuard {
         }
         // Verified warp as the belt: warp + readback retry. The common
         // case lands on the first attempt with no delay.
-        kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from)
+        let result =
+            kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from);
+        // Show AFTER the warp, on both outcomes: success reveals the
+        // arrow at the landing; failure reveals it wherever it rests
+        // (visible-and-stuck beats hidden-and-stuck, and the 600ms hold
+        // timer would show it anyway). In-process this lifts the shield
+        // hold directly; helper backends frame ShowCursor from the
+        // capture loop's next poll.
+        match &self.show_cursor {
+            Some(flag) => {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            None => kvm_platform::capture::show_cursor(),
+        }
+        result
     }
 
     fn snapshot(&self) -> CaptureSnapshot {
@@ -13643,6 +13691,8 @@ async fn handle_connection(
                 // link with an epoch to derive the key from. The key is
                 // registered below so the UDP listener can decrypt motion.
                 udp_motion: hello.udp_motion && hello.link_id.is_some(),
+                // Overshoot wirepoints accepted exactly as offered.
+                overshoot_entry: hello.overshoot_entry,
             },
             )
             .await?;
@@ -13885,6 +13935,13 @@ async fn handle_connection(
             // whenever motion comes back inside.
             let mut hop_edge: Option<kvm_core::Edge> = None;
             let mut hop_accum: i64 = 0;
+            // Hop-accumulator floor for the CURRENT entry: 0 for
+            // overshoot-negotiated peers (virtual == tracked), -96 for
+            // legacy peers whose sender-virtual sits 96px inside the
+            // snapped entry (the debit restores the deleted buffer so
+            // the hop cannot fire ~96px early). Set at every
+            // PointerHandoff; inside-motion resets restore it.
+            let mut hop_floor: i64 = 0;
             // OUR synthetic pinch-zoom Ctrl hold for THIS session's
             // opt-in page-zoom fallback (see handle_inbound_pinch):
             // pressed on gesture start, released on gesture end. Never
@@ -14078,6 +14135,7 @@ async fn handle_connection(
                                     peer_screen_geometry,
                                     &mut hop_edge,
                                     &mut hop_accum,
+                                    hop_floor,
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
@@ -14172,15 +14230,33 @@ async fn handle_connection(
                                     .or_else(|| screen_geometry_for(&config.layout, target))
                                     .context("local screen geometry is unavailable")?;
                                 let (x, y) = remap_position(x, y, screen_geometry, truthful);
-                                // Strict edge entry on every OS (was
-                                // Windows-only): snap the crossing axis
-                                // onto the border pixel — the warp and the
-                                // tracker below both start there, so entry,
-                                // tracking, and the exit rest share one
-                                // truth. The sender's virtual cursor stays
-                                // at its inset; the remainder delta it
-                                // applies next moves inward from the edge.
-                                let (x, y) = snap_entry_to_edge(x, y, truthful.width, truthful.height);
+                                // Entry composition by negotiation:
+                                // - Overshoot-negotiated: the wirepoint IS
+                                //   the edge pixel and the remainder delta
+                                //   carries the tracker to the landing —
+                                //   sender-virtual == receiver-tracked, no
+                                //   snap (snapping could even pick the
+                                //   wrong axis near corners: wirepoint
+                                //   distance 0 scores worse than a near
+                                //   along-edge distance), hop floor 0.
+                                // - Legacy: snap the crossing axis onto the
+                                //   border pixel (strict edge entry), and
+                                //   set the hop floor to -ENTRY_INSET_PX:
+                                //   the sender's virtual sits 96px inside
+                                //   the snapped point, so without the debit
+                                //   the hop fires ~96px of hand-travel
+                                //   early ("exit before touching the edge").
+                                //   Hop state resets at EVERY handoff (no
+                                //   banked credit survives a park/re-entry).
+                                let (x, y) = if hello.overshoot_entry {
+                                    hop_floor = 0;
+                                    (x, y)
+                                } else {
+                                    hop_floor = -(kvm_core::ENTRY_INSET_PX as i64);
+                                    snap_entry_to_edge(x, y, truthful.width, truthful.height)
+                                };
+                                hop_edge = None;
+                                hop_accum = hop_floor;
                                 remote_screen = Some(target);
                                 remote_cursor = Some((x, y));
                                 // The peer has taken the cursor: mark this
@@ -14604,6 +14680,7 @@ async fn handle_connection(
                             peer_screen_geometry,
                             &mut hop_edge,
                             &mut hop_accum,
+                                    hop_floor,
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
@@ -14687,6 +14764,7 @@ async fn handle_connection(
                             peer_screen_geometry,
                             &mut hop_edge,
                             &mut hop_accum,
+                                    hop_floor,
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
@@ -14944,6 +15022,7 @@ async fn handle_connection(
                                     peer_screen_geometry,
                                     &mut hop_edge,
                                     &mut hop_accum,
+                                    hop_floor,
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
@@ -15245,10 +15324,12 @@ fn receiver_edge_truth_veto(
     screen_id: ScreenId,
     edge: kvm_core::Edge,
 ) -> Option<(u32, u32)> {
-    // Mid-screen exits read hundreds of pixels off; 32 leaves generous
-    // room for one frame of visible-pointer lag while still convicting
-    // a tracker that ran away from the real cursor.
-    const TRUTH_SLACK_PX: i64 = 32;
+    // Mid-screen exits read hundreds of pixels off; 4px leaves room for
+    // one frame of visible-pointer lag while still convicting a tracker
+    // that ran away from the real cursor. (Was 32: with absolute
+    // placement visible==tracked, 32px of slack simply licensed exits
+    // that fired visibly before the edge — the user's complaint.)
+    const TRUTH_SLACK_PX: i64 = 4;
     let screen = config.layout.screen(screen_id)?;
     let truthful = truthful_local_geometry(&config.layout)?;
     if truthful.screen_id != screen_id.0
@@ -15263,7 +15344,25 @@ fn receiver_edge_truth_veto(
     if !crate::windows_helper::desktop_receives_input() {
         return None;
     }
-    let Ok(Some((truth_x, truth_y))) = kvm_platform::capture::current_cursor_position() else {
+    // Query OS truth on the SESSION display (sidecar), not this
+    // process's empty $DISPLAY: the headless Mint daemon has none, so
+    // the plain query failed open on effectively every hop — exits
+    // fired from wherever the tracker believed the cursor was. The
+    // entry warp already uses the sidecar display; the veto now does
+    // too (seed the X cookie first, same contract).
+    #[cfg(target_os = "linux")]
+    let truth_read = {
+        seed_session_xauthority();
+        match receiver_display() {
+            Some(display) => {
+                kvm_platform::capture::current_cursor_position_on(Some(&display))
+            }
+            None => kvm_platform::capture::current_cursor_position(),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let truth_read = kvm_platform::capture::current_cursor_position();
+    let Ok(Some((truth_x, truth_y))) = truth_read else {
         return None;
     };
     if truth_x >= screen.width || truth_y >= screen.height {
@@ -15413,6 +15512,7 @@ async fn process_remote_input(
     peer_screen_geometry: Option<ScreenGeometry>,
     hop_edge: &mut Option<kvm_core::Edge>,
     hop_accum: &mut i64,
+    hop_floor: i64,
     dropped_duplicate: &mut u64,
     dropped_stale: &mut u64,
     applied: &mut AppliedMotion,
@@ -15455,23 +15555,49 @@ async fn process_remote_input(
         if let Some(screen) = config.layout.screen(screen_id) {
             match kvm_core::edge_overflow(screen.width, screen.height, x, y, dx, dy) {
                 Some((edge, overflow)) => {
+                    // Phantom-start credit cap (mirrors the sender router):
+                    // a run starting far inside credits at most
+                    // EDGE_PUSH_PX-1 per event, so one giant pull-back
+                    // packet can never hop from mid-screen while the
+                    // visible cursor is still travelling (the veto is the
+                    // second line; this one needs no OS query at all).
+                    let dist_from_edge = match edge {
+                        kvm_core::Edge::Left => i64::from(x),
+                        kvm_core::Edge::Right => {
+                            i64::from(screen.width.saturating_sub(1)) - i64::from(x)
+                        }
+                        kvm_core::Edge::Top => i64::from(y),
+                        kvm_core::Edge::Bottom => {
+                            i64::from(screen.height.saturating_sub(1)) - i64::from(y)
+                        }
+                    };
+                    let credit = if dist_from_edge
+                        > i64::from(kvm_core::PHANTOM_START_GUARD_PX)
+                    {
+                        overflow.min(kvm_core::EDGE_PUSH_PX - 1)
+                    } else {
+                        overflow
+                    };
                     if *hop_edge == Some(edge) {
-                        *hop_accum += overflow;
+                        *hop_accum += credit;
                     } else {
                         *hop_edge = Some(edge);
-                        *hop_accum = overflow;
+                        *hop_accum = hop_floor + credit;
                     }
                     hop_ready = *hop_accum >= kvm_core::EDGE_PUSH_PX;
                 }
                 None => {
                     *hop_edge = None;
-                    *hop_accum = 0;
+                    // Restore the entry floor (legacy debit), not zero:
+                    // wiping it here made the first inward packet after a
+                    // legacy entry re-arm the hair-trigger hop.
+                    *hop_accum = hop_floor;
                 }
             }
         }
         if hop_ready {
             *hop_edge = None;
-            *hop_accum = 0;
+            *hop_accum = hop_floor;
             if let Some(handoff) = config.layout.handoff_for_motion(
                 screen_id,
                 x,
@@ -16208,6 +16334,7 @@ async fn handle_pairing(
             // Pairing completion carries no input session; no lane.
             motion_lane: false,
             udp_motion: false,
+            overshoot_entry: false,
         },
     )
     .await?;
@@ -16826,6 +16953,8 @@ async fn open_episode_stream(
             motion_lane: true,
             link_id,
             udp_motion: want_udp_motion,
+            // This sender computes overshoot-model wirepoints (see Hello).
+            overshoot_entry: true,
         }),
     )
     .await?;
@@ -16840,6 +16969,7 @@ async fn open_episode_stream(
             pinch_zoom,
             motion_lane,
             udp_motion: peer_udp_motion,
+            overshoot_entry: peer_overshoot_entry,
             ..
         } => {
             let capabilities = SessionCapabilities {
@@ -16848,6 +16978,7 @@ async fn open_episode_stream(
                 smooth_scroll,
                 pinch_zoom,
                 udp_motion: want_udp_motion && peer_udp_motion,
+                overshoot_entry: peer_overshoot_entry,
             };
             // One line per episode naming the negotiated caps: the journal
             // proves what each crossing offered/accepted instead of
@@ -16927,6 +17058,8 @@ struct SessionCapabilities {
     pinch_zoom: bool,
     /// Peer accepted UDP fast-path pointer motion for this link.
     udp_motion: bool,
+    /// Peer accepted overshoot-model handoff wirepoints (see Hello).
+    overshoot_entry: bool,
 }
 
 fn local_screen_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> {
@@ -18854,7 +18987,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_handoff_parks_the_cursor_inside_and_cools_down() {
+    fn failed_handoff_pins_the_cursor_on_the_border_and_cools_down() {
         use kvm_core::{InputEvent, RoutedEvent};
         let mut router = EdgeRouter::new(kvm_core::Layout::pair_default(
             "me",
@@ -18871,7 +19004,9 @@ mod tests {
         let (x_before, y_before) = router.cursor_position();
         park_inside(&mut router, kvm_core::Edge::Right);
         let (x_after, y_after) = router.cursor_position();
-        assert_eq!(x_after + 8, x_before);
+        // Pinned ON the border pixel (Deskflow denial), along-edge kept.
+        let screen = router.layout().screen(router.local_screen()).unwrap();
+        assert_eq!(x_after, screen.width - 1);
         assert_eq!(y_after, y_before);
         assert!(!episode_cooling_down(None));
         assert!(episode_cooling_down(Some(std::time::Instant::now())));

@@ -399,7 +399,8 @@ impl Layout {
         // inverts the crossing (exit Left lands at the peer's Right edge
         // and vice versa).
         let entry = double_style.entry_for_exit(edge);
-        let (target_x, target_y) = entry_target_coords(entry.opposite(), target_screen, mapped);
+        let (target_x, target_y) =
+            entry_target_coords(entry.opposite(), target_screen, mapped, ENTRY_INSET_PX);
         Some(EdgeHandoff {
             from: screen_id,
             target,
@@ -529,6 +530,12 @@ pub struct EdgeRouter {
     handoff_grace: std::time::Duration,
     /// When the last handoff committed (see handoff_grace).
     handoff_at: Option<std::time::Instant>,
+    /// Overshoot entry (see overshoot_entry_inset): entries land at the
+    /// edge pixel plus the crossing overshoot, so the router's virtual
+    /// cursor equals the receiver's tracked cursor exactly. Default ON;
+    /// the daemon turns it OFF when a session negotiates against an
+    /// older peer that expects the legacy fixed-inset wirepoint.
+    overshoot_entry: bool,
     /// Deskflow-style screen lock (ScrollLock): while set, no edge crossing
     /// opens a new handoff — the cursor stays where it is. Locking never
     /// strands control remotely: engaging it returns home first (see the
@@ -644,6 +651,7 @@ impl EdgeRouter {
             return_run_since: None,
             handoff_grace: std::time::Duration::ZERO,
             handoff_at: None,
+            overshoot_entry: true,
             locked: false,
             startup_gate: false,
             post_return_edge: None,
@@ -667,6 +675,12 @@ impl EdgeRouter {
     /// historical behavior.
     pub fn set_handoff_grace(&mut self, grace: std::time::Duration) {
         self.handoff_grace = grace;
+    }
+
+    /// Toggle overshoot entry (see the field). The daemon sets this from
+    /// the negotiated session capability each time a drive activates.
+    pub fn set_overshoot_entry(&mut self, on: bool) {
+        self.overshoot_entry = on;
     }
 
     /// Whether a home-facing overflow is currently held off by the
@@ -1450,15 +1464,34 @@ impl EdgeRouter {
         // Same entry discipline as the stateful exit above (see
         // DoubleEdgeStyle): Mirror inverts the exit.
         let entry = self.double_style.entry_for_exit(edge);
-        let (target_x, target_y) = entry_target_coords(entry.opposite(), target_screen, mapped);
+        // Overshoot entry (Deskflow model): the WIRE point is the peer's
+        // edge pixel; the router's virtual cursor sits at the landing
+        // inset derived from this crossing's overshoot; the remainder
+        // delta (capped at the landing inset) carries the receiver from
+        // wire to landing — sender-virtual == receiver-tracked exactly,
+        // and a gentle touch lands ON the edge pixel instead of 96px
+        // inside it (which receivers then snapped back to the edge,
+        // recreating the divergence). Legacy peers (negotiated off) keep
+        // the fixed ENTRY_INSET_PX wirepoint + full-overflow remainder.
+        let (target_x, target_y, virtual_x, virtual_y, remainder_px) = if self.overshoot_entry {
+            let landing = overshoot_entry_inset(overflow);
+            let wire = entry_target_coords(entry.opposite(), target_screen, mapped, 0);
+            let virt = entry_target_coords(entry.opposite(), target_screen, mapped, landing);
+            let rem = overflow.min(i64::from(landing));
+            (wire.0, wire.1, virt.0, virt.1, rem)
+        } else {
+            let point =
+                entry_target_coords(entry.opposite(), target_screen, mapped, ENTRY_INSET_PX);
+            (point.0, point.1, point.0, point.1, overflow)
+        };
         let from = self.current_screen;
         if from == self.local_screen {
             self.local_cursor_x = self.cursor_x;
             self.local_cursor_y = self.cursor_y;
         }
         self.current_screen = target;
-        self.cursor_x = target_x;
-        self.cursor_y = target_y;
+        self.cursor_x = virtual_x;
+        self.cursor_y = virtual_y;
         self.active_remote = Some(target);
         // Arm the Schmitt trigger: the remote entry edge follows the
         // double-edge discipline (Mirror inverts the exit), and it starts
@@ -1475,23 +1508,24 @@ impl EdgeRouter {
         self.handoff_at = Some(std::time::Instant::now());
         // Preserve the overshoot as a relative event. The receiver can use
         // the handoff coordinates to establish its own logical pointer and
-        // then apply this small remainder.
+        // then apply this small remainder. (Overshoot-entry mode: the
+        // remainder is capped at the landing inset — see above.)
         let remainder = match edge {
             Edge::Left => InputEvent::MouseMove {
-                dx: -saturating_i32(overflow),
+                dx: -saturating_i32(remainder_px),
                 dy: 0,
             },
             Edge::Right => InputEvent::MouseMove {
-                dx: saturating_i32(overflow),
+                dx: saturating_i32(remainder_px),
                 dy: 0,
             },
             Edge::Top => InputEvent::MouseMove {
                 dx: 0,
-                dy: -saturating_i32(overflow),
+                dy: -saturating_i32(remainder_px),
             },
             Edge::Bottom => InputEvent::MouseMove {
                 dx: 0,
-                dy: saturating_i32(overflow),
+                dy: saturating_i32(remainder_px),
             },
         };
         RoutedEvent::Handoff {
@@ -1932,34 +1966,31 @@ pub const EDGE_PUSH_PX: i64 = 8;
 /// most EDGE_PUSH_PX-1 per event — so a burst-folded fling from
 /// mid-screen pins at the border first and crosses on the next
 /// sustained push instead of phantom-exiting on one giant delta.
-const PHANTOM_START_GUARD_PX: u32 = 64;
-/// Handoff landing inset (px inside the peer edge): entries land here
-/// instead of exactly on the edge. A cursor placed exactly on the facing
-/// edge re-fires the peer's own push budget from resting noise, so two
-/// linked machines drive each other in turns (the ping-pong: yield, park,
-/// re-push, slow fresh open, repeat). The crossing's own shove almost
-/// always points INTO the peer toward the entering edge; with a shallow
-/// landing (32) the very first outward pushes accumulated enough
-/// overflow on the peer's hop tracker to hand control straight back
-/// 100 ms after every opening — every drive died before anyone moved.
-/// 96 px deep: the peer needs another ~100 px of sustained outward
-/// pressure before it even begins to consider hopping home, which only
-/// deliberate movement against the edge produces.
+pub const PHANTOM_START_GUARD_PX: u32 = 64;
+/// Legacy handoff landing inset (px inside the peer edge) AND the cap
+/// for overshoot-derived landings (see overshoot_entry_inset). The old
+/// fixed-96 landing existed to stop ping-pong (peer instantly hopping
+/// home), but receivers snap entries onto the edge pixel anyway, which
+/// silently deleted the buffer and made exits fire ~96 px early. The
+/// overshoot model (default) lands at edge + overshoot instead — the
+/// same anti-bounce job, done by construction (virtual == visible) plus
+/// the entry-edge Schmitt/grace gates. This constant remains the legacy
+/// wirepoint depth and the overshoot cap.
 pub const ENTRY_INSET_PX: u32 = 96;
 
 /// Handoff landing coords for a crossing edge: the along-axis maps
 /// proportionally, the crossing axis insets inside (see ENTRY_INSET_PX).
-fn entry_target_coords(edge: Edge, target_screen: &Screen, mapped: u32) -> (u32, u32) {
+fn entry_target_coords(edge: Edge, target_screen: &Screen, mapped: u32, inset: u32) -> (u32, u32) {
     match edge {
         Edge::Left => (
             target_screen
                 .width
                 .saturating_sub(1)
-                .saturating_sub(ENTRY_INSET_PX),
+                .saturating_sub(inset),
             mapped,
         ),
         Edge::Right => (
-            ENTRY_INSET_PX.min(target_screen.width.saturating_sub(1)),
+            inset.min(target_screen.width.saturating_sub(1)),
             mapped,
         ),
         Edge::Top => (
@@ -1967,13 +1998,26 @@ fn entry_target_coords(edge: Edge, target_screen: &Screen, mapped: u32) -> (u32,
             target_screen
                 .height
                 .saturating_sub(1)
-                .saturating_sub(ENTRY_INSET_PX),
+                .saturating_sub(inset),
         ),
         Edge::Bottom => (
             mapped,
-            ENTRY_INSET_PX.min(target_screen.height.saturating_sub(1)),
+            inset.min(target_screen.height.saturating_sub(1)),
         ),
     }
+}
+
+/// Deskflow overshoot entry inset: the landing depth inside the peer
+/// edge for a crossing whose final event overshot the last pixel by
+/// `overflow` px. Gentle touch (overflow 1) lands ON the edge pixel;
+/// a fling lands deeper (momentum preserved), capped at the legacy
+/// ENTRY_INSET_PX. Pure for tests. The wire point is always the edge
+/// pixel itself (inset 0); the remainder delta carries the receiver
+/// from the wire point to this landing, so sender-virtual ==
+/// receiver-tracked exactly (the old fixed-96 wirepoint deleted by the
+/// receiver's edge snap was the "exit fires before the edge" divergence).
+pub fn overshoot_entry_inset(overflow: i64) -> u32 {
+    (overflow - 1).clamp(0, i64::from(ENTRY_INSET_PX)) as u32
 }
 /// Sustained home-ward pressure (px of net edge overflow) that returns an
 /// UNARMED drive. Entry parks disarmed so post-entry jitter and fling
@@ -2067,8 +2111,13 @@ fn map_coordinate(value: u32, source_span: u32, target_span: u32) -> u32 {
     if source_span <= 1 || target_span <= 1 {
         return 0;
     }
-    (u64::from(value.min(source_span - 1)) * u64::from(target_span - 1)
-        / u64::from(source_span - 1)) as u32
+    // Deskflow pixel-centre fraction: (v + 0.5) / source_span mapped
+    // proportionally, truncating. Identity for equal spans (v + 0.5
+    // truncates back to v) and exact at both ends, unlike the old
+    // endpoint-scaled form which biased landings by up to a pixel.
+    let v = u64::from(value.min(source_span - 1));
+    let mapped = ((2 * v + 1) * u64::from(target_span)) / (2 * u64::from(source_span));
+    (mapped as u32).min(target_span - 1)
 }
 
 fn saturating_i32(value: i64) -> i32 {
@@ -2186,16 +2235,21 @@ mod tests {
         // pre-position at the exit edge, then push.
         router.place_local_cursor(1900, 540).unwrap();
         let result = router.route(InputEvent::MouseMove { dx: 1000, dy: 0 });
+        // Overshoot entry: the WIRE point is the peer's edge pixel (0);
+        // the router's virtual cursor sits at the landing inset (96 for
+        // this hard fling, capped), and the remainder carries the
+        // receiver from wire to landing.
         assert!(matches!(
             result,
             RoutedEvent::Handoff {
                 from: ScreenId(1),
                 target: ScreenId(2),
                 edge: Edge::Right,
-                target_x: 96,
+                target_x: 0,
                 ..
             }
         ));
+        assert_eq!(router.cursor_position(), (96, 360));
         assert_eq!(router.active_remote(), Some(ScreenId(2)));
         assert!(matches!(
             router.route(InputEvent::Key(crate::KeyEvent {
@@ -2211,6 +2265,67 @@ mod tests {
         router.return_to_local(ScreenId(2), 10, 20).unwrap();
         assert_eq!(router.active_remote(), None);
         assert_eq!(router.cursor_position(), (10, 20));
+    }
+
+    #[test]
+    fn overshoot_entry_inset_formula() {
+        // overflow = px beyond the last pixel (see edge_overflow).
+        assert_eq!(overshoot_entry_inset(1), 0); // gentle touch: edge pixel
+        assert_eq!(overshoot_entry_inset(2), 1);
+        assert_eq!(overshoot_entry_inset(8), 7);
+        assert_eq!(overshoot_entry_inset(9), 8);
+        assert_eq!(overshoot_entry_inset(97), 96);
+        assert_eq!(overshoot_entry_inset(500), 96); // capped (legacy depth)
+        assert_eq!(overshoot_entry_inset(0), 0);
+        assert_eq!(overshoot_entry_inset(-5), 0);
+    }
+
+    #[test]
+    fn overshoot_entry_composes_wire_remainder_and_virtual() {
+        // Gentle sustained push: place at the border, push 9px past it.
+        // overflow = 9 → landing inset 8, wire = edge pixel (0),
+        // remainder = 8 (receiver: 0 + 8 = 8 == router virtual).
+        let layout = Layout::pair_default("me", "peer", &"ab".repeat(32));
+        let mut router = EdgeRouter::new(layout).unwrap();
+        router.place_local_cursor(1919, 540).unwrap();
+        let result = router.route(InputEvent::MouseMove { dx: 9, dy: 0 });
+        match result {
+            RoutedEvent::Handoff {
+                target_x,
+                target_y,
+                event: InputEvent::MouseMove { dx, dy },
+                ..
+            } => {
+                assert_eq!((target_x, target_y), (0, 540));
+                assert_eq!((dx, dy), (8, 0));
+            }
+            other => panic!("expected handoff, got {other:?}"),
+        }
+        assert_eq!(router.cursor_position(), (8, 540));
+        // Virtual == wire + remainder, the exactness invariant.
+        let (vx, vy) = router.cursor_position();
+        assert_eq!((vx, vy), (0 + 8, 540));
+    }
+
+    #[test]
+    fn legacy_entry_mode_keeps_fixed_inset_wirepoint() {
+        let layout = Layout::pair_default("me", "peer", &"ab".repeat(32));
+        let mut router = EdgeRouter::new(layout).unwrap();
+        router.set_overshoot_entry(false);
+        router.place_local_cursor(1919, 540).unwrap();
+        let result = router.route(InputEvent::MouseMove { dx: 9, dy: 0 });
+        match result {
+            RoutedEvent::Handoff {
+                target_x,
+                event: InputEvent::MouseMove { dx, .. },
+                ..
+            } => {
+                assert_eq!(target_x, ENTRY_INSET_PX);
+                assert_eq!(dx, 9); // full overflow remainder, legacy
+            }
+            other => panic!("expected handoff, got {other:?}"),
+        }
+        assert_eq!(router.cursor_position(), (ENTRY_INSET_PX, 540));
     }
 
     #[test]
@@ -2237,13 +2352,14 @@ mod tests {
                 crossed,
                 RoutedEvent::Handoff {
                     edge: Edge::Left,
-                    target_x: 1823,
+                    target_x: 1919,
                     ..
                 }
             ),
             "diagonal push must cross Left into peer Right, got {crossed:?}"
         );
-        // Now at peer's Right edge (x=1823, unarmed) with peer arranged
+        // Now at peer's Right edge (x=1915 virtual: overflow 5 landed 4px
+        // inside, wire was the edge pixel 1919; unarmed) with peer arranged
         // at x=1: an immediate unarmed shove back out Right (>=
         // RETURN_PUSH_PX) must escape home through the entry edge.
         let escaped = router.route(InputEvent::MouseMove { dx: 200, dy: 0 });
@@ -2963,7 +3079,7 @@ mod tests {
             handoff,
             RoutedEvent::Handoff {
                 target,
-                target_x: 96,
+                target_x: 0,
                 ..
             } if target == FIRST_PEER_SCREEN_ID
         ));
@@ -3098,7 +3214,7 @@ mod tests {
                 from,
                 target,
                 edge: Edge::Left,
-                target_x: 1823,
+                target_x: 1919,
                 ..
             } if from == ScreenId(2) && target == ScreenId(1)
         ));
@@ -3380,7 +3496,7 @@ mod tests {
         router.set_edge_mode(EdgeMode::Double);
         router.set_double_style(DoubleEdgeStyle::Mirror);
         // Out local-Left at y=270 (25% of 1080): enter peer-Right at
-        // 25% of 864 (215, inset 32px inside).
+        // 25% of 864 (216, pixel-centre fraction).
         router.place_local_cursor(20, 270).unwrap();
         let out = router.route(InputEvent::MouseMove { dx: -5000, dy: 0 });
         assert!(
@@ -3388,8 +3504,8 @@ mod tests {
                 out,
                 RoutedEvent::Handoff {
                     edge: Edge::Left,
-                    target_x: 1439,
-                    target_y: 215,
+                    target_x: 1535,
+                    target_y: 216,
                     ..
                 }
             ),
@@ -3413,7 +3529,7 @@ mod tests {
             "far-edge push must come home, got {home:?}"
         );
         assert_eq!(router.active_remote(), None);
-        assert_eq!(router.cursor_position(), (1911, 268));
+        assert_eq!(router.cursor_position(), (1911, 270));
     }
 
     #[test]
@@ -3573,13 +3689,14 @@ mod tests {
             router.route(InputEvent::MouseMove { dx: 2000, dy: 0 }),
             RoutedEvent::Handoff { .. }
         ));
-        // Roam the remote screen down to y=800 (and settle, arming).
+        // Roam the remote screen down to y=801 (and settle, arming).
         assert!(matches!(
             router.route(InputEvent::MouseMove { dx: 500, dy: 321 }),
             RoutedEvent::Forward { .. }
         ));
         // Sustained shove home returns at the roamed height mapped back:
-        // 800/960 -> 900/1080, x pins 8px inside the LOCAL right edge
+        // 801/960 -> 901/1080 (pixel-centre fraction), x pins 8px inside
+        // the LOCAL right edge
         // (mirrored: out the peer's left comes home through the right).
         let home = router.route(InputEvent::MouseMove { dx: -3000, dy: 0 });
         assert!(matches!(
@@ -3590,7 +3707,7 @@ mod tests {
             }
         ));
         assert_eq!(router.active_remote(), None);
-        assert_eq!(router.cursor_position(), (1911, 900));
+        assert_eq!(router.cursor_position(), (1911, 901));
     }
 
     #[test]
@@ -3768,7 +3885,7 @@ mod tests {
             RoutedEvent::Handoff {
                 target,
                 edge: Edge::Left,
-                target_x: 1823,
+                target_x: 1919,
                 ..
             } if target == FIRST_PEER_SCREEN_ID
         ));
@@ -3799,9 +3916,9 @@ mod tests {
         assert_eq!(hop.target, FIRST_PEER_SCREEN_ID);
         assert_eq!(hop.target_x, 1823);
         // Proportional height across asymmetric dims: exit right at
-        // y=540 of 1080 lands at 540*863/1079 = 431 of 864 (not
-        // clamped, not stretched); the way back maps 431*1079/863 =
-        // 538 — integer rounding only, never a jump.
+        // y=540 of 1080 lands at 432 of 864 (pixel-centre fraction, not
+        // clamped, not stretched); the way back maps 432 -> 540 exactly
+        // (pixel-centre fractions round-trip).
         let mut tall = Layout::pair_default("me", "peer", &"ab".repeat(32));
         for screen in &mut tall.screens {
             if screen.id == FIRST_PEER_SCREEN_ID {
@@ -3822,9 +3939,9 @@ mod tests {
             .expect("right edge must hand off");
         assert_eq!(
             (hop.target, hop.target_x, hop.target_y),
-            (FIRST_PEER_SCREEN_ID, 96, 431)
+            (FIRST_PEER_SCREEN_ID, 96, 432)
         );
-        assert_eq!(map_coordinate(431, 864, 1080), 538);
+        assert_eq!(map_coordinate(432, 864, 1080), 540);
         // Top and bottom never cross implicitly, even doubled.
         assert!(layout2
             .handoff_for_motion(
@@ -3954,7 +4071,7 @@ mod tests {
             handoff,
             RoutedEvent::Handoff {
                 edge: Edge::Right,
-                target_x: 96,
+                target_x: 0,
                 ..
             }
         ));
@@ -3987,7 +4104,7 @@ mod tests {
             handoff,
             RoutedEvent::Handoff {
                 edge: Edge::Left,
-                target_x: 1823,
+                target_x: 1919,
                 ..
             }
         ));
@@ -4095,7 +4212,7 @@ mod tests {
             handoff,
             RoutedEvent::Handoff {
                 edge: Edge::Left,
-                target_x: 1823,
+                target_x: 1919,
                 ..
             }
         ));

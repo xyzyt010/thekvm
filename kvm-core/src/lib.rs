@@ -10,6 +10,6 @@ pub use event::{HidUsage, InputEvent, InputPacket, InputState, KeyEvent, MouseBu
 pub use kind::ClientKind;
 pub use layout::{
     clamp_step, edge_overflow, ClampReason, ClampStamp, DoubleEdgeStyle, Edge, EdgeHandoff,
-    EdgeRouter, Layout, ResyncReset, RoutedEvent, Screen, ScreenId, EDGE_PUSH_PX,
-    FIRST_PEER_SCREEN_ID, SELF_SCREEN_ID,
+    EdgeRouter, Layout, ResyncReset, RoutedEvent, Screen, ScreenId, EDGE_PUSH_PX, ENTRY_INSET_PX,
+    FIRST_PEER_SCREEN_ID, PHANTOM_START_GUARD_PX, SELF_SCREEN_ID,
 };

@@ -69,6 +69,12 @@ enum HelperMessage {
     ExclusiveDone {
         enabled: bool,
     },
+    /// Sender-to-capture-helper request: the homecoming landing warp has
+    /// completed; lift the shield hold NOW so the local arrow becomes
+    /// visible at the landing edge instead of flashing at the park
+    /// centre. Without it the helper's shield timer (600ms) is the only
+    /// release — visible-delayed, or centre-visible if it lapses first.
+    ShowCursor,
     /// Service-to-helper request: report this helper's own display dims
     /// (physical metrics + DPI-derived logical space). The service runs
     /// in Session 0 and cannot measure the interactive desktop itself —
@@ -945,6 +951,9 @@ struct SystemCaptureBackend {
     /// Exclusivity the helper has acknowledged APPLIED (ExclusiveDone
     /// frames, applied by the reader thread). See the trait method.
     applied_exclusive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the sender after a homecoming warp; drained by next_event
+    /// into a ShowCursor frame (see the trait method).
+    show_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -991,6 +1000,19 @@ impl CaptureBackend for SystemCaptureBackend {
                 ));
             }
             self.sync_exclusive(effective_remote_exclusive(exclusive))?;
+            // Homecoming show request (see show_cursor_flag): frame it
+            // promptly — the capture thread loops every ≤5ms here, so the
+            // helper lifts its shield within one poll of the landing warp.
+            if self
+                .show_requested
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                if let Ok(frame) =
+                    serde_json::to_vec(&HelperMessage::ShowCursor)
+                {
+                    let _ = write_ipc_frame(&mut self.stream, &frame);
+                }
+            }
             match self.rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(event) => return Ok(event),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1012,6 +1034,10 @@ impl CaptureBackend for SystemCaptureBackend {
         &self,
     ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.applied_exclusive.clone())
+    }
+
+    fn show_cursor_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.show_requested.clone())
     }
 }
 
@@ -1164,6 +1190,7 @@ pub(crate) fn create_system_capture_backend(
         stream,
         sent_exclusive: None,
         applied_exclusive,
+        show_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         reader: Some(reader),
     }))
 }
@@ -1578,6 +1605,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             // Service-to-helper only in reverse: never arrives here.
             HelperMessage::WarpDone { .. }
             | HelperMessage::ExclusiveDone { .. }
+            | HelperMessage::ShowCursor
             | HelperMessage::InputReceipt { .. }
             | HelperMessage::PrimaryDims { .. }
             | HelperMessage::EchoCount(_)
@@ -1668,7 +1696,12 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
         }
         match read_ipc_frame_optional(&mut command_stream) {
             Ok(Some(frame)) => {
-                if let Ok(HelperMessage::SetExclusive(enabled)) =
+                if let Ok(HelperMessage::ShowCursor) =
+                    serde_json::from_slice::<HelperMessage>(&frame)
+                {
+                    // Landing warp done upstream: show AT the landing.
+                    kvm_platform::capture::show_cursor();
+                } else if let Ok(HelperMessage::SetExclusive(enabled)) =
                     serde_json::from_slice::<HelperMessage>(&frame)
                 {
                     command_exclusive.store(enabled, std::sync::atomic::Ordering::Release);
