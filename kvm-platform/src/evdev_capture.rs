@@ -247,6 +247,12 @@ impl Device {
             is_touchpad,
             "capturing evdev device"
         );
+        // Read the ABS span BEFORE `file` moves into the struct below.
+        let scroll_units_per_detent = if is_touchpad {
+            abs_units_per_detent(&file)
+        } else {
+            30.0
+        };
         Ok(Some(Self {
             path,
             file,
@@ -256,9 +262,7 @@ impl Device {
             is_own_injector: false,
             touchpad: {
                 let mut state = TouchpadState::default();
-                if is_touchpad {
-                    state.scroll_units_per_detent = abs_units_per_detent(&file);
-                }
+                state.scroll_units_per_detent = scroll_units_per_detent;
                 state
             },
             dx: 0,

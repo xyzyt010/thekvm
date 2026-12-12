@@ -158,13 +158,13 @@ fn enumerate_displays_inner() -> Vec<MonitorInfo> {
     // xrandr is the pragmatic phase-1 source on X11 (present on Mint's
     // default stack next to the X server this backend already needs).
     // Wayland sessions have no xrandr output -> empty -> legacy path.
-    let output = std::process::Command::new("xrandr")
+    let output = match std::process::Command::new("xrandr")
         .args(["--query"])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return Vec::new();
-    }
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
     parse_xrandr_output(&String::from_utf8_lossy(&output.stdout))
 }
 
