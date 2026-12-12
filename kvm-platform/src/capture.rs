@@ -26,6 +26,17 @@ pub trait CaptureBackend: Send {
     fn set_exclusive(&mut self, _exclusive: bool) -> Result<(), PlatformError> {
         Ok(())
     }
+
+    /// Shared flag mirroring the exclusivity state this backend has
+    /// ACTUALLY APPLIED (acknowledged by the remote helper), for
+    /// backends whose `set_exclusive` is fire-and-forget framing. The
+    /// sender's homecoming warp waits (bounded) for a pending release
+    /// to flip this flag before warping, so the warp cannot be glued
+    /// back to the drive park by a helper that hasn't released yet.
+    /// In-process backends apply synchronously and return None.
+    fn exclusive_applied_flag(&self) -> Option<std::sync::Arc<AtomicBool>> {
+        None
+    }
 }
 
 /// Warp the local pointer when a topology handoff returns control. Windows

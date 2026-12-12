@@ -58,6 +58,17 @@ enum HelperMessage {
         height: u32,
     },
     SetExclusive(bool),
+    /// Capture-helper-to-sender reply: the SetExclusive above has been
+    /// APPLIED in this process (suppression state actually flipped, not
+    /// merely framed). Homecoming warps wait for the release ack before
+    /// warping: without it, a warp issued against a still-exclusive
+    /// helper is glued straight back to the drive park by the warp's own
+    /// generated motion — and a fast readback can even verify "landed"
+    /// before the glue fires. Unknown to older daemons (ignored) and
+    /// older helpers never send it (warp falls back to retry+readback).
+    ExclusiveDone {
+        enabled: bool,
+    },
     /// Service-to-helper request: report this helper's own display dims
     /// (physical metrics + DPI-derived logical space). The service runs
     /// in Session 0 and cannot measure the interactive desktop itself —
@@ -931,6 +942,9 @@ struct SystemCaptureBackend {
     rx: std::sync::mpsc::Receiver<InputEvent>,
     stream: TcpStream,
     sent_exclusive: Option<bool>,
+    /// Exclusivity the helper has acknowledged APPLIED (ExclusiveDone
+    /// frames, applied by the reader thread). See the trait method.
+    applied_exclusive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -992,6 +1006,12 @@ impl CaptureBackend for SystemCaptureBackend {
     fn set_exclusive(&mut self, enabled: bool) -> std::result::Result<(), kvm_platform::PlatformError> {
         let effective = enabled && !kvm_platform::capture::suppression_force_released();
         self.sync_exclusive(effective)
+    }
+
+    fn exclusive_applied_flag(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.applied_exclusive.clone())
     }
 }
 
@@ -1079,6 +1099,8 @@ pub(crate) fn create_system_capture_backend(
     let mut reader_stream = stream
         .try_clone()
         .map_err(|error| fail(format!("clone capture helper stream: {error}")))?;
+    let applied_exclusive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applied_reader = applied_exclusive.clone();
     let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
     let reader = std::thread::Builder::new()
         .name("thekvm-system-capture".into())
@@ -1093,6 +1115,12 @@ pub(crate) fn create_system_capture_backend(
                         }
                         Ok(HelperMessage::EchoCount(count)) => {
                             kvm_platform::capture::note_inbound_echo(count);
+                        }
+                        Ok(HelperMessage::ExclusiveDone { enabled }) => {
+                            applied_reader.store(
+                                enabled,
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         Ok(HelperMessage::ParkHint { x, y }) => {
                             kvm_platform::capture::note_park_hint((x, y));
@@ -1135,6 +1163,7 @@ pub(crate) fn create_system_capture_backend(
         rx,
         stream,
         sent_exclusive: None,
+        applied_exclusive,
         reader: Some(reader),
     }))
 }
@@ -1548,6 +1577,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             }
             // Service-to-helper only in reverse: never arrives here.
             HelperMessage::WarpDone { .. }
+            | HelperMessage::ExclusiveDone { .. }
             | HelperMessage::InputReceipt { .. }
             | HelperMessage::PrimaryDims { .. }
             | HelperMessage::EchoCount(_)
@@ -1622,6 +1652,11 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
 
     let mut command_stream = stream.try_clone()?;
     command_stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    // All writes on this socket are serialised through one mutex: the
+    // capture loop writes Input/relay frames while the command thread
+    // now writes ExclusiveDone acknowledgements on the same connection.
+    let write_stream = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone()?));
+    let ack_stream = write_stream.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclusive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = std::sync::atomic::AtomicBool::new(false);
@@ -1638,6 +1673,17 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                 {
                     command_exclusive.store(enabled, std::sync::atomic::Ordering::Release);
                     kvm_platform::capture::set_exclusive(enabled);
+                    // Acknowledge AFTER applying: the sender's homecoming
+                    // warp waits on this before warping, so a warp issued
+                    // in the release window cannot be glued back to the
+                    // drive park by this helper's samplers.
+                    if let Ok(done) =
+                        serde_json::to_vec(&HelperMessage::ExclusiveDone { enabled })
+                    {
+                        if let Ok(mut sink) = ack_stream.lock() {
+                            let _ = write_ipc_frame(&mut sink, &done);
+                        }
+                    }
                 }
             }
             Ok(None) => {
@@ -1744,14 +1790,18 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                     x: park_x,
                     y: park_y,
                 }) {
-                    let _ = write_ipc_frame(&mut stream, &frame);
+                    if let Ok(mut sink) = write_stream.lock() {
+                        let _ = write_ipc_frame(&mut sink, &frame);
+                    }
                 }
             }
             let echo_now = kvm_platform::capture::inbound_while_driving_count();
             if echo_now != last_echo_sent {
                 last_echo_sent = echo_now;
                 if let Ok(frame) = serde_json::to_vec(&HelperMessage::EchoCount(echo_now)) {
-                    let _ = write_ipc_frame(&mut stream, &frame);
+                    if let Ok(mut sink) = write_stream.lock() {
+                        let _ = write_ipc_frame(&mut sink, &frame);
+                    }
                 }
             }
             if last_census_sent.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
@@ -1767,7 +1817,9 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                     raw_wheel,
                     ptp_scroll,
                 }) {
-                    let _ = write_ipc_frame(&mut stream, &frame);
+                    if let Ok(mut sink) = write_stream.lock() {
+                        let _ = write_ipc_frame(&mut sink, &frame);
+                    }
                 }
             }
             // The helper's thread is attached to one desktop. Only the
@@ -1779,7 +1831,14 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                 continue;
             }
             let frame = serde_json::to_vec(&HelperMessage::Input(event))?;
-            match write_ipc_frame(&mut stream, &frame) {
+            let write_result = match write_stream.lock() {
+                Ok(mut sink) => write_ipc_frame(&mut sink, &frame),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "capture helper write lock poisoned",
+                )),
+            };
+            match write_result {
                 Ok(()) => {
                     stalled_sends = 0;
                 }

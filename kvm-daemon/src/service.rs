@@ -4236,6 +4236,17 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     } else {
         0
     };
+    // Initial-paste snapshot for episode opens, rebuilt ONLY when a
+    // latest_* slot is replaced (pointer-keyed check each iteration —
+    // three pointer compares, no payload copies). The old code cloned
+    // the full text/image/files payload into every event's context
+    // (hundreds/s while driving): under RAM pressure that memcpy +
+    // allocator churn on the drive task read as motion lag. The
+    // snapshot holds the previous payloads alive, so a replacement
+    // allocation can never reuse a still-referenced address and fool
+    // the key.
+    let mut initial_snapshot = ClipboardInitial::default();
+    let mut initial_snapshot_key: (usize, usize, usize) = (usize::MAX, usize::MAX, usize::MAX);
     let clipboard_max_bytes = config.clipboard_max_bytes() as u64;
     // Open chunked-paste assembly for this link (see ClipboardAssembly):
     // at most one transfer buffers at a time, bounded by the cap above.
@@ -4361,6 +4372,45 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
             && drive_is_active
         {
             inbound_poller_wake.notify_one();
+        }
+        // Initial-paste snapshot maintenance (see the declaration): three
+        // pointer compares per iteration; the payload clone happens only
+        // when a latest_* slot was actually replaced since last loop.
+        {
+            let key = (
+                latest_clipboard
+                    .as_ref()
+                    .map(|s| s.as_ptr() as usize)
+                    .unwrap_or(0),
+                latest_image
+                    .as_ref()
+                    .map(|i| i.png_base64.as_ptr() as usize)
+                    .unwrap_or(0),
+                latest_files
+                    .as_ref()
+                    .map(|v| v.as_ptr() as usize)
+                    .unwrap_or(0),
+            );
+            if key != initial_snapshot_key {
+                initial_snapshot_key = key;
+                initial_snapshot = ClipboardInitial {
+                    text: if latest_flavor == 0 {
+                        latest_clipboard.clone()
+                    } else {
+                        None
+                    },
+                    image: if latest_flavor == 1 {
+                        latest_image.clone()
+                    } else {
+                        None
+                    },
+                    files: if latest_flavor == 2 {
+                        latest_files.clone()
+                    } else {
+                        None
+                    },
+                };
+            }
         }
         tokio::select! {
             biased;
@@ -4555,11 +4605,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 mode: config.mode,
                                 local_geometry,
                                 clipboard_enabled,
-                                initial_clipboard: ClipboardInitial {
-                                    text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
-                                    image: if latest_flavor == 1 { latest_image.clone() } else { None },
-                                    files: if latest_flavor == 2 { latest_files.clone() } else { None },
-                                },
+                                initial_clipboard: initial_snapshot.clone(),
                                 sequence: &mut sequence,
                                 clipboard_revision: &mut clipboard_revision,
                                 clipboard_max_bytes: config.clipboard_max_bytes() as u64,
@@ -5019,11 +5065,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     mode: config.mode,
                     local_geometry,
                     clipboard_enabled,
-                    initial_clipboard: ClipboardInitial {
-                        text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
-                        image: if latest_flavor == 1 { latest_image.clone() } else { None },
-                        files: if latest_flavor == 2 { latest_files.clone() } else { None },
-                    },
+                    initial_clipboard: &initial_snapshot,
                     clipboard_revision: &mut clipboard_revision,
                     clipboard_max_bytes: config.clipboard_max_bytes() as u64,
                     dir: &dir,
@@ -5178,11 +5220,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     mode: config.mode,
                     local_geometry,
                     clipboard_enabled,
-                    initial_clipboard: ClipboardInitial {
-                        text: if latest_flavor == 0 { latest_clipboard.clone() } else { None },
-                        image: if latest_flavor == 1 { latest_image.clone() } else { None },
-                        files: if latest_flavor == 2 { latest_files.clone() } else { None },
-                    },
+                    initial_clipboard: &initial_snapshot,
                     clipboard_revision: &mut clipboard_revision,
                     clipboard_max_bytes: config.clipboard_max_bytes() as u64,
                     dir: &dir,
@@ -6864,7 +6902,10 @@ struct TopologyEventContext<'a> {
     mode: Mode,
     local_geometry: Option<ScreenGeometry>,
     clipboard_enabled: bool,
-    initial_clipboard: ClipboardInitial,
+    /// Borrowed loop-owned snapshot (rebuilt only on clipboard change):
+    /// cloning the payload per event was multi-MB memcpy on the drive
+    /// task at motion rate under RAM pressure.
+    initial_clipboard: &'a ClipboardInitial,
     clipboard_revision: &'a mut u64,
     /// Per-link clipboard cap (Settings, default 2MB), loop-local copy.
     clipboard_max_bytes: u64,
@@ -7274,9 +7315,13 @@ async fn handle_topology_event(
     // switching is the alternative to edge-dragging the cursor, so it
     // opens the same drive episode the router would have opened.
     if hotkey_switch_enabled && !router.is_locked() {
-        if let Some(number) =
+        // Snapshot only for Key events: hotkey_switch_number early-returns
+        // None for everything else, but the snapshot() call itself (mutex
+        // + Vec alloc) ran on EVERY motion packet before that check.
+        let hotkey_hit = matches!(captured.event, InputEvent::Key(_)).then(|| {
             hotkey_switch_number(&captured.event, &capture_control.snapshot().state)
-        {
+        });
+        if let Some(Some(number)) = hotkey_hit {
             let local = router.local_screen();
             let target = if number == 1 {
                 local
@@ -7469,7 +7514,17 @@ async fn handle_topology_event(
         // edges. 20ms near / 50ms far keeps edge truth fresh without
         // the storm.
         let near = router.near_crossing_edge(64);
-        let throttle_ms = if near { 20 } else { 50 };
+        // Near-edge truth freshness decides fast-flick crossing fractions.
+        // Windows GetCursorPos is a local syscall (no IPC), so re-pin on
+        // EVERY near-edge motion event there — the 20ms cache let a fast
+        // flick's virtual cursor run ahead of the visible one and pick a
+        // stale entry fraction. X11 keeps 20ms (a round-trip per event
+        // at 500-1000Hz stalls the routing task).
+        let throttle_ms = if near {
+            if cfg!(target_os = "windows") { 0 } else { 20 }
+        } else {
+            50
+        };
         let due = last_resync
             .map(|when| when.elapsed() >= Duration::from_millis(throttle_ms))
             .unwrap_or(true);
@@ -7703,13 +7758,29 @@ async fn handle_topology_event(
             // transient gesture state it lives and dies with the session;
             // a mid-gesture StateSync may release it early, degrading the
             // gesture tail to plain scroll instead of sticking anything.)
-            let snapshot = capture_control.snapshot();
-            let physical_ctrl = snapshot.state.pressed_keys.contains(&HID_LEFT_CTRL);
+            // State snapshot only where it is consulted: pinch expansion
+            // (Ctrl) and wheel lane order (any held key). Plain motion —
+            // the overwhelming majority of Forward events — took a mutex
+            // lock + Vec allocation per packet for values it never reads.
+            let needs_state = matches!(
+                event,
+                InputEvent::Wheel(_)
+                    | InputEvent::SmoothWheel { .. }
+                    | InputEvent::Pinch { .. }
+            );
+            let (physical_ctrl, keys_held) = if needs_state {
+                let snapshot = capture_control.snapshot();
+                (
+                    snapshot.state.pressed_keys.contains(&HID_LEFT_CTRL),
+                    !snapshot.state.pressed_keys.is_empty(),
+                )
+            } else {
+                (false, false)
+            };
             // Any held key (Ctrl for zoom, Shift for horizontal, ...) pins
             // wheel to the episode stream with it: only one stream keeps
             // key/wheel order, and order is what makes Ctrl+wheel zoom
             // instead of plain scroll. Key-free wheel may ride the lane.
-            let keys_held = !snapshot.state.pressed_keys.is_empty();
             let peer_pinch = session.peer_pinch;
             let event = apply_reverse_scroll(event, reverse_scroll);
             let send_list =
@@ -7864,7 +7935,10 @@ async fn handle_topology_event(
                         // hold the wire ate still terminates remotely —
                         // best-effort, then the same breaker accounting.
                         if outgoing.is_release() {
-                            let state = snapshot.state.clone();
+                            // Fresh fetch on the stall path only (the
+                            // per-event snapshot above is now gated to
+                            // wheel/pinch events).
+                            let state = capture_control.snapshot().state;
                             if send_state_sync(&mut session.send, state).await.is_err() {
                                 tracing::warn!("release reconcile sync failed; drive continues");
                             } else {
@@ -8188,7 +8262,7 @@ async fn handle_topology_event(
                         mode,
                         local_geometry,
                         clipboard_enabled,
-                        initial_clipboard,
+                        initial_clipboard: initial_clipboard.clone(),
                         clipboard_revision,
                         clipboard_max_bytes,
                         sequence,
@@ -9415,6 +9489,7 @@ fn start_capture(
     CaptureGuard,
 )> {
     let mut capture = create_sender_capture(prefer_wayland, exclusive)?;
+    let applied_exclusive = capture.exclusive_applied_flag();
     capture
         .set_exclusive(exclusive)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -9725,6 +9800,7 @@ fn start_capture(
             exclusive: requested_exclusive,
             release,
             state,
+            applied_exclusive,
             join: Some(thread),
         },
     ))
@@ -10384,6 +10460,52 @@ fn split_base64_chunks(encoded: &str) -> Vec<&str> {
 static LAST_INITIAL_CLIPBOARD_SIG: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Memoized initial-clipboard signature: crossings hash the WHOLE
+/// payload to answer "unchanged since last send?" — multi-MB SipHash
+/// inline in the handoff path, on every crossing, even when nothing
+/// changed. The cache keys on the payload allocations' identities and
+/// keeps a clone of the hashed payload alive, so a freed address can
+/// never be recycled into a false hit. Identical content at a new
+/// allocation simply rehashes (correct, just uncached).
+fn clipboard_initial_signature_cached(initial: &ClipboardInitial) -> u64 {
+    fn key_of(initial: &ClipboardInitial) -> (usize, usize, usize) {
+        (
+            initial
+                .text
+                .as_ref()
+                .map(|s| s.as_ptr() as usize)
+                .unwrap_or(0),
+            initial
+                .image
+                .as_ref()
+                .map(|i| i.png_base64.as_ptr() as usize)
+                .unwrap_or(0),
+            initial
+                .files
+                .as_ref()
+                .map(|v| v.as_ptr() as usize)
+                .unwrap_or(0),
+        )
+    }
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<((usize, usize, usize), u64, ClipboardInitial)>>,
+    > = std::sync::OnceLock::new();
+    let key = key_of(initial);
+    let slot = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some((cached_key, signature, _held)) = guard.as_ref() {
+            if *cached_key == key {
+                return *signature;
+            }
+        }
+    }
+    let signature = clipboard_initial_signature(initial);
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((key, signature, initial.clone()));
+    }
+    signature
+}
+
 fn clipboard_initial_signature(initial: &ClipboardInitial) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -10408,7 +10530,7 @@ async fn send_initial_clipboard(
     clipboard_revision: &mut u64,
     clipboard_max_bytes: u64,
 ) -> Result<()> {
-    let signature = clipboard_initial_signature(initial);
+    let signature = clipboard_initial_signature_cached(initial);
     if signature == LAST_INITIAL_CLIPBOARD_SIG.load(std::sync::atomic::Ordering::Relaxed) {
         // Copy-then-cross with unchanged content: the peer already has
         // this exact state. Re-stamping it overwrote newer remote
@@ -11542,6 +11664,12 @@ struct CaptureGuard {
     exclusive: Arc<std::sync::atomic::AtomicBool>,
     release: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<std::sync::Mutex<CapturedState>>,
+    /// Exclusivity the capture backend has ACKNOWLEDGED applying
+    /// (SYSTEM-helper backends only; None for in-process backends,
+    /// whose set_exclusive applies synchronously in this process).
+    /// warp_cursor waits (bounded) for a pending release to flip this
+    /// flag before warping — see warp_cursor.
+    applied_exclusive: Option<Arc<std::sync::atomic::AtomicBool>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -11767,12 +11895,31 @@ impl CaptureGuard {
     }
 
     fn warp_cursor(&self, x: u32, y: u32) -> Result<()> {
-        // Verified warp: a homecoming warp races the capture helper's
-        // release (its glue re-parks the cursor at the drive centre on
-        // the warp's own generated motion event). Single-shot warps lost
-        // that race and left the physical cursor mid-screen while the
-        // router believed edge. Retry-with-readback outlasts the race;
-        // the common case lands on the first attempt with no delay.
+        // Wait (bounded) for a pending helper release to actually APPLY
+        // before warping. The helper's samplers glue the cursor back to
+        // the drive park on any motion seen while it is still exclusive
+        // — including the motion this very warp generates — and a plain
+        // readback-verify can pass BEFORE that glue fires (the warp
+        // event is still queued in the hook), after which the cursor is
+        // yanked to centre anyway. This was the residual "re-enters from
+        // the middle, many times" path, worst under load when the
+        // helper's hook/command threads lag. The ExclusiveDone ack
+        // flips `applied_exclusive` only after the helper flipped its
+        // suppression state, so a warp issued after the wait sticks.
+        // In-process backends apply synchronously (no flag, no wait).
+        if !self.exclusive.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(applied) = &self.applied_exclusive {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while applied.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        // Verified warp as the belt: warp + readback retry. The common
+        // case lands on the first attempt with no delay.
         kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from)
     }
 
@@ -15787,7 +15934,12 @@ impl ReceiverInjector {
                 // warped; only the interactive-session Native path no-oped.
                 #[cfg(target_os = "windows")]
                 {
-                    kvm_platform::capture::warp_cursor(x, y).map_err(anyhow::Error::from)
+                    // Verified entry warp (native path): retry-with-readback
+                    // so a failed/refused placement can't start the drive
+                    // unplaced from a stale position while the tracker
+                    // believes the snapped edge.
+                    kvm_platform::capture::warp_cursor_verified(x, y)
+                        .map_err(anyhow::Error::from)
                 }
             }
             #[cfg(target_os = "windows")]
@@ -19772,6 +19924,38 @@ mod tests {
         assert!(!cursor_at_screen_centre(8, 480, 1536, 960));
         assert!(!cursor_at_screen_centre(768, 100, 1536, 960));
         assert!(!cursor_at_screen_centre(768, 480, 1, 960));
+    }
+
+    #[test]
+    fn initial_clipboard_signature_cache_agrees_with_hash() {
+        // Memoized signature must equal the direct hash for identical
+        // content, and differ when content changes (even at a fresh
+        // allocation, and even same-length different bytes).
+        let a = ClipboardInitial {
+            text: Some("hello crossing".into()),
+            ..Default::default()
+        };
+        let direct = clipboard_initial_signature(&a);
+        assert_eq!(clipboard_initial_signature_cached(&a), direct);
+        // Second call hits the cache (same allocations): same value.
+        assert_eq!(clipboard_initial_signature_cached(&a), direct);
+        // Same length, different content, fresh allocation: value must
+        // track the direct hash, never a stale cache hit.
+        let b = ClipboardInitial {
+            text: Some("hallo crossing".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            clipboard_initial_signature_cached(&b),
+            clipboard_initial_signature(&b)
+        );
+        assert_ne!(direct, clipboard_initial_signature(&b));
+        // Empty initial hashes stably too.
+        let empty = ClipboardInitial::default();
+        assert_eq!(
+            clipboard_initial_signature_cached(&empty),
+            clipboard_initial_signature(&empty)
+        );
     }
 
     #[test]
