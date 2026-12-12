@@ -75,6 +75,14 @@ enum HelperMessage {
     /// centre. Without it the helper's shield timer (600ms) is the only
     /// release — visible-delayed, or centre-visible if it lapses first.
     ShowCursor,
+    /// Capture-helper-to-sender witness: an executed park warp in the
+    /// helper (count + BLOCK_LOCAL at read time). Relayed by the
+    /// helper's command thread (polls even with no input flowing) so
+    /// fast-fling centre relapses correlate against crossing records.
+    ParkWarpCount {
+        count: u64,
+        block_local: bool,
+    },
     /// Service-to-helper request: report this helper's own display dims
     /// (physical metrics + DPI-derived logical space). The service runs
     /// in Session 0 and cannot measure the interactive desktop itself —
@@ -1148,6 +1156,9 @@ pub(crate) fn create_system_capture_backend(
                                 std::sync::atomic::Ordering::Release,
                             );
                         }
+                        Ok(HelperMessage::ParkWarpCount { count, block_local }) => {
+                            kvm_platform::capture::note_helper_park_warps(count, block_local);
+                        }
                         Ok(HelperMessage::ParkHint { x, y }) => {
                             kvm_platform::capture::note_park_hint((x, y));
                         }
@@ -1606,6 +1617,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             HelperMessage::WarpDone { .. }
             | HelperMessage::ExclusiveDone { .. }
             | HelperMessage::ShowCursor
+            | HelperMessage::ParkWarpCount { .. }
             | HelperMessage::InputReceipt { .. }
             | HelperMessage::PrimaryDims { .. }
             | HelperMessage::EchoCount(_)
@@ -1690,9 +1702,29 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     let release = std::sync::atomic::AtomicBool::new(false);
     let command_stop = stop.clone();
     let command_exclusive = exclusive.clone();
-    let command_reader = std::thread::spawn(move || loop {
+    let command_reader = std::thread::spawn(move || {
+        // Park-warp witness relay state (see ParkWarpCount).
+        let mut last_park_sent: u64 = 0;
+        loop {
         if command_stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
+        }
+        // Relay executed park warps home promptly (checked every loop
+        // wake, incl. read timeouts ≤500ms, so a warp with no following
+        // input still reaches the daemon journal).
+        {
+            let (pw_count, pw_block) = kvm_platform::capture::helper_park_warp_state();
+            if pw_count != last_park_sent {
+                last_park_sent = pw_count;
+                if let Ok(frame) = serde_json::to_vec(&HelperMessage::ParkWarpCount {
+                    count: pw_count,
+                    block_local: pw_block,
+                }) {
+                    if let Ok(mut sink) = ack_stream.lock() {
+                        let _ = write_ipc_frame(&mut sink, &frame);
+                    }
+                }
+            }
         }
         match read_ipc_frame_optional(&mut command_stream) {
             Ok(Some(frame)) => {
@@ -1734,6 +1766,7 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                 kvm_platform::capture::set_exclusive(false);
                 break;
             }
+        }
         }
     });
 

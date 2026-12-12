@@ -729,6 +729,36 @@ pub fn note_park_hint(point: (i32, i32)) {
     win32_hooks::note_park_hint(point);
 }
 
+/// Relayed helper park-warp witness (see PARK_WARP_COUNT): logs in the
+/// daemon journal so executed park warps correlate with crossing
+/// records. A warp arriving while the daemon believes no drive is
+/// active is the fast-fling centre-relapse signature.
+#[cfg(target_os = "windows")]
+pub fn note_helper_park_warps(count: u64, block_local: bool) {
+    tracing::info!(
+        count,
+        block_local,
+        "crossing record: helper PARK WARP relayed"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn note_helper_park_warps(_count: u64, _block_local: bool) {}
+
+/// Helper-side readers for the relay above.
+#[cfg(target_os = "windows")]
+pub fn helper_park_warp_state() -> (u64, bool) {
+    (
+        win32_hooks::park_warp_count(),
+        win32_hooks::block_local_now(),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn helper_park_warp_state() -> (u64, bool) {
+    (0, false)
+}
+
 /// Whether the suppression watchdog has latched a force-release in this
 /// process. Remote capture backends poll this to mirror the in-process
 /// re-assert rule (`exclusive && !force_released`).
@@ -1176,6 +1206,20 @@ mod win32_hooks {
     fn shield_release_due() -> bool {
         SHIELD_FORCE_DESTROY.load(Ordering::Acquire)
             || uptime_ms() >= SHIELD_HOLD_UNTIL_MS.load(Ordering::Acquire)
+    }
+
+    /// Executed park warps (see the PARK WARP log in scroll_guard_pixel):
+    /// relayed to the sender daemon by the capture helper so park warps
+    /// are visible in its journal with their BLOCK_LOCAL context — the
+    /// helper's own logs go nowhere (Session-0 stderr black hole).
+    static PARK_WARP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn park_warp_count() -> u64 {
+        PARK_WARP_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn block_local_now() -> bool {
+        BLOCK_LOCAL.load(Ordering::Acquire)
     }
 
     /// Backend receipt census: what each OS channel actually delivered
@@ -1930,6 +1974,12 @@ mod win32_hooks {
     /// side of this pairing to "simplify": that simplification is dual
     /// scroll (see the DUAL-SCROLL CONTRACT above).
     fn apply_raw_legacy_suppression(suppress: bool) {
+        // Scaffolding: suppression transitions at the hook thread.
+        tracing::debug!(
+            suppress,
+            block_local = BLOCK_LOCAL.load(Ordering::Acquire),
+            "apply_raw_legacy_suppression"
+        );
         // Park/lift the guard pixel on the same transition (same thread:
         // it owns the window, like the RawInput window above). The pixel
         // is independent of RawInput registration, so it parks even on a
@@ -2304,6 +2354,16 @@ mod win32_hooks {
             // transparent, so the teleport to the park centre is never
             // drawn. The hook re-asserts the same shape on every pumped
             // event while driving.
+            // Scaffolding (park-relapse forensics): every executed park
+            // warp leaves one line with the gating state — a warp that
+            // fires while BLOCK_LOCAL is false is the relapse signature.
+            tracing::info!(
+                block_local = BLOCK_LOCAL.load(Ordering::Acquire),
+                park_valid = PARK_VALID.load(Ordering::Acquire),
+                hold_active = !shield_release_due(),
+                "crossing record: PARK WARP executed"
+            );
+            PARK_WARP_COUNT.fetch_add(1, Ordering::Relaxed);
             unsafe {
                 let _ = SetCursor(driving_cursor());
                 let _ = SetCursorPos(point.x, point.y);
@@ -2452,7 +2512,10 @@ mod win32_hooks {
     /// the common case costs one packed-integer compare. Terminates: the
     /// snap-back motion re-enters the hook already home.
     fn glue_cursor_to_park(point: POINT) {
-        if !PARK_VALID.load(Ordering::Acquire) {
+        // BLOCK_LOCAL gate (defense in depth; currently uncalled in
+        // prod paths): PARK_VALID stays true through the post-release
+        // shield hold, and gluing then would re-park a landed cursor.
+        if !BLOCK_LOCAL.load(Ordering::Acquire) || !PARK_VALID.load(Ordering::Acquire) {
             return;
         }
         let packed = PARK_POINT.load(Ordering::Acquire);
