@@ -192,13 +192,40 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
                 && (i64::from(cy) - i64::from(y)).abs() <= TOLERANCE_PX
         })
     }
+    // Acceptance test, two tiers (see the fling evidence 2026-12-12:
+    // most homecomings at speed reported verified_ok=false because the
+    // hand is still moving — the cursor legitimately travels between
+    // warp retries, so a strict ±8px readback almost never passes):
+    //  1. exact: within tolerance of the target;
+    //  2. carried: far from the park (>64px) and closer to the target
+    //     than to the park — the warp demonstrably beat the glue and
+    //     the hand is carrying the cursor from the landing. A relapse
+    //     (cursor back AT park) fails both tiers and keeps retrying.
+    // Tier 2 is what the anti-relapse guarantee actually needs; tier 1
+    // additionally proves still-hand precision when it applies.
+    fn accepted(actual: Option<(u32, u32)>, x: u32, y: u32) -> bool {
+        if landed(actual, x, y) == Some(true) {
+            return true;
+        }
+        let Some((cx, cy)) = actual else {
+            return false;
+        };
+        let Some((px, py)) = virtual_centre() else {
+            return false;
+        };
+        let dist_target = (i64::from(cx) - i64::from(x)).abs()
+            + (i64::from(cy) - i64::from(y)).abs();
+        let dist_park = (i64::from(cx) - i64::from(px)).abs()
+            + (i64::from(cy) - i64::from(py)).abs();
+        dist_park > 64 && dist_target < dist_park
+    }
     warp_cursor(x, y)?;
     // None (unqueryable) = cannot verify; the warp above is the best
     // this platform can do, exactly as before.
     let Some(first) = current_cursor_position().ok().flatten() else {
         return Ok(());
     };
-    if landed(Some(first), x, y) == Some(true) {
+    if accepted(Some(first), x, y) {
         // Delayed final confirmation: the warp's OWN generated motion
         // event is still queued in the hook when an immediate readback
         // passes; a still-exclusive helper's glue re-parks the cursor
@@ -206,16 +233,16 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
         // Re-read after a settle beat — glue fires within ~1ms of
         // dispatch, so 25ms catches it — and keep retrying if reverted.
         std::thread::sleep(std::time::Duration::from_millis(25));
-        if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
+        if accepted(current_cursor_position().ok().flatten(), x, y) {
             return Ok(());
         }
     }
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_millis(15));
         warp_cursor(x, y)?;
-        if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
+        if accepted(current_cursor_position().ok().flatten(), x, y) {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
+            if accepted(current_cursor_position().ok().flatten(), x, y) {
                 return Ok(());
             }
         }

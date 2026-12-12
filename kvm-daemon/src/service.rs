@@ -7315,7 +7315,7 @@ fn peer_drive_is_active(driving: bool, last_input_age_ms: Option<u64>) -> bool {
 }
 
 async fn handle_topology_event(
-    captured: CapturedEvent,
+    mut captured: CapturedEvent,
     context: TopologyEventContext<'_>,
 ) -> Result<()> {
     // Drive-task heartbeat for the suppression watchdog (see
@@ -7597,6 +7597,23 @@ async fn handle_topology_event(
                 // still adopts (see adopt_local_truth).
                 Ok(Some((x, y))) => {
                     adopt_local_truth(router, x, y);
+                    // Post-pin delta clamp (fling-tail phantom fix): the
+                    // virtual cursor now sits exactly on OS truth, so
+                    // this event's delta may only move it a bounded step
+                    // from truth. A synthetic park-relative mega-delta
+                    // (queued hook event sampled against the park before
+                    // release, recorded after the homecoming barrier)
+                    // otherwise routes a ~1000px phantom jump from the
+                    // landing and instant-re-crosses — the fast-fling
+                    // "re-enters wrong / bounces" evidence (crossing
+                    // records 2026-12-12). Genuine per-event hand deltas
+                    // (incl. 3-fold bursts) stay far under the cap; any
+                    // excess re-pins on the next due resync anyway.
+                    if let InputEvent::MouseMove { dx, dy } = &mut captured.event {
+                        *dx = (*dx).clamp(-96, 96);
+                        *dy = (*dy).clamp(-96, 96);
+                    }
+                    let _ = (x, y);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -12037,10 +12054,18 @@ impl CaptureGuard {
             let target_is_park = kvm_platform::capture::virtual_centre()
                 .is_some_and(|(cx, cy)| is_park_residue(x, y, cx, cy));
             if !target_is_park {
+                // Gate on NOT-driving at sample time: a new drive that
+                // engaged during the probe window legitimately parks the
+                // cursor at centre (hidden) — sampling then would
+                // false-positive a "relapse" (seen live 2026-12-12).
+                let exclusive_flag = self.exclusive.clone();
                 std::thread::spawn(move || {
                     let mut samples: Vec<(u32, u32)> = Vec::new();
                     for delay_ms in [60u64, 120, 220] {
                         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        if exclusive_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
                         if let Ok(Some((cx, cy))) =
                             kvm_platform::capture::current_cursor_position()
                         {
