@@ -199,13 +199,25 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
         return Ok(());
     };
     if landed(Some(first), x, y) == Some(true) {
-        return Ok(());
+        // Delayed final confirmation: the warp's OWN generated motion
+        // event is still queued in the hook when an immediate readback
+        // passes; a still-exclusive helper's glue re-parks the cursor
+        // when that event dispatches (the fast-fling centre relapse).
+        // Re-read after a settle beat — glue fires within ~1ms of
+        // dispatch, so 25ms catches it — and keep retrying if reverted.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
+            return Ok(());
+        }
     }
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_millis(15));
         warp_cursor(x, y)?;
         if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
-            return Ok(());
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if landed(current_cursor_position().ok().flatten(), x, y) == Some(true) {
+                return Ok(());
+            }
         }
     }
     tracing::warn!(

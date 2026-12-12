@@ -683,6 +683,10 @@ impl EdgeRouter {
         self.overshoot_entry = on;
     }
 
+    pub fn overshoot_entry_enabled(&self) -> bool {
+        self.overshoot_entry
+    }
+
     /// Whether a home-facing overflow is currently held off by the
     /// post-handoff grace (see handoff_grace).
     fn in_handoff_grace(&self) -> bool {

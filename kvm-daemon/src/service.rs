@@ -8160,11 +8160,16 @@ async fn handle_topology_event(
             // motion flowing means the push never reached the router
             // (wrong edge/capture), while guard lines below mean the
             // router refused it (unlinked/debounce/cooldown).
+            let (virtual_x, virtual_y) = router.cursor_position();
             tracing::info!(
                 ?target,
                 ?edge,
                 target_x,
                 target_y,
+                virtual_x,
+                virtual_y,
+                event = ?event,
+                overshoot_entry = router.overshoot_entry_enabled(),
                 "edge push reaches router; opening crossing"
             );
             // MWB connected-guard: a linked child drives ONLY its verified
@@ -11990,21 +11995,77 @@ impl CaptureGuard {
         // flips `applied_exclusive` only after the helper flipped its
         // suppression state, so a warp issued after the wait sticks.
         // In-process backends apply synchronously (no flag, no wait).
+        let warp_started = std::time::Instant::now();
+        let mut had_pending_release = false;
+        let mut ack_waited_ms: u128 = 0;
         if !self.exclusive.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(applied) = &self.applied_exclusive {
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_millis(300);
-                while applied.load(std::sync::atomic::Ordering::Acquire)
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                had_pending_release = applied.load(std::sync::atomic::Ordering::Acquire);
+                if had_pending_release {
+                    let deadline = warp_started + std::time::Duration::from_millis(300);
+                    while applied.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    ack_waited_ms = warp_started.elapsed().as_millis();
                 }
             }
         }
-        // Verified warp as the belt: warp + readback retry. The common
-        // case lands on the first attempt with no delay.
+        // Verified warp as the belt: warp + readback retry (with a
+        // delayed final confirmation inside — see warp_cursor_verified).
         let result =
             kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from);
+        // Crossing record (scaffolding): every homecoming warp leaves
+        // one structured line so fast-fling centre relapses can be read
+        // straight out of the journal — target, ack wait, verdict.
+        tracing::info!(
+            target_x = x,
+            target_y = y,
+            had_pending_release,
+            ack_waited_ms = ack_waited_ms.min(u128::from(u64::MAX)) as u64,
+            verified_ok = result.is_ok(),
+            "crossing record: homecoming warp"
+        );
+        // Post-warp drift probe (SYSTEM-helper path only, where a late
+        // glue re-park is physically possible): sample the OS cursor at
+        // +60/+180/+400ms; two or more samples inside the park box while
+        // the target is outside it = relapse (the cursor was yanked back
+        // to centre after the warp verified). User motion transiting the
+        // centre box once does not trip it (needs 2 of 3 samples inside).
+        if had_pending_release && self.applied_exclusive.is_some() {
+            let target_is_park = kvm_platform::capture::virtual_centre()
+                .is_some_and(|(cx, cy)| is_park_residue(x, y, cx, cy));
+            if !target_is_park {
+                std::thread::spawn(move || {
+                    let mut samples: Vec<(u32, u32)> = Vec::new();
+                    for delay_ms in [60u64, 120, 220] {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        if let Ok(Some((cx, cy))) =
+                            kvm_platform::capture::current_cursor_position()
+                        {
+                            samples.push((cx, cy));
+                        }
+                    }
+                    let park = kvm_platform::capture::virtual_centre();
+                    let in_park: Vec<(u32, u32)> = samples
+                        .iter()
+                        .copied()
+                        .filter(|(cx, cy)| {
+                            park.is_some_and(|(px, py)| is_park_residue(*cx, *cy, px, py))
+                        })
+                        .collect();
+                    if in_park.len() >= 2 {
+                        tracing::warn!(
+                            target_x = x,
+                            target_y = y,
+                            samples = ?samples,
+                            "crossing record: POST-WARP PARK RELAPSE (cursor back at park after verified warp)"
+                        );
+                    }
+                });
+            }
+        }
         // Show AFTER the warp, on both outcomes: success reveals the
         // arrow at the landing; failure reveals it wherever it rests
         // (visible-and-stuck beats hidden-and-stuck, and the 600ms hold
@@ -14323,7 +14384,7 @@ async fn handle_connection(
                                     // shifts) is checkable here — entry
                                     // mapped wire→truthful, warp placed or
                                     // unplaced — instead of guessed about.
-                                    Ok(()) => tracing::info!(x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, "receiver placed cursor at entry"),
+                                    Ok(()) => tracing::info!(x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, negotiated_overshoot = hello.overshoot_entry, hop_floor, "receiver placed cursor at entry"),
                                     Err(error) => tracing::warn!(%error, x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, "receiver entry warp failed; cursor starts unplaced"),
                                 }
                             }
@@ -15378,6 +15439,16 @@ fn receiver_edge_truth_veto(
             i64::from(screen.height.saturating_sub(1)).saturating_sub(i64::from(truth_y))
         }
     };
+    // Hop-rate scaffolding (debug under default filters): the truth gap
+    // at every hop decision, pass or veto.
+    tracing::debug!(
+        ?edge,
+        truth_gap_px = gap,
+        truth_x,
+        truth_y,
+        vetoed = gap > TRUTH_SLACK_PX,
+        "receiver hop truth check"
+    );
     if gap <= TRUTH_SLACK_PX {
         return None;
     }
