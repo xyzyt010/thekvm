@@ -76,12 +76,14 @@ enum HelperMessage {
     /// release — visible-delayed, or centre-visible if it lapses first.
     ShowCursor,
     /// Capture-helper-to-sender witness: an executed park warp in the
-    /// helper (count + BLOCK_LOCAL at read time). Relayed by the
-    /// helper's command thread (polls even with no input flowing) so
-    /// fast-fling centre relapses correlate against crossing records.
+    /// helper (count + BLOCK_LOCAL captured AT warp execution + warp
+    /// uptime). Relayed by the helper's command thread (polls even with
+    /// no input flowing) so fast-fling centre relapses correlate
+    /// against crossing records.
     ParkWarpCount {
         count: u64,
-        block_local: bool,
+        block_local_at_warp: bool,
+        warp_uptime_ms: u64,
     },
     /// Service-to-helper request: report this helper's own display dims
     /// (physical metrics + DPI-derived logical space). The service runs
@@ -1156,8 +1158,16 @@ pub(crate) fn create_system_capture_backend(
                                 std::sync::atomic::Ordering::Release,
                             );
                         }
-                        Ok(HelperMessage::ParkWarpCount { count, block_local }) => {
-                            kvm_platform::capture::note_helper_park_warps(count, block_local);
+                        Ok(HelperMessage::ParkWarpCount {
+                            count,
+                            block_local_at_warp,
+                            warp_uptime_ms,
+                        }) => {
+                            kvm_platform::capture::note_helper_park_warps(
+                                count,
+                                block_local_at_warp,
+                                warp_uptime_ms,
+                            );
                         }
                         Ok(HelperMessage::ParkHint { x, y }) => {
                             kvm_platform::capture::note_park_hint((x, y));
@@ -1713,12 +1723,14 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
         // wake, incl. read timeouts ≤500ms, so a warp with no following
         // input still reaches the daemon journal).
         {
-            let (pw_count, pw_block) = kvm_platform::capture::helper_park_warp_state();
+            let (pw_count, pw_block, pw_ms) =
+                kvm_platform::capture::helper_park_warp_witness();
             if pw_count != last_park_sent {
                 last_park_sent = pw_count;
                 if let Ok(frame) = serde_json::to_vec(&HelperMessage::ParkWarpCount {
                     count: pw_count,
-                    block_local: pw_block,
+                    block_local_at_warp: pw_block,
+                    warp_uptime_ms: pw_ms,
                 }) {
                     if let Ok(mut sink) = ack_stream.lock() {
                         let _ = write_ipc_frame(&mut sink, &frame);

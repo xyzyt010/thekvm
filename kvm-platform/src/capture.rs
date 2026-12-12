@@ -731,19 +731,19 @@ pub fn note_park_hint(point: (i32, i32)) {
 
 /// Relayed helper park-warp witness (see PARK_WARP_COUNT): logs in the
 /// daemon journal so executed park warps correlate with crossing
-/// records. A warp arriving while the daemon believes no drive is
-/// active is the fast-fling centre-relapse signature.
+/// records. A warp whose at-warp BLOCK_LOCAL is false is the
+/// fast-fling centre-relapse signature.
 #[cfg(target_os = "windows")]
-pub fn note_helper_park_warps(count: u64, block_local: bool) {
+pub fn note_helper_park_warps(count: u64, block_local_at_warp: bool, _warp_uptime_ms: u64) {
     tracing::info!(
         count,
-        block_local,
+        block_local_at_warp,
         "crossing record: helper PARK WARP relayed"
     );
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn note_helper_park_warps(_count: u64, _block_local: bool) {}
+pub fn note_helper_park_warps(_count: u64, _block_local_at_warp: bool, _warp_uptime_ms: u64) {}
 
 /// Helper-side readers for the relay above.
 #[cfg(target_os = "windows")]
@@ -757,6 +757,19 @@ pub fn helper_park_warp_state() -> (u64, bool) {
 #[cfg(not(target_os = "windows"))]
 pub fn helper_park_warp_state() -> (u64, bool) {
     (0, false)
+}
+
+/// At-warp witness for the relay: (count, BLOCK_LOCAL at warp time,
+/// warp uptime ms). The helper stamps its own receipt-side age when
+/// relaying so the daemon can place the warp on its journal timeline.
+#[cfg(target_os = "windows")]
+pub fn helper_park_warp_witness() -> (u64, bool, u64) {
+    win32_hooks::park_warp_witness()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn helper_park_warp_witness() -> (u64, bool, u64) {
+    (0, false, 0)
 }
 
 /// Whether the suppression watchdog has latched a force-release in this
@@ -1220,6 +1233,21 @@ mod win32_hooks {
 
     pub(super) fn block_local_now() -> bool {
         BLOCK_LOCAL.load(Ordering::Acquire)
+    }
+
+    /// (count, BLOCK_LOCAL captured AT the last warp execution, uptime
+    /// ms of that warp) — relayed home for relapse forensics. The
+    /// at-warp snapshot matters: a poll-time read would usually observe
+    /// the NEXT state, not the gating state that allowed the warp.
+    static PARK_WARP_LAST_BLOCK: AtomicBool = AtomicBool::new(false);
+    static PARK_WARP_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn park_warp_witness() -> (u64, bool, u64) {
+        (
+            PARK_WARP_COUNT.load(Ordering::Relaxed),
+            PARK_WARP_LAST_BLOCK.load(Ordering::Acquire),
+            PARK_WARP_LAST_MS.load(Ordering::Relaxed),
+        )
     }
 
     /// Backend receipt census: what each OS channel actually delivered
@@ -2364,6 +2392,11 @@ mod win32_hooks {
                 "crossing record: PARK WARP executed"
             );
             PARK_WARP_COUNT.fetch_add(1, Ordering::Relaxed);
+            PARK_WARP_LAST_BLOCK.store(
+                BLOCK_LOCAL.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            PARK_WARP_LAST_MS.store(uptime_ms(), Ordering::Release);
             unsafe {
                 let _ = SetCursor(driving_cursor());
                 let _ = SetCursorPos(point.x, point.y);
