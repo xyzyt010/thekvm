@@ -17,6 +17,7 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 - **No more dropped motion under load**: overflowed mouse/smooth-wheel deltas now accumulate and merge into the next send instead of vanishing when the motion queue fills behind a busy drive task — total displacement is conserved under CPU/RAM pressure, which was the "glitch/lag after a couple of moves" feel. All modes, edges and directions unchanged.
 - **Window**: opens at 1200x640 and can now shrink vertically to 320px (pages scroll); width unchanged.
 - **Cleanup**: this is now the only published release (the old Android-controller release and its tag were deleted). `purge-thekvm.sh` in the Linux tarball removes every previous install from a machine (`--purge-data` also wipes identity/pairing/config).
+- **Centre re-entry residual race + hot-path slimming (Dec 12)**: homecoming warps now wait for the SYSTEM capture helper to ACKNOWLEDGE suppression release before warping (the previous verified warp could read back 'landed' and still be glued back to the drive park milliseconds later — the residual mid-screen re-entry, worst under load); the drive loop no longer clones/hashes multi-MB clipboard payloads per motion event/crossing or snapshots input state per packet; Windows near-edge pointer truth re-pins every event for exact fast-flick fractions. See docs/EDGE-CENTRE-ACK-HOTPATH.md.
 - **Strict edge entry/exit + centre-start fix (later Dec 11)**: re-entry to Windows no longer starts mid-screen — homecoming warps are now verified with readback (they previously raced the SYSTEM capture helper's release glue, which re-parked the cursor at the drive centre), park residue at the real virtual-desktop centre is refused at every truth-adoption site, and capture samplers no longer re-park after release. Linux receivers now also enter exactly on the edge pixel and rest exactly on the exit edge (previously Windows-only). The Mint X11 edge cage no longer swallows up to 3 genuine motion events on every recenter. Deskflow/Mouse-Without-Borders mechanisms were studied from source; our absolute-first receiver placement (no double acceleration) was confirmed equivalent on the normal path.
 
 ## Downloads
@@ -36,8 +37,8 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `716e844c20e3beb42a91d832a27b408aad94a7a345d3fdeb10215ec9becedbb8` |
-| TheKVM-Linux-x86_64.tar.gz | `96c4824c0dfa90d07a96a278857e2de24e5c1203a9cc40826df1f0fcb55b62ad` |
+| TheKVM-Windows-x86_64.zip | `353c114a8fc3e05d5471147769398fb5b37e86e7ca852ef3c07787d23993131f` |
+| TheKVM-Linux-x86_64.tar.gz | `5e303ca93ce62ea60c9805659f8664d9dc05151d673133fd9530a867f1e41bc5` |
 | thekvm_0.9.99_amd64.deb | `98de8855d86028322a4375aef1d19efbd74dec00bf392b6f7264189b0f576428` |
 | TheKVM-Android-Material3.apk | `11a532175b417e13d194937252bce0a0d55929fba6d51cef8ecf2ca54c249899` |
 

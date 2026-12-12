@@ -61,10 +61,35 @@ scoping would break UI child supervision semantics — pid tracking and
 orphan scopes; the shipped system agent units remain the privileged
 path).
 
+## Live verification (2026-12-12, synthetic crossings)
+
+The user asked for verification this round. Crossings were induced with
+scripted relative SendInput on Windows (captured as genuine local
+motion; magic-tag echo filter does not match external injection):
+
+- Slow marker-synchronized cycles (push to "driving", push to "edge
+  return", stop, read settled cursor): **3/3 landings at x=8** (the
+  designed left-edge inset), y≈496-498 — no centre landings.
+- Fast continuous pushes: crossings/returns cycle correctly with
+  landings logged x=8; physical readouts during motion are mid-travel
+  by construction (script artifact, not a landing).
+- Mint receiver entries logged `receiver placed cursor at entry x=0`
+  (strict edge snap live on Linux).
+
+One intermittent anomaly was captured live before instrumentation:
+a single route-arm stall of 20.5s ("drive arm stalled stalled_ms=
+20546 stage=route", watchdog force-release at 12s) during rapid-fire
+synthetic crossings, with all individual awaits in that arm bounded
+≤2s on paper and no recurrence in 5 subsequent fast runs. Permanent
+drive-step checkpoints (DRIVE_STEP) were added the same day: the
+watchdog log line now names the exact step code where a task wedged,
+so a recurrence is a one-line diagnosis instead of archaeology. If
+the user ever sees a multi-second freeze, the journal line
+`drive task wedged ... step_name=...` identifies the step directly.
+
 ## Tests
 
 kvm-core 79, kvm-daemon 112 (incl. signature-cache regression),
 kvm-platform 54 — passing. Linux-only code verified via Mint build.
-Functional verification (physical crossings, incl. under load) is the
-user's, per standing instruction — except where noted in the session
-report from live log evidence.
+Physical trackpad/mouse verification under real load remains the
+user's, per standing instruction.
