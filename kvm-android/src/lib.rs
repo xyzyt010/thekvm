@@ -899,6 +899,7 @@ impl Controller {
                     motion_lane: false,
                     link_id: None,
                     udp_motion: false,
+                    overshoot_entry: true,
                 }),
             )
             .await?;
@@ -1353,11 +1354,17 @@ impl Controller {
                 node_name: entry.name.clone(),
                 col: entry.col,
                 row: entry.row,
+                // Grid entries carry no address in this legacy engine;
+                // receivers resolve neighbours from their peer books.
+                address: None,
             })
             .collect();
         let mesh = MeshConfig {
             mode: store.mesh_mode.clone(),
             screens,
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
         };
         self.notify_ui(|ui| ui.set_mesh_applying(true));
         let controller = self.clone();

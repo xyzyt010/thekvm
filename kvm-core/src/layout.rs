@@ -216,41 +216,48 @@ impl Layout {
         if self.wrap_edges && self.screens.len() >= 3 {
             match edge {
                 Edge::Left | Edge::Right => {
-                    let row: Vec<&Screen> =
-                        self.screens.iter().filter(|s| s.y == mine.y).collect();
-                    let min_x = row.iter().map(|s| s.x).min();
-                    let max_x = row.iter().map(|s| s.x).max();
-                    let wrapped = match edge {
-                        Edge::Right if max_x == Some(mine.x) => min_x,
-                        Edge::Left if min_x == Some(mine.x) => max_x,
-                        _ => None,
-                    };
-                    if let Some(x) = wrapped {
-                        return self
-                            .screens
-                            .iter()
-                            .find(|s| s.x == x && s.y == mine.y)
-                            .map(|s| s.id);
+                    let row: Vec<&Screen> = self.screens.iter().filter(|s| s.y == mine.y).collect();
+                    // A row holding only this screen wraps onto itself;
+                    // wrapping requires at least two screens in the row
+                    // (and never targets self).
+                    if row.len() >= 2 {
+                        let min_x = row.iter().map(|s| s.x).min();
+                        let max_x = row.iter().map(|s| s.x).max();
+                        let wrapped = match edge {
+                            Edge::Right if max_x == Some(mine.x) => min_x,
+                            Edge::Left if min_x == Some(mine.x) => max_x,
+                            _ => None,
+                        };
+                        if let Some(x) = wrapped {
+                            return self
+                                .screens
+                                .iter()
+                                .find(|s| s.x == x && s.y == mine.y)
+                                .map(|s| s.id)
+                                .filter(|id| *id != me);
+                        }
                     }
                 }
                 Edge::Top | Edge::Bottom => {
                     // Same wrap on columns: the bottom of the last row
                     // re-enters the top of the first row (and vice versa).
-                    let col: Vec<&Screen> =
-                        self.screens.iter().filter(|s| s.x == mine.x).collect();
-                    let min_y = col.iter().map(|s| s.y).min();
-                    let max_y = col.iter().map(|s| s.y).max();
-                    let wrapped = match edge {
-                        Edge::Bottom if max_y == Some(mine.y) => min_y,
-                        Edge::Top if min_y == Some(mine.y) => max_y,
-                        _ => None,
-                    };
-                    if let Some(y) = wrapped {
-                        return self
-                            .screens
-                            .iter()
-                            .find(|s| s.x == mine.x && s.y == y)
-                            .map(|s| s.id);
+                    let col: Vec<&Screen> = self.screens.iter().filter(|s| s.x == mine.x).collect();
+                    if col.len() >= 2 {
+                        let min_y = col.iter().map(|s| s.y).min();
+                        let max_y = col.iter().map(|s| s.y).max();
+                        let wrapped = match edge {
+                            Edge::Bottom if max_y == Some(mine.y) => min_y,
+                            Edge::Top if min_y == Some(mine.y) => max_y,
+                            _ => None,
+                        };
+                        if let Some(y) = wrapped {
+                            return self
+                                .screens
+                                .iter()
+                                .find(|s| s.x == mine.x && s.y == y)
+                                .map(|s| s.id)
+                                .filter(|id| *id != me);
+                        }
                     }
                 }
             }
@@ -445,6 +452,14 @@ impl Layout {
             return Some(neighbour);
         }
         if edge_mode == EdgeMode::Double && matches!(edge, Edge::Left | Edge::Right) {
+            // The axis toggle gates this fallback too: with horizontal
+            // edges off, a lone-pair Double link must clamp at both
+            // horizontal outer edges instead of crossing anyway.
+            // (wrap_edges stays independent: it governs 3+-screen
+            // wrap-around, not the pair return path.)
+            if !self.horizontal_edges {
+                return None;
+            }
             let peer = self.single_peer_screen()?;
             if peer != me {
                 return Some(peer);
@@ -2099,27 +2114,15 @@ pub const ENTRY_INSET_PX: u32 = 96;
 fn entry_target_coords(edge: Edge, target_screen: &Screen, mapped: u32, inset: u32) -> (u32, u32) {
     match edge {
         Edge::Left => (
-            target_screen
-                .width
-                .saturating_sub(1)
-                .saturating_sub(inset),
+            target_screen.width.saturating_sub(1).saturating_sub(inset),
             mapped,
         ),
-        Edge::Right => (
-            inset.min(target_screen.width.saturating_sub(1)),
-            mapped,
-        ),
+        Edge::Right => (inset.min(target_screen.width.saturating_sub(1)), mapped),
         Edge::Top => (
             mapped,
-            target_screen
-                .height
-                .saturating_sub(1)
-                .saturating_sub(inset),
+            target_screen.height.saturating_sub(1).saturating_sub(inset),
         ),
-        Edge::Bottom => (
-            mapped,
-            inset.min(target_screen.height.saturating_sub(1)),
-        ),
+        Edge::Bottom => (mapped, inset.min(target_screen.height.saturating_sub(1))),
     }
 }
 
@@ -3240,10 +3243,7 @@ mod tests {
             clamp_step(1920, 1080, 960, 540, i32::MAX, i32::MAX),
             (1919, 1079)
         );
-        assert_eq!(
-            clamp_step(1920, 1080, 960, 540, i32::MIN, i32::MIN),
-            (0, 0)
-        );
+        assert_eq!(clamp_step(1920, 1080, 960, 540, i32::MIN, i32::MIN), (0, 0));
         // Ordinary steps are exact.
         assert_eq!(clamp_step(1920, 1080, 100, 200, 7, -9), (107, 191));
     }
@@ -4703,6 +4703,77 @@ mod tests {
             .screens
             .retain(|screen| screen.peer_fingerprint.is_none());
         assert!(layout.place_peer(fp, Edge::Left).is_err());
+    }
+
+    #[test]
+    fn wrap_never_targets_the_screen_itself_in_diagonal_layouts() {
+        // Three diagonal screens: every row and column holds exactly one
+        // screen, so outer-edge wrap must clamp (None), never return the
+        // screen itself as its own neighbour.
+        let layout = Layout {
+            screens: vec![
+                screen(1, "a", 0, 0),
+                screen(2, "b", 1, 1),
+                screen(3, "c", 2, 2),
+            ],
+            self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
+        };
+        for id in [ScreenId(1), ScreenId(2), ScreenId(3)] {
+            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                assert_ne!(
+                    layout.neighbor_for_edge(id, edge),
+                    Some(id),
+                    "wrap must never self-target ({id:?} {edge:?})"
+                );
+            }
+        }
+        // Diagonal neighbours are not row/column neighbours either.
+        assert_eq!(layout.neighbor_for_edge(ScreenId(1), Edge::Right), None);
+        assert_eq!(layout.neighbor_for_edge(ScreenId(1), Edge::Bottom), None);
+        assert_eq!(layout.neighbor_for_edge(ScreenId(3), Edge::Left), None);
+    }
+
+    #[test]
+    fn double_mode_lone_pair_respects_the_horizontal_axis_toggle() {
+        // With horizontal edges off, the Double-mode lone-peer fallback
+        // must not cross at either horizontal outer edge.
+        let mut layout = Layout::pair_default("me", "peer", &"ab".repeat(32));
+        layout.horizontal_edges = false;
+        // Facing edge (right): neighbour lookup is axis-gated already.
+        assert_eq!(layout.neighbor_for_edge(SELF_SCREEN_ID, Edge::Right), None);
+        // Back edge (left): the Double fallback would have returned the
+        // peer; the toggle must clamp it instead, at both the stateless
+        // handoff and the edge-target resolution.
+        assert_eq!(layout.edge_target(SELF_SCREEN_ID, Edge::Left), None);
+        assert!(layout
+            .handoff_for_motion(
+                SELF_SCREEN_ID,
+                0,
+                540,
+                -50,
+                0,
+                EdgeMode::Double,
+                DoubleEdgeStyle::Mirror,
+            )
+            .is_none());
+        // Sanity: with the axis back on, the same motion crosses (Double
+        // return path still works).
+        let mut layout = Layout::pair_default("me", "peer", &"ab".repeat(32));
+        layout.horizontal_edges = true;
+        assert!(layout
+            .handoff_for_motion(
+                SELF_SCREEN_ID,
+                0,
+                540,
+                -50,
+                0,
+                EdgeMode::Double,
+                DoubleEdgeStyle::Mirror,
+            )
+            .is_some());
     }
 }
 

@@ -2425,6 +2425,11 @@ export component AppWindow inherits Window {
                 padding-left: 12px;
                 padding-right: 10px;
                 spacing: 8px;
+                // Center every child on the banner's cross axis. Without
+                // this the fixed-height Start-service button hugged the
+                // top edge (layout default is start/stretch, not center)
+                // and read as permanently misaligned next to the text.
+                alignment: center;
                 // Fixed spinner slot: reserved in both states so the
                 // warning text never shifts when the spinner appears.
                 Rectangle {

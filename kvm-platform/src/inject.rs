@@ -342,6 +342,16 @@ mod linux_uinput {
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let code = button_code(button);
+                    // De-duplicate against held state, exactly like keys
+                    // below: a press re-emitted while the button is
+                    // already down reads as a second click edge to X (a
+                    // lost release + re-press manufactures a phantom
+                    // double-click), and a release for a button that is
+                    // not down is likewise a no-op. StateSync reconciles
+                    // any real divergence on the next episode.
+                    if pressed == self.pressed_buttons.contains(&code) {
+                        return Ok(());
+                    }
                     Self::emit(&mut self.mouse, EV_KEY, code, i32::from(pressed))
                         .map_err(io_error)?;
                     if pressed {
@@ -398,9 +408,17 @@ mod linux_uinput {
                     Self::emit_batch(&mut self.mouse, &batch).map_err(io_error)?;
                 }
                 InputEvent::Key(KeyEvent { usage, pressed, .. }) => {
-                    let code = hid_to_evdev(usage).ok_or_else(|| {
-                        PlatformError::Uinput(format!("unsupported HID keyboard usage: {usage:#x}"))
-                    })?;
+                    // Log-and-drop unknown usages: one exotic key (macro,
+                    // Fn layer) must never tear down the whole receiver
+                    // session. Capture-side already drops usages it does
+                    // not know; the receiver is now symmetric.
+                    let Some(code) = hid_to_evdev(usage) else {
+                        tracing::warn!(
+                            usage = format!("{usage:#x}"),
+                            "dropping unsupported HID keyboard usage at Linux injector"
+                        );
+                        return Ok(());
+                    };
                     if pressed && self.pressed_keys.contains(&code) {
                         // Typematic repeat on an already-held key: the X
                         // server auto-repeats held keys natively (proven
@@ -537,7 +555,9 @@ mod linux_uinput {
                         .get_input_focus()
                         .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
                         .reply()
-                        .map_err(|error| PlatformError::Uinput(format!("X11 sync reply: {error}")))?;
+                        .map_err(|error| {
+                            PlatformError::Uinput(format!("X11 sync reply: {error}"))
+                        })?;
                     // X11 event types 2 = KeyPress, 3 = KeyRelease.
                     match fake_input(&connection, 2, keycode, 0, 0, 0, 0, 0) {
                         Ok(cookie) => cookie.check().map_err(|error| {
@@ -558,9 +578,9 @@ mod linux_uinput {
                     // Flush press+release before the next character
                     // remaps the scratch keycode, so the pair can never
                     // be re-read under the following character's keysym.
-                    connection.flush().map_err(|error| {
-                        PlatformError::Uinput(format!("X11 flush: {error}"))
-                    })?;
+                    connection
+                        .flush()
+                        .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
                 }
                 connection
                     .change_keyboard_mapping(
@@ -685,6 +705,26 @@ mod linux_uinput {
             self.end_pinch();
             let keys = self.pressed_keys.iter().copied().collect::<Vec<_>>();
             let mut first_error: Option<PlatformError> = None;
+            // Flush sub-detent wheel remainders as hi-res travel, then
+            // zero the banks: the shared device outlives episodes, and
+            // a stranded bank would emit its detent on the next
+            // unrelated connection's scroll.
+            {
+                let mut wheel_batch = Vec::with_capacity(2);
+                if self.wheel_debt_y != 0 {
+                    wheel_batch.push((EV_REL, REL_WHEEL_HI_RES, self.wheel_debt_y));
+                }
+                if self.wheel_debt_x != 0 {
+                    wheel_batch.push((EV_REL, REL_HWHEEL_HI_RES, self.wheel_debt_x));
+                }
+                self.wheel_debt_x = 0;
+                self.wheel_debt_y = 0;
+                if let Err(error) =
+                    Self::emit_batch(&mut self.mouse, &wheel_batch).map_err(io_error)
+                {
+                    first_error.get_or_insert(error);
+                }
+            }
             for code in keys {
                 if let Err(error) =
                     Self::emit(&mut self.keyboard, EV_KEY, code, 0).map_err(io_error)
@@ -1799,9 +1839,8 @@ mod win32_inject {
     /// timing, and speed all drift with the receiver's ballistics curve.
     fn absolute_disabled() -> bool {
         static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *DISABLED.get_or_init(|| {
-            std::env::var("THEKVM_ABSOLUTE_MOTION").is_ok_and(|value| value == "0")
-        })
+        *DISABLED
+            .get_or_init(|| std::env::var("THEKVM_ABSOLUTE_MOTION").is_ok_and(|value| value == "0"))
     }
 
     /// Map a coordinate across pixel spaces, edges preserved (0 maps to
@@ -2339,10 +2378,7 @@ mod win32_inject {
             };
             let target = (width, height);
             guard.target = Some(target);
-            guard.pos = (
-                i64::from(x.min(width - 1)),
-                i64::from(y.min(height - 1)),
-            );
+            guard.pos = (i64::from(x.min(width - 1)), i64::from(y.min(height - 1)));
             guard.last_absolute = true;
             let input = absolute_move_input(guard.pos, target);
             drop(guard);
@@ -2408,13 +2444,16 @@ mod win32_inject {
                     let (virtual_key, scan_code, extended) = match key_virtual_key(key.usage) {
                         Some(virtual_path) => virtual_path,
                         None => {
-                            let (scan_code, extended) =
-                                hid_to_scan_code(key.usage).ok_or_else(|| {
-                                    PlatformError::Win32(format!(
-                                        "unsupported USB HID keyboard usage: {:#x}",
-                                        key.usage
-                                    ))
-                                })?;
+                            // Log-and-drop unknown usages: one exotic key
+                            // (macro/Fn layer from a Linux peer) must never
+                            // tear down the whole receiver session.
+                            let Some((scan_code, extended)) = hid_to_scan_code(key.usage) else {
+                                tracing::warn!(
+                                    usage = format!("{:#x}", key.usage),
+                                    "dropping unsupported HID keyboard usage at Windows injector"
+                                );
+                                return Ok(());
+                            };
                             (0, scan_code, extended)
                         }
                     };
@@ -2556,8 +2595,21 @@ mod win32_inject {
             // failed, stranding a held button that reads as "clicks dead"
             // while motion keeps injecting. A stuck modifier/drag is the
             // freeze shape; collect the first error but always finish.
-            if let Ok(mut debt) = self.wheel_debt.lock() {
-                *debt = (0, 0);
+            // Flush banked wheel travel before clearing (the old code
+            // cleared the debt twice and discarded it): a stall-merged
+            // flick banks its tail beyond the per-call bound, and
+            // dropping it here scrolled short — while letting it
+            // survive detonated the tail into the next unrelated
+            // scroll. Drain via the same bounded path until zero.
+            for _ in 0..1024 {
+                let inputs = self.wheel_with_debt(0, 0);
+                if inputs.is_empty() {
+                    break;
+                }
+                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                if sent as usize != inputs.len() {
+                    break;
+                }
             }
             if let Ok(mut debt) = self.wheel_debt.lock() {
                 *debt = (0, 0);
@@ -3127,9 +3179,7 @@ mod win32_inject {
         #[test]
         #[ignore = "moves the real cursor; run on an interactive desktop"]
         fn live_absolute_placement_reaches_every_corner() {
-            use super::{
-                display_dpi, display_logical_dims, scale_warp_to_physical, Win32Injector,
-            };
+            use super::{display_dpi, display_logical_dims, scale_warp_to_physical, Win32Injector};
             use windows::Win32::UI::HiDpi::{
                 SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             };

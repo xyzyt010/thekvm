@@ -437,9 +437,12 @@ impl ServiceInputProxy {
         if self.ensure_session().is_err() {
             return false;
         }
-        let Ok(message) =
-            serde_json::to_vec(&HelperMessage::PlaceAbsolute { x, y, width, height })
-        else {
+        let Ok(message) = serde_json::to_vec(&HelperMessage::PlaceAbsolute {
+            x,
+            y,
+            width,
+            height,
+        }) else {
             return false;
         };
         fan_out(
@@ -907,11 +910,7 @@ impl Drop for ServiceCaptureProxy {
 /// process is created. The helper authenticates back to the caller's
 /// loopback listener with the caller-minted token, so a stolen spawn
 /// slot streams to nobody but the token holder.
-pub(crate) fn spawn_capture_helper_on_behalf(
-    port: u16,
-    token: &str,
-    desktop: &str,
-) -> Result<()> {
+pub(crate) fn spawn_capture_helper_on_behalf(port: u16, token: &str, desktop: &str) -> Result<()> {
     validate_capture_spawn_request(port, token, desktop)?;
     let executable = std::env::current_exe().context("locate kvm-daemon executable")?;
     spawn_helper(&executable, port, token, desktop, true)
@@ -968,15 +967,19 @@ struct SystemCaptureBackend {
 }
 
 impl SystemCaptureBackend {
-    fn sync_exclusive(&mut self, effective: bool) -> std::result::Result<(), kvm_platform::PlatformError> {
+    fn sync_exclusive(
+        &mut self,
+        effective: bool,
+    ) -> std::result::Result<(), kvm_platform::PlatformError> {
         if self.sent_exclusive == Some(effective) {
             return Ok(());
         }
-        let frame = serde_json::to_vec(&HelperMessage::SetExclusive(effective)).map_err(|error| {
-            kvm_platform::PlatformError::Capture(format!(
-                "serialize capture exclusivity: {error}"
-            ))
-        })?;
+        let frame =
+            serde_json::to_vec(&HelperMessage::SetExclusive(effective)).map_err(|error| {
+                kvm_platform::PlatformError::Capture(format!(
+                    "serialize capture exclusivity: {error}"
+                ))
+            })?;
         write_ipc_frame(&mut self.stream, &frame).map_err(|error| {
             kvm_platform::PlatformError::Capture(format!(
                 "send capture exclusivity to SYSTEM helper: {error}"
@@ -1017,9 +1020,7 @@ impl CaptureBackend for SystemCaptureBackend {
                 .show_requested
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
             {
-                if let Ok(frame) =
-                    serde_json::to_vec(&HelperMessage::ShowCursor)
-                {
+                if let Ok(frame) = serde_json::to_vec(&HelperMessage::ShowCursor) {
                     let _ = write_ipc_frame(&mut self.stream, &frame);
                 }
             }
@@ -1035,14 +1036,15 @@ impl CaptureBackend for SystemCaptureBackend {
         }
     }
 
-    fn set_exclusive(&mut self, enabled: bool) -> std::result::Result<(), kvm_platform::PlatformError> {
+    fn set_exclusive(
+        &mut self,
+        enabled: bool,
+    ) -> std::result::Result<(), kvm_platform::PlatformError> {
         let effective = enabled && !kvm_platform::capture::suppression_force_released();
         self.sync_exclusive(effective)
     }
 
-    fn exclusive_applied_flag(
-        &self,
-    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    fn exclusive_applied_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.applied_exclusive.clone())
     }
 
@@ -1074,7 +1076,9 @@ pub(crate) fn create_system_capture_backend(
     use kvm_platform::PlatformError;
     let fail = |message: String| PlatformError::Capture(message);
     if std::env::var("THEKVM_SYSTEM_CAPTURE").as_deref() == Ok("0") {
-        return Err(fail("SYSTEM capture disabled by THEKVM_SYSTEM_CAPTURE=0".into()));
+        return Err(fail(
+            "SYSTEM capture disabled by THEKVM_SYSTEM_CAPTURE=0".into(),
+        ));
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|error| fail(format!("bind capture-helper listener: {error}")))?;
@@ -1085,8 +1089,7 @@ pub(crate) fn create_system_capture_backend(
         .local_addr()
         .map_err(|error| fail(format!("capture-helper listener address: {error}")))?
         .port();
-    let token =
-        helper_token().map_err(|error| fail(format!("capture helper token: {error:#}")))?;
+    let token = helper_token().map_err(|error| fail(format!("capture helper token: {error:#}")))?;
     let request = kvm_protocol::control::ControlRequest::SpawnCaptureHelper {
         port,
         token: token.clone(),
@@ -1142,37 +1145,42 @@ pub(crate) fn create_system_capture_backend(
         .name("thekvm-system-capture".into())
         .spawn(move || loop {
             match read_ipc_frame_optional(&mut reader_stream) {
-                Ok(Some(frame)) => {
-                    match serde_json::from_slice::<HelperMessage>(&frame) {
-                        Ok(HelperMessage::Input(event)) => {
-                            if tx.send(event).is_err() {
-                                break;
-                            }
+                Ok(Some(frame)) => match serde_json::from_slice::<HelperMessage>(&frame) {
+                    Ok(HelperMessage::Input(event)) => {
+                        if tx.send(event).is_err() {
+                            break;
                         }
-                        Ok(HelperMessage::EchoCount(count)) => {
-                            kvm_platform::capture::note_inbound_echo(count);
-                        }
-                        Ok(HelperMessage::ExclusiveDone { enabled }) => {
-                            applied_reader.store(
-                                enabled,
-                                std::sync::atomic::Ordering::Release,
-                            );
-                        }
-                        Ok(HelperMessage::ParkWarpCount {
+                    }
+                    Ok(HelperMessage::EchoCount(count)) => {
+                        kvm_platform::capture::note_inbound_echo(count);
+                    }
+                    Ok(HelperMessage::ExclusiveDone { enabled }) => {
+                        applied_reader.store(enabled, std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(HelperMessage::ParkWarpCount {
+                        count,
+                        block_local_at_warp,
+                        warp_uptime_ms,
+                    }) => {
+                        kvm_platform::capture::note_helper_park_warps(
                             count,
                             block_local_at_warp,
                             warp_uptime_ms,
-                        }) => {
-                            kvm_platform::capture::note_helper_park_warps(
-                                count,
-                                block_local_at_warp,
-                                warp_uptime_ms,
-                            );
-                        }
-                        Ok(HelperMessage::ParkHint { x, y }) => {
-                            kvm_platform::capture::note_park_hint((x, y));
-                        }
-                        Ok(HelperMessage::CaptureCensus {
+                        );
+                    }
+                    Ok(HelperMessage::ParkHint { x, y }) => {
+                        kvm_platform::capture::note_park_hint((x, y));
+                    }
+                    Ok(HelperMessage::CaptureCensus {
+                        hook_key,
+                        hook_button,
+                        hook_move,
+                        hook_wheel,
+                        raw_move,
+                        raw_wheel,
+                        ptp_scroll,
+                    }) => {
+                        kvm_platform::capture::note_backend_census((
                             hook_key,
                             hook_button,
                             hook_move,
@@ -1180,21 +1188,11 @@ pub(crate) fn create_system_capture_backend(
                             raw_move,
                             raw_wheel,
                             ptp_scroll,
-                        }) => {
-                            kvm_platform::capture::note_backend_census((
-                                hook_key,
-                                hook_button,
-                                hook_move,
-                                hook_wheel,
-                                raw_move,
-                                raw_wheel,
-                                ptp_scroll,
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(_) => continue,
+                        ));
                     }
-                }
+                    Ok(_) => {}
+                    Err(_) => continue,
+                },
                 Ok(None) => break,
                 Err(error)
                     if matches!(
@@ -1270,9 +1268,7 @@ fn request_system_capture_spawn(
         Ok(Err(error)) => Err(fail(format!(
             "SYSTEM capture helper spawn request failed: {error}"
         ))),
-        Err(_) => Err(fail(
-            "SYSTEM capture helper spawn request timed out".into(),
-        )),
+        Err(_) => Err(fail("SYSTEM capture helper spawn request timed out".into())),
     }
 }
 
@@ -1716,69 +1712,68 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
         // Park-warp witness relay state (see ParkWarpCount).
         let mut last_park_sent: u64 = 0;
         loop {
-        if command_stop.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        // Relay executed park warps home promptly (checked every loop
-        // wake, incl. read timeouts ≤500ms, so a warp with no following
-        // input still reaches the daemon journal).
-        {
-            let (pw_count, pw_block, pw_ms) =
-                kvm_platform::capture::helper_park_warp_witness();
-            if pw_count != last_park_sent {
-                last_park_sent = pw_count;
-                if let Ok(frame) = serde_json::to_vec(&HelperMessage::ParkWarpCount {
-                    count: pw_count,
-                    block_local_at_warp: pw_block,
-                    warp_uptime_ms: pw_ms,
-                }) {
-                    if let Ok(mut sink) = ack_stream.lock() {
-                        let _ = write_ipc_frame(&mut sink, &frame);
-                    }
-                }
+            if command_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
             }
-        }
-        match read_ipc_frame_optional(&mut command_stream) {
-            Ok(Some(frame)) => {
-                if let Ok(HelperMessage::ShowCursor) =
-                    serde_json::from_slice::<HelperMessage>(&frame)
-                {
-                    // Landing warp done upstream: show AT the landing.
-                    kvm_platform::capture::show_cursor();
-                } else if let Ok(HelperMessage::SetExclusive(enabled)) =
-                    serde_json::from_slice::<HelperMessage>(&frame)
-                {
-                    command_exclusive.store(enabled, std::sync::atomic::Ordering::Release);
-                    kvm_platform::capture::set_exclusive(enabled);
-                    // Acknowledge AFTER applying: the sender's homecoming
-                    // warp waits on this before warping, so a warp issued
-                    // in the release window cannot be glued back to the
-                    // drive park by this helper's samplers.
-                    if let Ok(done) =
-                        serde_json::to_vec(&HelperMessage::ExclusiveDone { enabled })
-                    {
+            // Relay executed park warps home promptly (checked every loop
+            // wake, incl. read timeouts ≤500ms, so a warp with no following
+            // input still reaches the daemon journal).
+            {
+                let (pw_count, pw_block, pw_ms) = kvm_platform::capture::helper_park_warp_witness();
+                if pw_count != last_park_sent {
+                    last_park_sent = pw_count;
+                    if let Ok(frame) = serde_json::to_vec(&HelperMessage::ParkWarpCount {
+                        count: pw_count,
+                        block_local_at_warp: pw_block,
+                        warp_uptime_ms: pw_ms,
+                    }) {
                         if let Ok(mut sink) = ack_stream.lock() {
-                            let _ = write_ipc_frame(&mut sink, &done);
+                            let _ = write_ipc_frame(&mut sink, &frame);
                         }
                     }
                 }
             }
-            Ok(None) => {
-                command_stop.store(true, std::sync::atomic::Ordering::Release);
-                kvm_platform::capture::set_exclusive(false);
-                break;
+            match read_ipc_frame_optional(&mut command_stream) {
+                Ok(Some(frame)) => {
+                    if let Ok(HelperMessage::ShowCursor) =
+                        serde_json::from_slice::<HelperMessage>(&frame)
+                    {
+                        // Landing warp done upstream: show AT the landing.
+                        kvm_platform::capture::show_cursor();
+                    } else if let Ok(HelperMessage::SetExclusive(enabled)) =
+                        serde_json::from_slice::<HelperMessage>(&frame)
+                    {
+                        command_exclusive.store(enabled, std::sync::atomic::Ordering::Release);
+                        kvm_platform::capture::set_exclusive(enabled);
+                        // Acknowledge AFTER applying: the sender's homecoming
+                        // warp waits on this before warping, so a warp issued
+                        // in the release window cannot be glued back to the
+                        // drive park by this helper's samplers.
+                        if let Ok(done) =
+                            serde_json::to_vec(&HelperMessage::ExclusiveDone { enabled })
+                        {
+                            if let Ok(mut sink) = ack_stream.lock() {
+                                let _ = write_ipc_frame(&mut sink, &done);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    command_stop.store(true, std::sync::atomic::Ordering::Release);
+                    kvm_platform::capture::set_exclusive(false);
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => {
+                    command_stop.store(true, std::sync::atomic::Ordering::Release);
+                    kvm_platform::capture::set_exclusive(false);
+                    break;
+                }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) => {}
-            Err(_) => {
-                command_stop.store(true, std::sync::atomic::Ordering::Release);
-                kvm_platform::capture::set_exclusive(false);
-                break;
-            }
-        }
         }
     });
 
@@ -2343,9 +2338,7 @@ mod tests {
         assert!(
             validate_capture_spawn_request(42199, &"zz".repeat(32), "winsta0\\default").is_err()
         );
-        assert!(
-            validate_capture_spawn_request(42199, &token, "winsta0\\winlogon").is_err()
-        );
+        assert!(validate_capture_spawn_request(42199, &token, "winsta0\\winlogon").is_err());
         assert!(validate_capture_spawn_request(42199, &token, "default").is_err());
     }
 

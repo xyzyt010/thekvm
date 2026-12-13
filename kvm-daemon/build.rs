@@ -33,6 +33,14 @@ fn main() {
             .set("LegalCopyright", "GPL-3.0-or-later, TheKVM project")
             .set("ProductVersion", &version)
             .set("FileVersion", &numeric);
+        // Product icon embedded in the exe (Explorer, services.msc,
+        // Add/Remove Programs) — the multi-size setup.ico the Inno
+        // wizard already ships.
+        let icon_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packaging/windows/assets/setup.ico");
+        if icon_path.exists() {
+            resource.set_icon(icon_path.to_str().unwrap_or_default());
+        }
         if let Err(error) = resource.compile() {
             eprintln!("winres version resource failed: {error:#}");
         }

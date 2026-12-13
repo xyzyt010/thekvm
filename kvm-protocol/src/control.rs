@@ -1,7 +1,7 @@
 //! Local daemon-control protocol shared by the daemon and the desktop UI.
 
 use crate::pairing::Peer;
-use kvm_core::{Config, DoubleEdgeStyle, EdgeMode, Layout, Mode, TransportProtocol};
+use kvm_core::{ClientKind, Config, DoubleEdgeStyle, EdgeMode, Layout, Mode, TransportProtocol};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -523,6 +523,11 @@ pub struct ActiveSession {
     /// dials its half back with the same value; absent on older daemons.
     #[serde(default)]
     pub link_id: Option<u64>,
+    /// Peer device kind. Android controllers never listen on a daemon
+    /// port: consumers must not dial them back or arrange them into
+    /// the screen grid. Absent on older daemons (defaults to Desktop).
+    #[serde(default)]
+    pub kind: ClientKind,
     /// Input events (motion/keys/buttons/wheel, stream plus datagram)
     /// received from this peer on this session. Monotonic per
     /// registration; resets when the session is replaced. Zero on older
@@ -566,6 +571,10 @@ pub struct RecentInbound {
     /// Administrative link epoch from the dialer's Hello, if any.
     #[serde(default)]
     pub link_id: Option<u64>,
+    /// Peer device kind (see ActiveSession.kind); defaults to Desktop
+    /// on older daemons.
+    #[serde(default)]
+    pub kind: ClientKind,
     /// Seconds since this peer last held a live inbound session.
     pub last_seen_secs_ago: u64,
 }

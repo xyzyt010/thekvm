@@ -44,10 +44,15 @@ if (Test-Path -LiteralPath $sourceUi) {
 
 New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null
 
+# Manual-zip installs default to the same both-ways mode as the Inno
+# setup fresh-install path. The old receiver-only default made a
+# PS-installed machine unable to drive (or be driven from) its peer
+# until the user discovered the Settings mode switch — the same
+# install-path divergence the Inno wizard already fixed.
 $effectiveMode = if (-not [string]::IsNullOrWhiteSpace($Mode)) {
     $Mode
 } elseif ([string]::IsNullOrWhiteSpace($PeerAddress)) {
-    "receiver-only"
+    "bidirectional"
 } else {
     "server-client"
 }
@@ -137,5 +142,7 @@ sc.exe start $serviceName | Out-Host
 # network blackholed ALL Mint->Windows inbound while Windows->Mint worked.
 Get-NetFirewallRule -DisplayName "TheKVM QUIC and discovery" -ErrorAction SilentlyContinue |
     Remove-NetFirewallRule -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName "TheKVM QUIC and discovery" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 42110,42111 -Program $binary -Profile Domain,Private,Public | Out-Null
+# 42110 QUIC, 42111 discovery, 42112 UDP motion fast path (Inno parity —
+# missing 42112 silently demoted motion to the QUIC fallback).
+New-NetFirewallRule -DisplayName "TheKVM QUIC and discovery" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 42110,42111,42112 -Program $binary -Profile Domain,Private,Public | Out-Null
 Write-Host "TheKVM installed to $InstallDirectory and the $serviceName service is running."

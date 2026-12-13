@@ -79,7 +79,11 @@ fn swipe_cross_direction(total_dx: f32, total_dy: f32) -> i32 {
         return 0;
     }
     // Fingers sweep left = push through to the computer on the right.
-    if total_dx < 0.0 { 1 } else { -1 }
+    if total_dx < 0.0 {
+        1
+    } else {
+        -1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +355,14 @@ struct Controller {
     connected_name: Mutex<String>,
     reconnecting: AtomicBool,
     auto_disconnected: AtomicBool,
+    /// Per-peer stop latch: Disconnect on one desktop stops only that
+    /// desktop's auto-reconnect (the old single global latch disabled
+    /// it for every computer until restart).
+    stopped_peers: Mutex<std::collections::HashSet<String>>,
+    /// Bumped by every stop(): a connect dial captured the generation
+    /// at entry and closes itself on completion if it changed — Stop
+    /// during a long pairing wait can no longer resurrect the session.
+    connect_generation: AtomicU64,
     devices: Mutex<Vec<DeviceDto>>,
     /// Live sessions in connection order: the crossing cycle order for
     /// two-finger swipe computer-switching and the header list.
@@ -392,6 +404,8 @@ impl Controller {
             connected_name: Mutex::new(String::new()),
             reconnecting: AtomicBool::new(false),
             auto_disconnected: AtomicBool::new(false),
+            stopped_peers: Mutex::new(std::collections::HashSet::new()),
+            connect_generation: AtomicU64::new(0),
             devices: Mutex::new(Vec::new()),
             session_order: Mutex::new(Vec::new()),
         })
@@ -402,7 +416,51 @@ impl Controller {
         if let Some(mut rx) = self.event_rx.lock().unwrap().take() {
             let pump = self.clone();
             self.runtime.spawn(async move {
-                while let Some(event) = rx.recv().await {
+                // Coalesce bursts: consecutive MouseMove/SmoothWheel
+                // events already queued fold into one packet (saturating
+                // sums, stopping at any other event kind) — at 120Hz
+                // panels the raw path emitted several tiny JSON frames
+                // per vsync, each with its own flush.
+                let mut pending: Option<InputEvent> = None;
+                loop {
+                    let mut event = match pending.take() {
+                        Some(event) => event,
+                        None => match rx.recv().await {
+                            Some(event) => event,
+                            None => break,
+                        },
+                    };
+                    match &mut event {
+                        InputEvent::MouseMove { dx, dy } => {
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    InputEvent::MouseMove { dx: ndx, dy: ndy } => {
+                                        *dx = dx.saturating_add(ndx);
+                                        *dy = dy.saturating_add(ndy);
+                                    }
+                                    other => {
+                                        pending = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        InputEvent::SmoothWheel { x, y } => {
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    InputEvent::SmoothWheel { x: nx, y: ny } => {
+                                        *x = x.saturating_add(nx);
+                                        *y = y.saturating_add(ny);
+                                    }
+                                    other => {
+                                        pending = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     let Some((fingerprint, session)) = pump.active_entry() else {
                         continue;
                     };
@@ -417,12 +475,23 @@ impl Controller {
             });
         }
         let keepalive = self.clone();
-        let keepalive_tx = keepalive.events.clone();
         self.runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(20)).await;
-                if keepalive.active_session().is_some() {
-                    let _ = keepalive_tx.send(InputEvent::MouseMove { dx: 0, dy: 0 });
+                // Ping EVERY session directly on its writer: background
+                // sessions receive no pump traffic, so the old
+                // active-only zero-motion let their daemon leases (45s)
+                // expire — switching to such a computer found a dead
+                // trackpad until rediscovery.
+                let sessions: Vec<Arc<Session>> = keepalive
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|device| device.session.clone())
+                    .collect();
+                for session in sessions {
+                    let _ = session.queue(WireMessage::Ping { nonce: 0 });
                 }
             }
         });
@@ -733,6 +802,11 @@ impl Controller {
                     self.multi_finger.store(false, Ordering::Relaxed);
                     self.arm_hold();
                 } else if touch.points.contains_key(&finger) {
+                    // Duplicate down for a tracked finger (the two-finger
+                    // handler took the pointer): release any latched
+                    // drag FIRST — clearing state silently stranded the
+                    // Left button down on the desktop until teardown.
+                    self.release_drag(&mut touch);
                     touch.points.clear();
                     touch.down_at = Some(Instant::now());
                     touch.moved = 0.0;
@@ -964,10 +1038,14 @@ impl Controller {
         auto: bool,
     ) {
         let fingerprint_hint = known.as_ref().map(|device| device.fingerprint.clone());
+        let connect_generation = self.connect_generation.load(Ordering::Relaxed);
         if auto && self.auto_disconnected.load(Ordering::Relaxed) {
             return;
         }
         if let Some(hint) = &fingerprint_hint {
+            if auto && self.stopped_peers.lock().unwrap().contains(hint) {
+                return;
+            }
             if auto && self.store().deleted.contains(hint) {
                 return;
             }
@@ -1145,12 +1223,23 @@ impl Controller {
                 } else {
                     peer_name
                 };
-                if auto && self.auto_disconnected.load(Ordering::Relaxed) {
+                if auto
+                    && (self.auto_disconnected.load(Ordering::Relaxed)
+                        || self.stopped_peers.lock().unwrap().contains(&fingerprint))
+                {
+                    session.close();
+                    return;
+                }
+                if self.connect_generation.load(Ordering::Relaxed) != connect_generation {
+                    // Stop was pressed while this dial was in flight
+                    // (possibly a long pairing wait): honour it even for
+                    // manual connects instead of resurrecting the session.
                     session.close();
                     return;
                 }
                 if !auto {
                     self.auto_disconnected.store(false, Ordering::Relaxed);
+                    self.stopped_peers.lock().unwrap().remove(&fingerprint);
                 }
                 let replaced = self.sessions.lock().unwrap().insert(
                     fingerprint.clone(),
@@ -1168,7 +1257,14 @@ impl Controller {
                     order.retain(|fp| fp != &fingerprint);
                     order.push(fingerprint.clone());
                 }
-                *self.active.lock().unwrap() = Some(fingerprint.clone());
+                // Only explicit connects (or the first-ever session)
+                // steal the active target: a background auto-connect
+                // completing mid-drag must not retarget the user's input
+                // to another computer.
+                let should_activate = !auto || self.active.lock().unwrap().is_none();
+                if should_activate {
+                    *self.active.lock().unwrap() = Some(fingerprint.clone());
+                }
                 let mut store = self.store();
                 if !store.deleted.contains(&fingerprint) {
                     store.devices.retain(|d| d.fingerprint != fingerprint);
@@ -1184,13 +1280,20 @@ impl Controller {
                     store.save(&self.data_dir);
                 }
                 self.reconnecting.store(false, Ordering::Relaxed);
-                *self.connected_name.lock().unwrap() =
-                    format!("{} · {}", name, short_fp(&fingerprint));
-                *self.phase.lock().unwrap() = "control".into();
-                *self.status.lock().unwrap() = format!(
-                    "Live · Controlling {name} · {} connected",
-                    self.connected_count()
-                );
+                if should_activate {
+                    *self.connected_name.lock().unwrap() =
+                        format!("{} · {}", name, short_fp(&fingerprint));
+                    *self.phase.lock().unwrap() = "control".into();
+                    *self.status.lock().unwrap() = format!(
+                        "Live · Controlling {name} · {} connected",
+                        self.connected_count()
+                    );
+                } else {
+                    *self.status.lock().unwrap() = format!(
+                        "Live · {name} connected in background · {} connected",
+                        self.connected_count()
+                    );
+                }
                 self.emit();
             }
             Err(error) => self.set_status(format!("Error · {error:#}")),
@@ -1198,16 +1301,39 @@ impl Controller {
     }
 
     fn stop(&self, fingerprint: String) {
-        self.auto_disconnected.store(true, Ordering::Relaxed);
-        self.retry_now.lock().unwrap().clear();
+        // Bump the connect generation first: dials still in flight
+        // close themselves on completion instead of resurrecting what
+        // the user just stopped.
+        self.connect_generation.fetch_add(1, Ordering::Relaxed);
         let targets: Vec<String> = {
             let sessions = self.sessions.lock().unwrap();
             if fingerprint.is_empty() {
                 sessions.keys().cloned().collect()
             } else {
-                vec![fingerprint]
+                vec![fingerprint.clone()]
             }
         };
+        if fingerprint.is_empty() {
+            // Stop-all: global latch + per-peer latches for every
+            // currently connected computer.
+            self.auto_disconnected.store(true, Ordering::Relaxed);
+            self.retry_now.lock().unwrap().clear();
+            let mut stopped = self.stopped_peers.lock().unwrap();
+            for target in &targets {
+                stopped.insert(target.clone());
+            }
+        } else {
+            // Single-device stop: latch only this peer (and drop its
+            // queued retry) — other computers keep auto-reconnecting.
+            self.stopped_peers
+                .lock()
+                .unwrap()
+                .insert(fingerprint.clone());
+            self.retry_now
+                .lock()
+                .unwrap()
+                .retain(|fp| fp != &fingerprint);
+        }
         let stops_active = self
             .active
             .lock()
@@ -1228,9 +1354,12 @@ impl Controller {
             self.emit();
             return;
         }
+        // Fallback follows connection order (session_order), never
+        // HashMap iteration order.
         let fallback = {
+            let order = self.session_order.lock().unwrap();
             let sessions = self.sessions.lock().unwrap();
-            sessions.keys().next().cloned()
+            order.iter().find(|fp| sessions.contains_key(*fp)).cloned()
         };
         *self.active.lock().unwrap() = fallback.clone();
         if let Some(next) = fallback {
@@ -1268,6 +1397,7 @@ impl Controller {
             .unwrap()
             .retain(|fp| fp != fingerprint);
         if !self.auto_disconnected.load(Ordering::Relaxed)
+            && !self.stopped_peers.lock().unwrap().contains(fingerprint)
             && !self.store().deleted.iter().any(|fp| fp == fingerprint)
         {
             self.retry_now.lock().unwrap().push(fingerprint.to_owned());
@@ -1277,7 +1407,12 @@ impl Controller {
             self.emit();
             return;
         }
-        let fallback = self.sessions.lock().unwrap().keys().next().cloned();
+        // Connection-order fallback (see stop()).
+        let fallback = {
+            let order = self.session_order.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap();
+            order.iter().find(|fp| sessions.contains_key(*fp)).cloned()
+        };
         *self.active.lock().unwrap() = fallback.clone();
         if let Some(next) = fallback {
             self.activate(&next);
@@ -1391,7 +1526,14 @@ fn discovery_loop(controller: Arc<Controller>) {
                 ad.fingerprint_hex.clone(),
                 remembered,
             ));
-            if remembered && !controller.is_connected(&ad.fingerprint_hex) {
+            if remembered
+                && !controller.is_connected(&ad.fingerprint_hex)
+                && !controller
+                    .stopped_peers
+                    .lock()
+                    .unwrap()
+                    .contains(&ad.fingerprint_hex)
+            {
                 let due = last_auto
                     .get(&ad.fingerprint_hex)
                     .map(|at| at.elapsed() > Duration::from_secs(20))

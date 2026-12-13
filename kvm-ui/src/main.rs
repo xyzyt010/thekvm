@@ -907,7 +907,10 @@ fn main() -> Result<()> {
                         was_failing = true;
                         ui_log(&format!("poll: unexpected daemon status: {other:?}"));
                         if poll_should_mark_offline(consecutive_failures) {
-                            set_daemon_offline(&weak, format!("Unexpected daemon status: {other:?}"));
+                            set_daemon_offline(
+                                &weak,
+                                format!("Unexpected daemon status: {other:?}"),
+                            );
                         }
                         clear_invite(&weak, &invite_state);
                         set_local_address_direct(&weak);
@@ -984,7 +987,10 @@ fn main() -> Result<()> {
                                     ));
                                 }
                                 if poll_should_mark_offline(consecutive_failures) {
-                                    set_daemon_offline(&weak, format!("Daemon not started: {message}"));
+                                    set_daemon_offline(
+                                        &weak,
+                                        format!("Daemon not started: {message}"),
+                                    );
                                 }
                             }
                         }
@@ -1066,20 +1072,53 @@ fn main() -> Result<()> {
                                         (label, address, fingerprint, android)
                                     })
                                     .collect();
-                                if !found.is_empty() {
-                                    // Log only when the nearby set changes: a line
-                                    // every 20s forever would bury the journal.
-                                    let changed = scan_peers.lock().ok().is_none_or(|slot| {
-                                        let mut old = slot.clone();
-                                        old.sort();
-                                        let mut new: Vec<String> = found
-                                            .iter()
-                                            .map(|(_, addr, _, _)| addr.clone())
-                                            .collect();
-                                        new.sort();
-                                        old != new
-                                    });
-                                    if changed {
+                                // Publish EVERY scan result, including an
+                                // empty one. The old code only stored
+                                // non-empty results, so a peer whose app was
+                                // killed stayed in Nearby devices (and in the
+                                // tap-to-connect list) forever: the empty
+                                // scans that proved it gone were discarded.
+                                // Change detection compares address AND
+                                // fingerprint, so a reinstalled peer (new
+                                // fingerprint, same IP) also counts.
+                                let changed = {
+                                    let old_addrs = scan_peers
+                                        .lock()
+                                        .map(|slot| {
+                                            let mut addrs = slot.clone();
+                                            addrs.sort();
+                                            addrs
+                                        })
+                                        .unwrap_or_default();
+                                    let mut new_addrs: Vec<String> = found
+                                        .iter()
+                                        .map(|(_, addr, _, _)| addr.clone())
+                                        .collect();
+                                    new_addrs.sort();
+                                    let old_fps = roster_discovered_slot()
+                                        .lock()
+                                        .map(|rows| {
+                                            let mut fps: Vec<String> = rows
+                                                .iter()
+                                                .map(|(_, _, fp, _)| fp.clone())
+                                                .collect();
+                                            fps.sort();
+                                            fps
+                                        })
+                                        .unwrap_or_default();
+                                    let mut new_fps: Vec<String> = found
+                                        .iter()
+                                        .map(|(_, _, fp, _)| fp.clone())
+                                        .collect();
+                                    new_fps.sort();
+                                    old_addrs != new_addrs || old_fps != new_fps
+                                };
+                                if changed {
+                                    if found.is_empty() {
+                                        ui_log(
+                                            "discovery: auto-scan found no devices; nearby list cleared",
+                                        );
+                                    } else {
                                         ui_log(&format!(
                                             "discovery: auto-scan found {} device(s): {}",
                                             found.len(),
@@ -2058,7 +2097,11 @@ fn main() -> Result<()> {
                         .cloned()
                         .collect::<Vec<_>>(),
                     state.mode.clone(),
-                    (state.horizontal_edges, state.vertical_edges, state.wrap_edges),
+                    (
+                        state.horizontal_edges,
+                        state.vertical_edges,
+                        state.wrap_edges,
+                    ),
                 ),
                 None => (Vec::new(), "bidirectional".to_owned(), (true, true, true)),
             }
@@ -2420,10 +2463,11 @@ fn main() -> Result<()> {
                     "discovery: startup scan found {} device(s)",
                     found.len()
                 ));
-                store_discovered(&weak, &discovered_for_startup, found, false);
-            } else {
-                set_discovery(&weak, "No TheKVM devices found".into(), None);
             }
+            // Always publish (even empty): keeps the slot, roster and
+            // labels consistent with this scan instead of leaving any
+            // earlier state in place.
+            store_discovered(&weak, &discovered_for_startup, found, false);
             set_discovery_scanning(&weak, false);
         });
     }
@@ -2447,14 +2491,56 @@ fn main() -> Result<()> {
                     "discovery: connecting to scanned device {address}"
                 ));
                 set_link_connecting(&weak, true);
-                start_session_flow(
-                    &weak,
-                    &pending_for_scanned,
-                    &scanned_data_dir,
-                    &scanned_session,
-                    address,
-                    None,
-                );
+                // Tap-time liveness probe: the row was live at scan time,
+                // but the peer may have died since. Probe its discovery
+                // port first (sub-second when alive); only a live answer
+                // proceeds to the dial. A dead answer refreshes the list
+                // (dropping the row) instead of a long dial timeout.
+                let weak_probe = weak.clone();
+                let pending_probe = pending_for_scanned.clone();
+                let dir_probe = scanned_data_dir.clone();
+                let session_probe = scanned_session.clone();
+                let discovered_probe = discovered_for_connect.clone();
+                std::thread::Builder::new()
+                    .name("thekvm-connect-probe".into())
+                    .spawn(move || {
+                        let alive = address
+                            .parse::<std::net::SocketAddr>()
+                            .map(|target| {
+                                runtime().block_on(kvm_protocol::discovery::probe_target(
+                                    target,
+                                    std::time::Duration::from_millis(600),
+                                ))
+                            })
+                            .unwrap_or(false);
+                        if alive {
+                            let _ = slint::invoke_from_event_loop({
+                                let weak = weak_probe.clone();
+                                let pending = pending_probe.clone();
+                                let dir = dir_probe.clone();
+                                let session = session_probe.clone();
+                                let address = address.clone();
+                                move || {
+                                    start_session_flow(
+                                        &weak, &pending, &dir, &session, address, None,
+                                    );
+                                }
+                            });
+                        } else {
+                            set_link_connecting(&weak_probe, false);
+                            ui_log(&format!(
+                                "discovery: scanned device {address} did not answer the liveness probe; refreshing nearby list"
+                            ));
+                            set_status(
+                                &weak_probe,
+                                "That computer is no longer responding — Nearby devices refreshed."
+                                    .into(),
+                            );
+                            let found = scan_lan_devices();
+                            store_discovered(&weak_probe, &discovered_probe, found, false);
+                        }
+                    })
+                    .ok();
             }
             None => set_status(
                 &weak,
@@ -3841,8 +3927,8 @@ fn save_mesh_layout_local(
     layout.wrap_edges = wrap_edges;
     let mut self_screen = None;
     for (index, entry) in entries.iter().enumerate() {
-        let is_me = !own_fingerprint.is_empty()
-            && entry.fingerprint.eq_ignore_ascii_case(&own_fingerprint);
+        let is_me =
+            !own_fingerprint.is_empty() && entry.fingerprint.eq_ignore_ascii_case(&own_fingerprint);
         layout.screens.push(kvm_core::Screen {
             id: kvm_core::ScreenId(index as u32 + 1),
             name: entry.name.clone(),
@@ -5664,24 +5750,42 @@ fn follow_link(
     // (session since ended — late UI start, slow poll, missed verify
     // blip) arms the dial-back identically. Banned epochs never arrive
     // here (daemon-filtered), so a deliberate Disconnect stays dead.
-    let inbound = status.sessions.first().cloned().or_else(|| {
-        status
-            .recent_inbound
-            .iter()
-            .find(|recent| recent.last_seen_secs_ago <= RECENT_FALLBACK_MAX_SECS)
-            .map(|recent| kvm_protocol::control::ActiveSession {
-                fingerprint_hex: recent.fingerprint_hex.clone(),
-                node_name: recent.node_name.clone(),
-                address: recent.address.clone(),
-                link_id: recent.link_id,
-                input_events: 0,
-                driving: false,
-                // The session is over, so there is no fresh input to
-                // vouch for a sticky `driving`; `None` makes the
-                // arbiter treat it as idle.
-                last_input_age_ms: None,
-            })
-    });
+    // Android controllers are inbound-only: they never listen, so they
+    // must never be arranged into the grid, adopted as the dial-back
+    // target, or stamped as the linked peer address. Desktop-kind
+    // sessions drive every action below; an Android session only keeps
+    // the link-seen stamp (and the roster's Android-live row) fresh.
+    let android_live = status
+        .sessions
+        .iter()
+        .any(|link| link.kind == kvm_core::ClientKind::Android);
+    let inbound = status
+        .sessions
+        .iter()
+        .find(|link| link.kind != kvm_core::ClientKind::Android)
+        .cloned()
+        .or_else(|| {
+            status
+                .recent_inbound
+                .iter()
+                .find(|recent| {
+                    recent.kind != kvm_core::ClientKind::Android
+                        && recent.last_seen_secs_ago <= RECENT_FALLBACK_MAX_SECS
+                })
+                .map(|recent| kvm_protocol::control::ActiveSession {
+                    fingerprint_hex: recent.fingerprint_hex.clone(),
+                    node_name: recent.node_name.clone(),
+                    address: recent.address.clone(),
+                    link_id: recent.link_id,
+                    kind: recent.kind,
+                    input_events: 0,
+                    driving: false,
+                    // The session is over, so there is no fresh input to
+                    // vouch for a sticky `driving`; `None` makes the
+                    // arbiter treat it as idle.
+                    last_input_age_ms: None,
+                })
+        });
     let inbound_id = inbound
         .as_ref()
         .map(|link| (link.fingerprint_hex.clone(), link.link_id));
@@ -5693,7 +5797,7 @@ fn follow_link(
     // The link is alive while the peer holds a session OR our child runs:
     // stamp it, so the display grace latch below can tell a breathing
     // link from a dead one.
-    if inbound.is_some() || outbound_running {
+    if inbound.is_some() || outbound_running || android_live {
         if let Ok(mut seen) = last_link_seen.lock() {
             *seen = Some(std::time::Instant::now());
         }
@@ -7079,7 +7183,15 @@ fn read_log_tail(min_level: i32) -> (String, String) {
         sources.push("systemd journal · thekvmd.service".to_string());
         text.push_str("===== systemd journal · thekvmd.service (latest 300) =====\n");
         match std::process::Command::new("journalctl")
-            .args(["-u", "thekvmd", "-n", "300", "--no-pager", "-o", "short-iso"])
+            .args([
+                "-u",
+                "thekvmd",
+                "-n",
+                "300",
+                "--no-pager",
+                "-o",
+                "short-iso",
+            ])
             .output()
         {
             Ok(output) if output.status.success() => {
@@ -7127,9 +7239,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
-                let replace = newest
-                    .as_ref()
-                    .is_none_or(|(at, _)| modified > *at);
+                let replace = newest.as_ref().is_none_or(|(at, _)| modified > *at);
                 if replace {
                     newest = Some((modified, entry.path()));
                 }
@@ -7377,6 +7487,10 @@ static USER_DAEMON: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Ch
 // slow — so the scan is guarded. Without the guard, a dead link could spawn
 // a scan every 20s forever and saturate the interface.
 static SCAN_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bumped on every `store_discovered` publish; progressive-reveal steps
+/// carry the generation they were spawned with and abort when a newer
+/// publish supersedes them (see `store_discovered`).
+static DISCOVERY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn scan_in_flight() -> bool {
     SCAN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -9274,12 +9388,20 @@ fn store_discovered(
     let fill = autofill.then(|| addrs.first().cloned()).flatten();
     set_discovery(weak, text, fill);
     // Progressive reveal: first row now, the rest 120ms apart. Small LANs
-    // (1-2 machines) finish in a blink; the animation still reads.
+    // (1-2 machines) finish in a blink; the animation still reads. Every
+    // publish bumps a generation counter and the reveal steps check it:
+    // without the guard, a slow reveal from an older scan could resurrect
+    // labels after a newer scan (e.g. an empty one proving a peer gone)
+    // had already cleared the list.
+    let generation = DISCOVERY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let labels: Vec<String> = found.into_iter().map(|(label, _, _, _)| label).collect();
     let first_labels: Vec<String> = labels.iter().take(1).cloned().collect();
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
+            if DISCOVERY_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
             if let Some(ui) = weak.upgrade() {
                 let first: Vec<SharedString> = first_labels
                     .iter()
@@ -9295,6 +9417,9 @@ fn store_discovered(
         std::thread::spawn(move || {
             for end in 2..=labels.len() {
                 std::thread::sleep(std::time::Duration::from_millis(120));
+                if DISCOVERY_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                    break;
+                }
                 let partial: Vec<SharedString> = labels[..end]
                     .iter()
                     .map(|label| SharedString::from(label.clone()))
@@ -9302,6 +9427,9 @@ fn store_discovered(
                 let done = slint::invoke_from_event_loop({
                     let weak_reveal = weak_reveal.clone();
                     move || {
+                        if DISCOVERY_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                            return;
+                        }
                         if let Some(ui) = weak_reveal.upgrade() {
                             ui.set_discovered_labels(slint::ModelRc::new(slint::VecModel::from(
                                 partial,
@@ -9668,10 +9796,22 @@ mod tests {
 
     #[test]
     fn log_ranks_classify_journal_lines() {
-        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z ERROR kvm: boom"), 3);
-        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z WARN kvm: careful"), 2);
-        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z INFO kvm: fine"), 1);
-        assert_eq!(super::log_line_rank("2026-12-12T00:00:00Z DEBUG kvm: chatty"), 0);
+        assert_eq!(
+            super::log_line_rank("2026-12-12T00:00:00Z ERROR kvm: boom"),
+            3
+        );
+        assert_eq!(
+            super::log_line_rank("2026-12-12T00:00:00Z WARN kvm: careful"),
+            2
+        );
+        assert_eq!(
+            super::log_line_rank("2026-12-12T00:00:00Z INFO kvm: fine"),
+            1
+        );
+        assert_eq!(
+            super::log_line_rank("2026-12-12T00:00:00Z DEBUG kvm: chatty"),
+            0
+        );
         // Continuation lines (no level token) stay at INFO so they are
         // not silently dropped by the Info/Warning filters.
         assert_eq!(super::log_line_rank("    at crate::foo (foo.rs:1)"), 1);

@@ -14,7 +14,17 @@
 
 #define MyAppName "TheKVM"
 #ifndef MyAppVersion
-#define MyAppVersion "0.9.94"
+; Keep in sync with [workspace.package].version in Cargo.toml; CI always
+; overrides via /DMyAppVersion=<tag>.
+#define MyAppVersion "0.9.99"
+#endif
+#ifndef MyAppArch
+; Inno architecture token: x64compatible (default) or arm64. CI passes
+; /DMyAppArch=arm64 on the windows-11-arm runner.
+#define MyAppArch "x64compatible"
+#endif
+#ifndef MyAppSuffix
+#define MyAppSuffix ""
 #endif
 #define MyAppPublisher "TheKVM project"
 #define MyAppURL "https://github.com/xyzyt010/thekvm"
@@ -32,8 +42,9 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\TheKVM
 DefaultGroupName=TheKVM
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#MyAppArch}
+ArchitecturesInstallIn64BitMode={#MyAppArch}
+LicenseFile=..\..\LICENSE
 WizardStyle=modern
 WizardImageFile=assets\wizard-image.bmp
 SetupIconFile=assets\setup.ico
@@ -41,7 +52,7 @@ UninstallDisplayIcon={app}\kvm-ui.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir=..\..\dist
-OutputBaseFilename=thekvm-{#MyAppVersion}-setup
+OutputBaseFilename=thekvm-{#MyAppVersion}-setup{#MyAppSuffix}
 CloseApplications=yes
 RestartApplications=no
 DisableWelcomePage=no
@@ -129,6 +140,15 @@ begin
   LockHint.Caption :=
     'Lets paired machines drive this keyboard and mouse on the ' +
     'Windows login and lock screens.';
+  { Dark-grey product theme (#1c1c1c family) for the custom page: the
+    modern wizard surface is dark, and default-styled controls rendered
+    as jarring light boxes on both light- and dark-mode Windows. }
+  OptionsPage.Surface.Color := $1C1C1C;
+  NameLabel.Font.Color := $FFFFFF;
+  DeviceNameEdit.Color := $262626;
+  DeviceNameEdit.Font.Color := $FFFFFF;
+  LockScreenCheck.Font.Color := $FFFFFF;
+  LockHint.Font.Color := $B9B9B9;
 end;
 
 { Stop anything that locks the binaries before Inno replaces them. }

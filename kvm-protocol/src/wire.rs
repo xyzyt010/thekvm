@@ -2,6 +2,7 @@
 
 use kvm_core::{ClientKind, InputEvent, InputPacket, InputState, Mode, WheelDelta};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME_SIZE: usize = 64 * 1024;
@@ -511,10 +512,10 @@ pub enum WireMessage {
     },
 }
 
-pub async fn write_frame<W>(writer: &mut W, message: &WireMessage) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
+/// Serialize one length-delimited frame (4-byte BE length + JSON payload).
+/// Pure: callers that need frame-atomic bounded writes serialize once and
+/// hand the bytes to `write_frame_bytes_bounded`.
+pub fn frame_bytes(message: &WireMessage) -> std::io::Result<Vec<u8>> {
     validate_message(message)?;
     let mut frame = Vec::with_capacity(128);
     frame.extend_from_slice(&[0u8; 4]);
@@ -528,8 +529,83 @@ where
         ));
     }
     frame[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(frame)
+}
+
+pub async fn write_frame<W>(writer: &mut W, message: &WireMessage) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let frame = frame_bytes(message)?;
     writer.write_all(&frame).await?;
     writer.flush().await
+}
+
+/// Bounded, frame-atomic write for the hot input path.
+///
+/// A plain `tokio::time::timeout(write_frame(..))` is NOT atomic: if the
+/// writer accepted part of a frame and then pended on flow control, the
+/// timeout drops the future with those bytes already in the stream, and
+/// the next frame is appended after a partial one — the length-prefixed
+/// stream desyncs and the episode dies (and a timed-out button press is
+/// silently lost). This bounded variant writes in single `write` slices:
+/// a slice that times out as *pending* has accepted zero bytes, so it is
+/// safely retried; progress is tracked explicitly.
+///
+/// Outcomes:
+/// - `Ok(true)` — the whole frame was accepted by the writer.
+/// - `Ok(false)` — the overall deadline expired with **zero** bytes
+///   accepted. The caller may drop or retry the frame; the stream is
+///   still aligned.
+/// - `Err(InvalidData)` — the deadline expired after a partial accept.
+///   The stream is poisoned: the caller MUST abandon it (end the
+///   episode) rather than reuse it. This never discards a begun frame
+///   silently.
+pub async fn write_frame_bounded<W>(
+    writer: &mut W,
+    message: &WireMessage,
+    overall: Duration,
+) -> std::io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = frame_bytes(message)?;
+    let deadline = Instant::now() + overall;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return if offset == 0 {
+                Ok(false)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "wire frame partially written before deadline; stream must be abandoned",
+                ))
+            };
+        }
+        let slice = remaining.min(Duration::from_millis(25));
+        match tokio::time::timeout(slice, writer.write(&bytes[offset..])).await {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write wire frame",
+                ));
+            }
+            Ok(Ok(accepted)) => {
+                offset += accepted;
+            }
+            Ok(Err(error)) => return Err(error),
+            // Pending past the slice: this poll accepted nothing, so the
+            // same slice is retried until the overall deadline.
+            Err(_) => continue,
+        }
+    }
+    // All bytes are accepted by the writer (QUIC buffers them); the flush
+    // is advisory, so one short attempt is enough and its timeout does
+    // not affect framing.
+    let _ = tokio::time::timeout(Duration::from_millis(25), writer.flush()).await;
+    Ok(true)
 }
 
 pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
@@ -837,6 +913,151 @@ mod tests {
         let actual = read_frame(&mut right).await.unwrap().unwrap();
         sender.await.unwrap();
         assert!(matches!(actual, WireMessage::Input(packet) if packet.sequence == 7));
+    }
+
+    /// Fake writer that accepts up to `accept_limit` bytes total, then
+    /// pends forever (a flow-controlled stream). Records what it took so
+    /// tests can prove exactly how many bytes reached the stream.
+    struct PendAfterWriter {
+        accepted: Vec<u8>,
+        accept_limit: usize,
+    }
+
+    impl tokio::io::AsyncWrite for PendAfterWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.accepted.len() < self.accept_limit {
+                let take = buf.len().min(self.accept_limit - self.accepted.len());
+                self.accepted.extend_from_slice(&buf[..take]);
+                std::task::Poll::Ready(Ok(take))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Fake writer that pends the first `pend_polls` write polls, then
+    /// accepts everything (a briefly stalled stream that recovers).
+    struct PendTimesWriter {
+        accepted: Vec<u8>,
+        pend_polls: usize,
+    }
+
+    impl tokio::io::AsyncWrite for PendTimesWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.pend_polls > 0 {
+                self.pend_polls -= 1;
+                std::task::Poll::Pending
+            } else {
+                self.accepted.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn sample_input_packet() -> WireMessage {
+        WireMessage::Input(InputPacket {
+            sequence: 41,
+            event: InputEvent::Key(KeyEvent {
+                usage: 0x04,
+                pressed: true,
+                repeat: false,
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn bounded_write_reports_unsent_when_nothing_was_accepted() {
+        // Deadline expires with zero bytes accepted: Ok(false) — the
+        // caller may drop/retry and the stream stays aligned.
+        let mut writer = PendAfterWriter {
+            accepted: Vec::new(),
+            accept_limit: 0,
+        };
+        let sent = write_frame_bounded(
+            &mut writer,
+            &sample_input_packet(),
+            std::time::Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert!(writer.accepted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_write_errors_on_partial_frame_instead_of_desyncing() {
+        // Deadline expires after a partial accept: a plain timeout here
+        // would silently desync the stream. The bounded writer must
+        // surface an error so the caller abandons the stream.
+        let mut writer = PendAfterWriter {
+            accepted: Vec::new(),
+            accept_limit: 3,
+        };
+        let result = write_frame_bounded(
+            &mut writer,
+            &sample_input_packet(),
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        let error = result.expect_err("partial frame must error, not silently drop");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(writer.accepted.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn bounded_write_retries_pending_slices_until_the_frame_lands() {
+        // A briefly-stalled writer: pending slices accept nothing and
+        // are retried; the frame that eventually lands is intact and
+        // parses back to the original message.
+        let message = sample_input_packet();
+        let mut writer = PendTimesWriter {
+            accepted: Vec::new(),
+            pend_polls: 3,
+        };
+        let sent = write_frame_bounded(&mut writer, &message, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(sent);
+        assert_eq!(writer.accepted, frame_bytes(&message).unwrap());
+        let mut cursor = std::io::Cursor::new(writer.accepted);
+        let decoded = read_frame(&mut cursor).await.unwrap().unwrap();
+        assert!(matches!(decoded, WireMessage::Input(packet) if packet.sequence == 41));
     }
 
     #[tokio::test]

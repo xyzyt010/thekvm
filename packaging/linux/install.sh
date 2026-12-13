@@ -90,6 +90,14 @@ if [ -z "${SKIP_DEPENDENCIES:-}" ] && [ -x "$RELEASE_DIR/kvm-ui" ]; then
     elif command -v apk >/dev/null 2>&1; then
         echo "installing UI dependencies with apk..."
         apk add fontconfig libappindicator
+    elif command -v emerge >/dev/null 2>&1; then
+        echo "installing UI dependencies with emerge (Gentoo)..."
+        emerge --noreplace fontconfig libappindicator \
+            || echo "warning: emerge could not install every UI dependency; install fontconfig and the tray-indicator library manually" >&2
+    elif command -v xbps-install >/dev/null 2>&1; then
+        echo "installing UI dependencies with xbps (Void)..."
+        xbps-install -y fontconfig libappindicator \
+            || echo "warning: xbps could not install every UI dependency; install fontconfig and the tray-indicator library manually" >&2
     else
         echo "warning: no supported package manager found; install the 'fontconfig' and tray-indicator system packages manually or the UI cannot start" >&2
     fi
@@ -114,19 +122,30 @@ install -m 0755 "$RELEASE_DIR/kvm-daemon" "$PREFIX/bin/kvm-daemon"
 if [ -x "$RELEASE_DIR/kvm-ui" ]; then
     install -m 0755 "$RELEASE_DIR/kvm-ui" "$PREFIX/bin/kvm-ui"
     install -d -m 0755 /usr/share/applications /etc/xdg/autostart
-    cat > /usr/share/applications/thekvm-ui.desktop <<'DESKTOP_EOF'
+    if [ -f "$SCRIPT_DIR/thekvm-ui.desktop" ]; then
+        install -D -m 0644 "$SCRIPT_DIR/thekvm-ui.desktop" \
+            /usr/share/applications/thekvm-ui.desktop
+    else
+        cat > /usr/share/applications/thekvm-ui.desktop <<'DESKTOP_EOF'
 [Desktop Entry]
 Type=Application
 Name=TheKVM
 GenericName=Cross-OS keyboard/mouse sharing
 Comment=Pair and control nearby machines with one keyboard and mouse
 Exec=/usr/bin/kvm-ui
-Icon=preferences-desktop-peripherals
+Icon=thekvm
 Terminal=false
 Categories=Network;Utility;
 Keywords=kvm;keyboard;mouse;synergy;deskflow;
 DESKTOP_EOF
+    fi
     cp /usr/share/applications/thekvm-ui.desktop /etc/xdg/autostart/thekvm-ui.desktop
+    # Product icon (hicolor 256). Optional: tarballs that omit the icon
+    # keep the old stock-icon fallback behaviour.
+    if [ -f "$SCRIPT_DIR/thekvm.png" ]; then
+        install -D -m 0644 "$SCRIPT_DIR/thekvm.png" \
+            /usr/share/icons/hicolor/256x256/apps/thekvm.png
+    fi
 fi
 
 if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
@@ -201,8 +220,12 @@ if [ -f "$SCRIPT_DIR/thekvm.conf" ]; then
 fi
 install -D -m 0644 "$SCRIPT_DIR/thekvmd.service" \
     /etc/systemd/system/thekvmd.service
-install -D -m 0644 "$SCRIPT_DIR/thekvm-agent.service" \
-    /etc/systemd/system/thekvm-agent.service
+# Optional like the user unit below: a --binary-dir tree that lacks the
+# system agent unit must not abort the whole install under set -eu.
+if [ -f "$SCRIPT_DIR/thekvm-agent.service" ]; then
+    install -D -m 0644 "$SCRIPT_DIR/thekvm-agent.service" \
+        /etc/systemd/system/thekvm-agent.service
+fi
 if [ -f "$SCRIPT_DIR/thekvm-agent-user.service" ]; then
     install -D -m 0644 "$SCRIPT_DIR/thekvm-agent-user.service" \
         /usr/lib/systemd/user/thekvm-agent-user.service
@@ -217,19 +240,29 @@ if [ ! -e /dev/uinput ]; then
     echo "Linux uinput did not create /dev/uinput; refusing incomplete receiver installation" >&2
     exit 1
 fi
-systemctl daemon-reload
-if systemctl is-active --quiet thekvmd.service 2>/dev/null; then
-    # Upgrade: the running daemon still executes the replaced binary.
-    systemctl restart thekvmd.service
+# systemd is the supported init for the receiver service. On systems
+# where systemd is absent or not PID 1 (containers, WSL, OpenRC-first
+# distros) the files are still installed; only the enable/start step is
+# skipped with a clear warning instead of aborting the whole install.
+SERVICE_STATE="not enabled (systemd unavailable — enable thekvmd.service manually)"
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if systemctl is-active --quiet thekvmd.service 2>/dev/null; then
+        # Upgrade: the running daemon still executes the replaced binary.
+        systemctl restart thekvmd.service
+    else
+        systemctl enable --now thekvmd.service
+    fi
+    SERVICE_STATE="thekvmd.service (enabled and running)"
 else
-    systemctl enable --now thekvmd.service
+    echo "warning: systemd is not running on this system; thekvmd.service was installed but not enabled" >&2
 fi
 
 cat <<EOF
 TheKVM receiver installed.
   binary:  $PREFIX/bin/kvm-daemon
   state:   $DATA_DIR
-  service: thekvmd.service (enabled and running)
+  service: $SERVICE_STATE
 
 The desktop user must be in the '$SERVICE_GROUP' group to use the UI/control
 socket, and in 'input' to drive other computers with the Connect button.

@@ -40,9 +40,8 @@ impl MonitorInfo {
 /// enumeration is unavailable on this platform/session.
 pub fn enumerate_displays() -> Vec<MonitorInfo> {
     let mut displays = enumerate_displays_inner();
-    displays.sort_by(|a, b| {
-        (a.origin_y, a.origin_x, &a.key).cmp(&(b.origin_y, b.origin_x, &b.key))
-    });
+    displays
+        .sort_by(|a, b| (a.origin_y, a.origin_x, &a.key).cmp(&(b.origin_y, b.origin_x, &b.key)));
     displays
 }
 
@@ -115,12 +114,7 @@ fn enumerate_displays_inner() -> Vec<MonitorInfo> {
                 &mut dpi_y as *mut u32,
             )
         };
-        let scale = if dpi_x > 0 {
-            dpi_x as f32 / 96.0
-        } else {
-            1.0
-        }
-        .max(0.25);
+        let scale = if dpi_x > 0 { dpi_x as f32 / 96.0 } else { 1.0 }.max(0.25);
         let key: String = info
             .szDevice
             .iter()

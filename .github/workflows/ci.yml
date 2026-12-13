@@ -73,3 +73,51 @@ jobs:
         run: cargo check -p kvm-platform --tests --target aarch64-unknown-linux-musl
       - name: Check FreeBSD platform backend
         run: cargo check -p kvm-platform --tests --target x86_64-unknown-freebsd
+
+  linux-arm64:
+    name: Linux ARM64 native check
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install native capture/UI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libdbus-1-dev libfontconfig1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libinput-dev libwayland-dev libx11-xcb-dev libxdo-dev \
+            libxi-dev libxkbcommon-dev libxtst-dev pkg-config
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # Native ARM64 runner: a full workspace check (not just the
+      # platform crate) so arch-specific link/codegen breakage in the
+      # daemon or UI is caught on every push, not at release time.
+      - name: Check workspace on ARM64
+        run: cargo check --workspace --all-targets
+      - name: Test pure crates on ARM64
+        run: cargo test -p kvm-core -p kvm-protocol
+
+  windows-arm64:
+    name: Windows ARM64 platform check
+    runs-on: windows-11-arm
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install LLVM (ring needs clang-cl for aarch64 MSVC)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+          }
+          $LlvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $LlvmBin) {
+            "$LlvmBin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Check platform backend on ARM64
+        run: cargo check -p kvm-platform --tests

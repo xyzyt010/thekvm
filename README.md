@@ -1,13 +1,84 @@
+<p align="center">
+  <img src="packaging/windows/assets/logo.png" width="112" alt="TheKVM logo">
+</p>
+
 # TheKVM
 
-Cross-OS software KVM (keyboard/mouse sharing) over QUIC. Phase 1: Windows,
-desktop Linux (Ubuntu/Debian, Fedora/RHEL, Arch), and an initial FreeBSD
-evdev/uinput backend, with x86_64 and ARM64 targets where toolchains are
-available.
+[![CI](https://github.com/xyzyt010/thekvm/actions/workflows/ci.yml/badge.svg)](https://github.com/xyzyt010/thekvm/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/xyzyt010/thekvm)](https://github.com/xyzyt010/thekvm/releases/latest)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-Ready-to-run first-iteration builds for Windows x86_64 and Linux x86_64
-(Ubuntu-family, including Linux Mint) live in [`dist/`](dist/) with a
-5-minute Mint ↔ Windows pairing guide in [`dist/README.md`](dist/README.md).
+**One keyboard and mouse for all your computers.** Slide the cursor off
+the edge of one screen and it continues on the next — Windows ↔ Linux,
+Linux ↔ Linux, Windows ↔ Windows, in a line or a 2-D grid of 3, 4, or
+more machines, at login screens too. Authenticated QUIC transport,
+fingerprint-pinned pairing with a six-digit comparison code, clipboard
+sync, and a native-feel input path (strict edge entry/exit, smooth
+trackpad scrolling, exact keystrokes) on every supported OS.
+
+| Windows | Linux Mint |
+|---|---|
+| ![TheKVM on Windows](docs/assets/windows-main.png) | ![TheKVM on Linux Mint](docs/assets/linux-mint-main.png) |
+
+## Install — 60 seconds
+
+### Windows 10/11 (x86_64 or ARM64)
+
+Download **`thekvm-<version>-setup.exe`** (or `…-setup-arm64.exe` on
+ARM64) from the [latest release](https://github.com/xyzyt010/thekvm/releases/latest)
+and run it — dark-grey modern wizard, device-name + lock-screen options,
+service + firewall handled for you.
+
+Or paste one line in PowerShell (it downloads the right build for your
+architecture, verifies the SHA-256 checksum, and runs setup):
+
+```powershell
+irm https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/windows/install-one-liner.ps1 | iex
+```
+
+### Linux — one paste, every major distro
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash
+```
+
+That single command detects your architecture (x86_64 / ARM64) and your
+package manager: Debian/Ubuntu/Mint get the matching `.deb`; Fedora,
+Arch, openSUSE, Gentoo, Void and Alpine get the portable tarball whose
+installer resolves dependencies with dnf/pacman/zypper/apk/emerge/xbps.
+Downloads are verified against the release `SHA256SUMS.txt`. Native
+source packages also live in this repo: [`thekvm.spec`](thekvm.spec)
+(Fedora/RHEL/openSUSE) and [`PKGBUILD`](PKGBUILD) (Arch/AUR).
+
+### Android
+
+Download **`TheKVM-Android-Material3.apk`** from the
+[latest release](https://github.com/xyzyt010/thekvm/releases/latest)
+and sideload it (allow installs from your browser/files app once).
+
+### First pairing (all platforms)
+
+1. Log out and back in once on Linux (so the `thekvm`/`input` groups apply).
+2. Launch TheKVM on both machines; the peer appears under **Nearby devices**
+   only while it is actually running and answering.
+3. Pick it, press **Connect**, and compare the **six-digit code** on both
+   screens — approve only if they match.
+
+## Support matrix
+
+| Platform | Architectures | Install path |
+|---|---|---|
+| Windows 10/11 | x86_64, ARM64 | `setup.exe` wizard (dark-grey) or one-paste PowerShell |
+| Debian / Ubuntu / Mint | x86_64, ARM64 | `.deb` via the one-paste installer |
+| Fedora / RHEL / openSUSE | x86_64, ARM64 | one-paste tarball installer, or `thekvm.spec` |
+| Arch Linux | x86_64, ARM64 | one-paste tarball installer, or `PKGBUILD` |
+| Gentoo / Void / Alpine (systemd) | x86_64, ARM64 | one-paste tarball installer (emerge/xbps/apk deps) |
+| FreeBSD | x86_64 | source + rc.d template in `packaging/freebsd` (experimental) |
+| Android | arm64-v8a, x86_64 | sideload APK from releases |
+
+Full user guide (pairing, layouts, lock screens, troubleshooting) is in
+[`dist/README.md`](dist/README.md); design notes and test records are in
+[`docs/`](docs/).
 
 ## Current lock-screen verdict
 

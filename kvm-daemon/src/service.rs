@@ -9,8 +9,8 @@ use kvm_platform::inject::Injector;
 use kvm_protocol::pairing::{Identity, PeerBook};
 use kvm_protocol::transport;
 use kvm_protocol::wire::{
-    decode_input_datagram, read_frame, write_frame, DatagramInput, Hello, MeshConfig,
-    ScreenGeometry, WireMessage,
+    decode_input_datagram, read_frame, write_frame, write_frame_bounded, DatagramInput, Hello,
+    MeshConfig, MeshScreen, ScreenGeometry, WireMessage,
 };
 use kvm_protocol::DEFAULT_PORT;
 use std::collections::BTreeSet;
@@ -43,6 +43,9 @@ pub(crate) struct InboundLink {
     pub address: String,
     /// Administrative epoch from the dialer's Hello (None for older peers).
     pub link_id: Option<u64>,
+    /// Peer device kind from its Hello: Android peers are display-only
+    /// inbound sessions (never dialed back, never arranged).
+    pub kind: kvm_core::ClientKind,
     /// Input events (motion/keys/buttons/wheel, stream plus datagram)
     /// received from this peer on this session, bumped by the serve
     /// loop. Shared (not a plain u64) so the drive loop's yield probe
@@ -225,6 +228,37 @@ fn udp_motion_sinks() -> &'static std::sync::Mutex<HashMap<String, UdpMotionSink
 /// loss-tolerant, so a full queue drops the delta rather than stalling
 /// the input loop). The guard unregisters on drop, so a dead episode can
 /// never keep swallowing its peer's motion.
+/// Per-fingerprint sink generation, bumped on every new episode
+/// registration. The UDP listener clears that peer's sequence state
+/// when the generation changes: a restarted sender child reuses the
+/// same derived key (fingerprints + epoch) but restarts its sequence
+/// near zero, and without the reset every packet reads as stale
+/// forever — a permanent motion black hole with decrypts succeeding.
+/// Bump requires an authenticated episode, so replay protection for
+/// the live episode is unchanged.
+static UDP_SINK_GENERATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
+
+fn udp_sink_generations() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    UDP_SINK_GENERATIONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn udp_sink_generation(fingerprint_hex: &str) -> u64 {
+    udp_sink_generations()
+        .lock()
+        .ok()
+        .and_then(|gens| gens.get(fingerprint_hex).copied())
+        .unwrap_or(0)
+}
+
+fn bump_udp_sink_generation(fingerprint_hex: &str) {
+    if let Ok(mut gens) = udp_sink_generations().lock() {
+        let entry = gens.entry(fingerprint_hex.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+}
+
 fn register_udp_motion_sink(
     fingerprint_hex: &str,
 ) -> (
@@ -235,6 +269,7 @@ fn register_udp_motion_sink(
     if let Ok(mut sinks) = udp_motion_sinks().lock() {
         sinks.insert(fingerprint_hex.to_owned(), sender.clone());
     }
+    bump_udp_sink_generation(fingerprint_hex);
     (
         UdpMotionSinkGuard {
             fingerprint_hex: fingerprint_hex.to_owned(),
@@ -280,8 +315,7 @@ fn forward_udp_motion(fingerprint_hex: &str, frame: UdpMotionFrame) -> bool {
 /// the virtual cursor before/after, so a phantom jump (or a return fired by
 /// the crossing's own tail) is read from exact numbers instead of inferred
 /// from the return line alone. Zero cost outside the window.
-static MOTION_TRACE_BUDGET: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static MOTION_TRACE_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn arm_motion_trace() {
     MOTION_TRACE_BUDGET.store(60, std::sync::atomic::Ordering::Relaxed);
@@ -350,27 +384,15 @@ impl UdpMotionCensus {
     }
 }
 
-/// Outbound UDP motion sender for this `connect` child (one link per
-/// process). Set after the QUIC verify when both sides negotiate
-/// `udp_motion`; episode drivers read it for MouseMove fast-path sends
-/// with automatic fallback to the episode stream.
+/// Outbound UDP motion sender for ONE episode (one peer, one link
+/// epoch). Stored inside `TopologySession` and armed at episode open —
+/// never process-global: a global slot armed for peer C silently
+/// black-holed peer B's motion (encrypted for C, sent to C) when B's
+/// parked session resumed in a chain.
 struct UdpMotionSender {
     socket: std::sync::Arc<tokio::net::UdpSocket>,
     peer_addr: std::net::SocketAddr,
     key: [u8; 32],
-}
-
-static UDP_SENDER: std::sync::OnceLock<std::sync::Mutex<Option<UdpMotionSender>>> =
-    std::sync::OnceLock::new();
-
-fn udp_sender_slot() -> &'static std::sync::Mutex<Option<UdpMotionSender>> {
-    UDP_SENDER.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn set_udp_sender(sender: Option<UdpMotionSender>) {
-    if let Ok(mut slot) = udp_sender_slot().lock() {
-        *slot = sender;
-    }
 }
 
 /// Resolve the peer's UDP motion address (same host, `udp_port`) and bind
@@ -388,18 +410,16 @@ async fn setup_udp_sender(address: &str, key: [u8; 32]) -> Option<UdpMotionSende
     })
 }
 
-/// Send one coalesced motion delta over UDP. Returns true when the packet
-/// left on the fast path; false means the caller must use the episode
-/// stream instead (no sender, send error).
-fn send_motion_udp(seq: u64, dx: i32, dy: i32) -> bool {
-    let packet = udp_sender_slot().lock().ok().and_then(|slot| {
-        slot.as_ref().map(|sender| {
-            (
-                sender.socket.clone(),
-                sender.peer_addr,
-                kvm_protocol::udp::encode_motion_packet(&sender.key, seq, dx, dy),
-            )
-        })
+/// Send one coalesced motion delta over UDP on THIS session's sender.
+/// Returns true when the packet left on the fast path; false means the
+/// caller must use the episode stream instead (no sender, send error).
+fn send_motion_udp(sender: Option<&UdpMotionSender>, seq: u64, dx: i32, dy: i32) -> bool {
+    let packet = sender.map(|sender| {
+        (
+            sender.socket.clone(),
+            sender.peer_addr,
+            kvm_protocol::udp::encode_motion_packet(&sender.key, seq, dx, dy),
+        )
     });
     let Some((socket, peer_addr, packet)) = packet else {
         return false;
@@ -410,27 +430,30 @@ fn send_motion_udp(seq: u64, dx: i32, dy: i32) -> bool {
     socket.try_send_to(&packet, peer_addr).is_ok()
 }
 
-/// Arm the process-global UDP motion sender for this peer and link epoch.
-/// Every episode open (fresh topology open, pre-warm, fixed-peer link)
-/// calls this after the Hello negotiates `udp_motion`: without it the
-/// sender slot stays empty and ALL motion silently falls back to the QUIC
-/// stream — the lag. Re-arming per episode is required, not once per
-/// link: the key derives from the link epoch, so a re-linked peer needs
-/// a fresh sender or its packets die on a stale key.
+/// Build this episode's UDP motion sender for the peer and link epoch.
+/// Called at every episode open (fresh topology open, pre-warm) after
+/// the Hello negotiates `udp_motion`; without it ALL motion silently
+/// falls back to the QUIC stream — the lag. The sender is stored in the
+/// session (never a process-global slot), so a parked session resumed
+/// later still sends to its own peer with its own epoch key. Returns
+/// None when the socket cannot be set up (motion stays on QUIC).
 async fn arm_udp_motion_sender(
     local_fingerprint: &str,
     peer_fingerprint: &str,
     epoch: u64,
     remote: std::net::SocketAddr,
-) {
+) -> Option<UdpMotionSender> {
     let key = kvm_protocol::udp::derive_udp_key(local_fingerprint, peer_fingerprint, epoch);
     let address = remote.to_string();
     match setup_udp_sender(&address, key).await {
         Some(sender) => {
-            set_udp_sender(Some(sender));
             tracing::info!(%address, epoch, key = %udp_key_prefix(&key), "udp motion fast path armed");
+            Some(sender)
         }
-        None => tracing::warn!(%address, "udp motion sender unavailable; motion stays on QUIC"),
+        None => {
+            tracing::warn!(%address, "udp motion sender unavailable; motion stays on QUIC");
+            None
+        }
     }
 }
 
@@ -450,6 +473,7 @@ pub(crate) fn register_inbound_link(
     fingerprint_hex: &str,
     node_name: &str,
     address: &str,
+    kind: kvm_core::ClientKind,
     link_id: Option<u64>,
 ) -> (
     u64,
@@ -470,7 +494,7 @@ pub(crate) fn register_inbound_link(
     let last_input = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(NO_INPUT_YET));
     // Stamp last-seen BEFORE inserting: even a replaced stale entry
     // counts as proof this peer linked (the dial-back trigger).
-    note_inbound_seen(fingerprint_hex, node_name, address, link_id);
+    note_inbound_seen(fingerprint_hex, node_name, address, kind, link_id);
     if let Ok(mut links) = inbound_link_registry().lock() {
         links.insert(
             fingerprint_hex.to_owned(),
@@ -481,6 +505,7 @@ pub(crate) fn register_inbound_link(
                     node_name: node_name.to_owned(),
                     address: address.to_owned(),
                     link_id,
+                    kind,
                     input_events: input_events.clone(),
                     driving: driving.clone(),
                     last_input: last_input.clone(),
@@ -578,7 +603,11 @@ pub(crate) fn drop_inbound_link(fingerprint_hex: &str) -> bool {
 pub(crate) fn list_inbound_links() -> Vec<kvm_protocol::control::ActiveSession> {
     if let Ok(links) = inbound_link_registry().lock() {
         let now = now_millis();
-        links
+        // Sorted by fingerprint: consumers (UI dial-back) pick sessions
+        // positionally, and HashMap iteration order flips as entries
+        // insert/remove — with two inbound peers the "first" session
+        // must be deterministic across polls, not re-rolled per call.
+        let mut sessions: Vec<kvm_protocol::control::ActiveSession> = links
             .values()
             .map(|(link, _)| {
                 let last_input = link.last_input.load(std::sync::atomic::Ordering::Relaxed);
@@ -587,6 +616,7 @@ pub(crate) fn list_inbound_links() -> Vec<kvm_protocol::control::ActiveSession> 
                     node_name: link.node_name.clone(),
                     address: link.address.clone(),
                     link_id: link.link_id,
+                    kind: link.kind,
                     input_events: link.input_events.load(std::sync::atomic::Ordering::Relaxed),
                     driving: link.driving.load(std::sync::atomic::Ordering::Relaxed),
                     // Age, not stamp: the consumer may live in another
@@ -595,7 +625,9 @@ pub(crate) fn list_inbound_links() -> Vec<kvm_protocol::control::ActiveSession> 
                         .then(|| now.saturating_sub(last_input)),
                 }
             })
-            .collect()
+            .collect();
+        sessions.sort_by(|a, b| a.fingerprint_hex.cmp(&b.fingerprint_hex));
+        sessions
     } else {
         Vec::new()
     }
@@ -745,6 +777,7 @@ struct RecentInboundRecord {
     node_name: String,
     address: String,
     link_id: Option<u64>,
+    kind: kvm_core::ClientKind,
     last_seen: std::time::Instant,
 }
 
@@ -760,7 +793,13 @@ fn last_inbound_map() -> &'static std::sync::Mutex<HashMap<String, RecentInbound
 /// link is never resurrected unprompted.
 const RECENT_INBOUND_MAX_SECS: u64 = 15 * 60;
 
-fn note_inbound_seen(fingerprint_hex: &str, node_name: &str, address: &str, link_id: Option<u64>) {
+fn note_inbound_seen(
+    fingerprint_hex: &str,
+    node_name: &str,
+    address: &str,
+    kind: kvm_core::ClientKind,
+    link_id: Option<u64>,
+) {
     if let Ok(mut seen) = last_inbound_map().lock() {
         // Bounded: one entry per peer, and dead entries older than the
         // window are reaped on write (plus filtered on read).
@@ -774,6 +813,7 @@ fn note_inbound_seen(fingerprint_hex: &str, node_name: &str, address: &str, link
                 node_name: node_name.to_owned(),
                 address: address.to_owned(),
                 link_id,
+                kind,
                 last_seen: std::time::Instant::now(),
             },
         );
@@ -802,6 +842,7 @@ fn recent_inbound_view(
             node_name: record.node_name.clone(),
             address: record.address.clone(),
             link_id: record.link_id,
+            kind: record.kind,
             last_seen_secs_ago: record.age_secs,
         });
     }
@@ -815,6 +856,7 @@ struct RecentInboundRecordView {
     node_name: String,
     address: String,
     link_id: Option<u64>,
+    kind: kvm_core::ClientKind,
     age_secs: u64,
 }
 
@@ -832,6 +874,7 @@ pub(crate) fn recent_inbound_links() -> Vec<kvm_protocol::control::RecentInbound
                             node_name: record.node_name.clone(),
                             address: record.address.clone(),
                             link_id: record.link_id,
+                            kind: record.kind,
                             age_secs: record.last_seen.elapsed().as_secs(),
                         },
                     )
@@ -1721,12 +1764,14 @@ pub(crate) fn interactive_session_active() -> bool {
     use std::os::unix::fs::PermissionsExt;
     // 1. systemd-logind: any active x11/wayland/tty session means a human is
     //    logged in (the greeter counts as nobody logged in).
+    let mut logind_answered = false;
     if let Ok(output) = std::process::Command::new("loginctl")
         .args(["list-sessions", "--no-legend"])
         .stderr(std::process::Stdio::null())
         .output()
     {
         if output.status.success() {
+            logind_answered = true;
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let Some(session_id) = line.split_whitespace().next() else {
@@ -1785,19 +1830,72 @@ pub(crate) fn interactive_session_active() -> bool {
             }
         }
     }
-    // 2. Fallback for hosts without logind: a live user D-Bus session socket
-    //    only exists for a logged-in user.
-    if let Ok(entries) = std::fs::read_dir("/run/user") {
-        for entry in entries.flatten() {
-            let bus = entry.path().join("bus");
-            if let Ok(metadata) = std::fs::metadata(&bus) {
-                if metadata.permissions().mode() & 0o600 != 0 {
-                    return true;
+    // 2. Fallback for hosts without logind ONLY (logind answered above
+    //    and found no human: trust it — a greeter's own runtime dir has
+    //    a bus socket too, and classifying it as a logged-in human
+    //    dead-ends pre-login control on GDM/SDDM Wayland greeters).
+    //    Even here, only uid>=1000 non-greeter accounts count.
+    if !logind_answered {
+        if let Ok(entries) = std::fs::read_dir("/run/user") {
+            let usernames = linux_uid_usernames();
+            for entry in entries.flatten() {
+                let Some(uid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if !run_user_dir_counts_as_human(uid, usernames.get(&uid).map(|s| s.as_str())) {
+                    continue;
+                }
+                let bus = entry.path().join("bus");
+                if let Ok(metadata) = std::fs::metadata(&bus) {
+                    if metadata.permissions().mode() & 0o600 != 0 {
+                        return true;
+                    }
                 }
             }
         }
     }
     false
+}
+
+/// Pure classifier for the `/run/user/<uid>` fallback in
+/// [`interactive_session_active`]: human login accounts are uid>=1000
+/// and not greeter/system names. (Greeter service accounts — gdm,
+/// sddm, lightdm, `_`-prefixed — hold runtime dirs with D-Bus sockets
+/// at the login screen and must never count as a logged-in human.)
+#[cfg(target_os = "linux")]
+fn run_user_dir_counts_as_human(uid: u32, username: Option<&str>) -> bool {
+    if uid < 1000 {
+        return false;
+    }
+    match username {
+        Some(name) => {
+            !(name.starts_with('_')
+                || matches!(name, "lightdm" | "gdm" | "sddm" | "greeter" | "nobody"))
+        }
+        None => true,
+    }
+}
+
+/// uid -> username from /etc/passwd (for the classifier above).
+#[cfg(target_os = "linux")]
+fn linux_uid_usernames() -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let (Some(name), Some(uid)) = (fields.next(), fields.nth(1)) else {
+                continue;
+            };
+            if let Ok(uid) = uid.parse::<u32>() {
+                map.insert(uid, name.to_owned());
+            }
+        }
+    }
+    map
 }
 
 /// True when the console is showing a lock screen (Windows) or a locked
@@ -3204,6 +3302,23 @@ async fn heal_peer_address(
     None
 }
 
+/// Exponential reconnect backoff for the fixed-peer `connect` loop:
+/// 1s, 2s, 4s, 8s, 16s, then capped at 30s, with deterministic ±20%
+/// jitter (derived from the attempt count) so a mesh of supervised
+/// children does not retry in lockstep against a recovering peer.
+/// Reset to zero attempts on every successful dial (the loop owns
+/// that). Pure for tests. The old fixed 1s loop plus a full
+/// heal (status probes + discovery sweep + DNS) per retry burned
+/// CPU and LAN traffic forever against a dead peer.
+fn reconnect_backoff(attempts: u64) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5) as u32;
+    let base_ms = (1000u64 << shift).min(30_000);
+    // 0..=4 mapped to -20%..=+20% in 10% steps.
+    let jitter_steps = attempts.wrapping_mul(37) % 5;
+    let factor = 80 + jitter_steps * 10;
+    Duration::from_millis(base_ms * factor / 100)
+}
+
 pub async fn connect(
     address: Option<&str>,
     link_id: Option<u64>,
@@ -3303,22 +3418,11 @@ pub async fn connect(
                     link_id,
                 };
                 spawn_link_lease(peer_fp.clone(), address.clone(), link_id);
-                if capabilities.udp_motion {
-                    if let Some(epoch) = link_id {
-                        let key = kvm_protocol::udp::derive_udp_key(
-                            &identity.fingerprint_hex(),
-                            &peer_fp,
-                            epoch,
-                        );
-                        match setup_udp_sender(&address, key).await {
-                            Some(sender) => {
-                                set_udp_sender(Some(sender));
-                                tracing::info!("udp motion fast path armed");
-                            }
-                            None => tracing::info!("udp motion unavailable; motion stays on QUIC"),
-                        }
-                    }
-                }
+                // No process-global UDP sender is armed here: topology
+                // episodes build their own per-session sender at open
+                // (see arm_udp_motion_sender / spawn_episode_driver),
+                // which is what makes parked-session resumes in a mesh
+                // send to the right peer with the right epoch key.
                 tracing::info!(
                     peer = %address,
                     elapsed_ms = dial_started.elapsed().as_millis() as u64,
@@ -3362,7 +3466,6 @@ pub async fn connect(
                     result = connect_topology(Some(link), identity) => EitherOutcome::Topology(result),
                     ended = peer_ended => EitherOutcome::PeerEnded(ended),
                 };
-                set_udp_sender(None);
                 enum EitherOutcome {
                     Topology(Result<()>),
                     PeerEnded(Option<Option<u64>>),
@@ -3431,7 +3534,7 @@ pub async fn connect(
                 }
                 retry_attempts += 1;
                 if retry_attempts == 1 || retry_attempts.is_multiple_of(30) {
-                    tracing::warn!(%error, peer = %address, attempt = retry_attempts, "peer unavailable; retrying every second");
+                    tracing::warn!(%error, peer = %address, attempt = retry_attempts, backoff_secs = reconnect_backoff(retry_attempts).as_secs(), "peer unavailable; backing off before retry");
                 }
                 eprintln!("THEKVM_STATUS waiting {error:#}");
                 // Heal changed local IP via discovery / history-based name + pinned key.
@@ -3449,10 +3552,9 @@ pub async fn connect(
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            _ = tokio::time::sleep(reconnect_backoff(retry_attempts)) => {},
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("THEKVM_STATUS ended interrupted");
-                set_udp_sender(None);
                 return Ok(());
             }
         }
@@ -3768,14 +3870,16 @@ async fn run_windows_service_capture_stream(
                 // Bounded (freeze-proofing): an unbounded Ping pends
                 // forever on a half-dead association and stalls this
                 // whole loop behind it.
-                if let Err(error) = tokio::time::timeout(
+                match write_frame_bounded(
+                    &mut send,
+                    &WireMessage::Ping { nonce: sequence },
                     Duration::from_secs(2),
-                    write_frame(&mut send, &WireMessage::Ping { nonce: sequence }),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("keep-alive ping stalled"))?
                 {
-                    break Err(error.into());
+                    Ok(true) => {}
+                    Ok(false) => break Err(anyhow::anyhow!("keep-alive ping stalled")),
+                    Err(error) => break Err(error.into()),
                 }
             }
             _ = session_check.tick() => {
@@ -5057,6 +5161,103 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                 ) {
                     continue;
                 }
+                // Ordering barrier (sender side): motion/wheel still
+                // queued on the motion channel predates this priority
+                // event (event_id order), but the biased select would
+                // handle the click first — it would take the lower
+                // sequence and land at the pre-motion cursor position.
+                // Drain and handle the queued motion first (folded like
+                // the motion arm), so sequence allocation order matches
+                // physical order across lanes; the receiver barrier
+                // (stream_barrier_seq) then only has to catch network
+                // reordering.
+                {
+                    let mut drained: Vec<CapturedEvent> = Vec::new();
+                    if let Some(pending) = motion_pending.take() {
+                        drained.push(pending);
+                    }
+                    while let Ok(next) = motion_rx.try_recv() {
+                        drained.push(next);
+                    }
+                    let mut folded: Vec<CapturedEvent> =
+                        Vec::with_capacity(drained.len());
+                    for drained_event in drained {
+                        match (folded.last_mut(), &drained_event.event) {
+                            (
+                                Some(last),
+                                InputEvent::MouseMove { dx, dy },
+                            ) if matches!(last.event, InputEvent::MouseMove { .. }) => {
+                                if let InputEvent::MouseMove { dx: lx, dy: ly } =
+                                    &mut last.event
+                                {
+                                    *lx = lx.saturating_add(*dx);
+                                    *ly = ly.saturating_add(*dy);
+                                }
+                            }
+                            (
+                                Some(last),
+                                InputEvent::SmoothWheel { x, y },
+                            ) if matches!(last.event, InputEvent::SmoothWheel { .. }) => {
+                                if let InputEvent::SmoothWheel { x: lx, y: ly } =
+                                    &mut last.event
+                                {
+                                    *lx = lx.saturating_add(*x);
+                                    *ly = ly.saturating_add(*y);
+                                }
+                            }
+                            _ => folded.push(drained_event),
+                        }
+                    }
+                    for drained_event in folded {
+                        if !event_passes_barrier(
+                            drained_event.event_id,
+                            discarded_event_barrier,
+                            active.as_ref().map(|session| session.event_barrier),
+                            drained_event.event.is_release(),
+                        ) {
+                            continue;
+                        }
+                        handle_topology_event(drained_event, TopologyEventContext {
+                    router: &mut router,
+                    identity: &identity,
+                    peers: &peers,
+                    capture_control: &capture_control,
+                    active: &mut active,
+                    parked: &mut parked,
+                    link: link.as_ref(),
+                    last_transfer: &mut last_transfer,
+                    last_failed_episode: &mut last_failed_episode,
+                    node_name: &config.device_name,
+                    sequence: &mut sequence,
+                    request_lock_screen: config.allow_lock_screen_control,
+                    mode: config.mode,
+                    local_geometry,
+                    clipboard_enabled,
+                    initial_clipboard: &initial_snapshot,
+                    clipboard_revision: &mut clipboard_revision,
+                    clipboard_max_bytes: config.clipboard_max_bytes() as u64,
+                    dir: &dir,
+                    discarded_event_barrier: &mut discarded_event_barrier,
+                    local_wheel_dropped: &mut local_wheel_dropped,
+                    last_resync: &mut last_resync,
+                    last_dims_check: &mut last_dims_check,
+                    suppression_requested: &mut suppression_requested,
+                    last_peer_progress: &mut last_peer_progress,
+                    unacked_pings: &mut unacked_pings,
+                    divert_baseline: &mut divert_baseline,
+                    native_reclaim: &mut native_reclaim,
+                    inbound_baselines_fresh: &mut inbound_baselines_fresh,
+                    last_yield: &mut last_yield,
+                    last_outbound_input: &mut last_outbound_input,
+                    want_udp_motion: true, // UDP cemented: every dial offers motion fast path
+                    send_strikes: &mut send_strikes,
+                    send_stall_since: &mut send_stall_since,
+                    hotkey_switch_enabled: config.hotkey_switch_enabled,
+                    reverse_scroll: config.reverse_scroll,
+                })
+                        .await?;
+                    }
+                }
                 handle_topology_event(captured, TopologyEventContext {
                     router: &mut router,
                     identity: &identity,
@@ -5453,15 +5654,23 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     resync_home_to_truth(&mut router, &capture_control);
                     let (x, y) = router.cursor_position();
                     let _ = capture_control.warp_cursor(x, y);
+                    let mut release_poisoned = false;
                     if let Some(session) = active.as_mut() {
-                        let _ = tokio::time::timeout(
+                        release_poisoned = write_frame_bounded(
+                            &mut session.send,
+                            &WireMessage::ReleaseAll,
                             Duration::from_millis(300),
-                            write_frame(&mut session.send, &WireMessage::ReleaseAll),
                         )
-                        .await;
+                        .await
+                        .is_err();
                     }
                     if let Some(session) = active.take() {
-                        if let Some(stale) = parked.replace(session) {
+                        if release_poisoned {
+                            // Partial frame: the stream is desynced and
+                            // must never be parked for reuse — finish it
+                            // so the next push opens a clean episode.
+                            tokio::spawn(session.finish());
+                        } else if let Some(stale) = parked.replace(session) {
                             tokio::spawn(stale.finish());
                         }
                     }
@@ -5530,15 +5739,20 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     // on a half-dead association and stalls this whole task
                     // (no routing, no release, grabs held) — the persistent
                     // freeze shape. 3s, then the association is dead.
-                    let ping = tokio::time::timeout(
+                    // Frame-atomic bounded write: nothing-written and
+                    // partial-frame outcomes both count as keep-alive
+                    // failure below (which finishes the session, so a
+                    // poisoned stream is never reused).
+                    let ping_error: Option<String> = match write_frame_bounded(
+                        &mut session.send,
+                        &WireMessage::Ping { nonce: sequence },
                         Duration::from_secs(3),
-                        write_frame(&mut session.send, &WireMessage::Ping { nonce: sequence }),
                     )
-                    .await;
-                    let ping_error: Option<String> = match ping {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(format!("{error:#}")),
-                        Err(_) => Some("keep-alive write timed out after 3s".to_owned()),
+                    .await
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some("keep-alive write timed out after 3s".to_owned()),
+                        Err(error) => Some(format!("{error:#}")),
                     };
                     // Silent-episode watchdog: Pongs proved the peer app end
                     // before, then stopped — transport ACKs either way, so
@@ -5602,12 +5816,13 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     // active Ping: a parked death only drops the park, so
                     // there is no reason to ever stall the drive task on
                     // it with suppression held).
-                    let parked_ping = tokio::time::timeout(
+                    let parked_ping = write_frame_bounded(
+                        &mut session.send,
+                        &WireMessage::Ping { nonce: sequence },
                         Duration::from_millis(1500),
-                        write_frame(&mut session.send, &WireMessage::Ping { nonce: sequence }),
                     )
                     .await;
-                    if !matches!(parked_ping, Ok(Ok(()))) {
+                    if !matches!(parked_ping, Ok(true)) {
                         tracing::debug!("parked drive stream died; next push reopens");
                         if let Some(stale) = parked.take() {
                             tokio::spawn(stale.finish());
@@ -5786,6 +6001,10 @@ struct TopologySession {
     /// `MouseMove` goes over the encrypted UDP socket (fire-and-forget)
     /// instead of the episode stream, with automatic fallback per packet.
     udp_motion: bool,
+    /// This session's own UDP sender (peer + epoch bound at open; see
+    /// UdpMotionSender). Travels with the parked session so a resume
+    /// after other peers were armed still sends to the right peer.
+    udp_sender: Option<UdpMotionSender>,
     /// UDP motion packets emitted on the fast path. Logged at teardown
     /// next to `datagrams_sent`.
     udp_packets_sent: u64,
@@ -6934,12 +7153,17 @@ async fn yield_drive_to_inbound(
     let _ = capture_control.warp_cursor(x, y);
     // Parked streams keep pinging, so held state would outlive the yield
     // (see the ReturnHome arm): release it before parking, bounded.
-    let _ = tokio::time::timeout(
+    let release_poisoned = write_frame_bounded(
+        &mut session.send,
+        &WireMessage::ReleaseAll,
         Duration::from_millis(300),
-        write_frame(&mut session.send, &WireMessage::ReleaseAll),
     )
-    .await;
-    if let Some(stale) = parked.replace(session) {
+    .await
+    .is_err();
+    if release_poisoned {
+        // Partial frame: never park a desynced stream for reuse.
+        tokio::spawn(session.finish());
+    } else if let Some(stale) = parked.replace(session) {
         tokio::spawn(stale.finish());
     }
     // Retreat latch: the local cursor is back at the facing edge with the
@@ -7274,10 +7498,7 @@ impl NativeReclaim {
         let press = matches!(
             event,
             InputEvent::Key(k) if k.pressed
-        ) || matches!(
-            event,
-            InputEvent::MouseButton { pressed: true, .. }
-        );
+        ) || matches!(event, InputEvent::MouseButton { pressed: true, .. });
         if let InputEvent::MouseMove { dx, dy } = event {
             self.accum_px = self
                 .accum_px
@@ -7386,9 +7607,8 @@ async fn handle_topology_event(
         // Snapshot only for Key events: hotkey_switch_number early-returns
         // None for everything else, but the snapshot() call itself (mutex
         // + Vec alloc) ran on EVERY motion packet before that check.
-        let hotkey_hit = matches!(captured.event, InputEvent::Key(_)).then(|| {
-            hotkey_switch_number(&captured.event, &capture_control.snapshot().state)
-        });
+        let hotkey_hit = matches!(captured.event, InputEvent::Key(_))
+            .then(|| hotkey_switch_number(&captured.event, &capture_control.snapshot().state));
         if let Some(Some(number)) = hotkey_hit {
             let local = router.local_screen();
             let target = if number == 1 {
@@ -7593,7 +7813,11 @@ async fn handle_topology_event(
         // stale entry fraction. X11 keeps 20ms (a round-trip per event
         // at 500-1000Hz stalls the routing task).
         let throttle_ms = if near {
-            if cfg!(target_os = "windows") { 0 } else { 20 }
+            if cfg!(target_os = "windows") {
+                0
+            } else {
+                20
+            }
         } else {
             50
         };
@@ -7818,10 +8042,23 @@ async fn handle_topology_event(
                     }
                 }
             }
-            // A compositor portal may have activated a barrier even when the
-            // topology has no neighbor on that edge. Release it so the local
-            // compositor can continue receiving pointer motion.
-            capture_control.release_capture()?;
+            // Portal release policy: a compositor portal may have
+            // activated a barrier while this step routes Local. Release
+            // ONLY when the edge truly has nowhere to go (NoTarget) or
+            // crossings are locked — releasing on every Local step (the
+            // old behavior) also fired on PushBudget accumulation, so
+            // the capture deactivated and repositioned the cursor 1px
+            // inside the barrier after the first excess pixel, and the
+            // push budget could never accumulate across events. During
+            // PushBudget/StartupGate/PostReturn the portal stays active
+            // and excess keeps arriving until the budget opens the
+            // crossing (or the user retreats).
+            if matches!(
+                router.last_clamp().map(|stamp| stamp.reason),
+                Some(ClampReason::NoTarget | ClampReason::Locked)
+            ) {
+                capture_control.release_capture()?;
+            }
         }
         RoutedEvent::Forward { target, event } => {
             let Some(session) = active.as_mut() else {
@@ -7854,9 +8091,7 @@ async fn handle_topology_event(
             // lock + Vec allocation per packet for values it never reads.
             let needs_state = matches!(
                 event,
-                InputEvent::Wheel(_)
-                    | InputEvent::SmoothWheel { .. }
-                    | InputEvent::Pinch { .. }
+                InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. } | InputEvent::Pinch { .. }
             );
             let (physical_ctrl, keys_held) = if needs_state {
                 let snapshot = capture_control.snapshot();
@@ -7962,7 +8197,7 @@ async fn handle_topology_event(
                 if session.udp_motion {
                     drive_step(3);
                     if let InputEvent::MouseMove { dx, dy } = outgoing {
-                        if send_motion_udp(*sequence, dx, dy) {
+                        if send_motion_udp(session.udp_sender.as_ref(), *sequence, dx, dy) {
                             session.udp_packets_sent += 1;
                             if outgoing_is_motion {
                                 session.motion_forwarded += 1;
@@ -8177,15 +8412,22 @@ async fn handle_topology_event(
             // release is routed locally and never reaches the peer. Send
             // ReleaseAll now (bounded), so a half-dead stream cannot gate
             // the homecoming (suppression is already released above).
+            let mut release_poisoned = false;
             if let Some(session) = active.as_mut() {
-                let _ = tokio::time::timeout(
+                release_poisoned = write_frame_bounded(
+                    &mut session.send,
+                    &WireMessage::ReleaseAll,
                     Duration::from_millis(300),
-                    write_frame(&mut session.send, &WireMessage::ReleaseAll),
                 )
-                .await;
+                .await
+                .is_err();
             }
             if let Some(session) = active.take() {
-                if let Some(stale) = parked.replace(session) {
+                if release_poisoned {
+                    // Partial frame: desynced stream — finish it instead
+                    // of parking it for reuse (see the idle-home arm).
+                    tokio::spawn(session.finish());
+                } else if let Some(stale) = parked.replace(session) {
                     tokio::spawn(stale.finish());
                 }
             }
@@ -8255,7 +8497,9 @@ async fn handle_topology_event(
                 let target_fp = router
                     .screen(target)
                     .and_then(|screen| screen.peer_fingerprint.clone());
-                let linked = target_fp.as_deref().is_some_and(|fp| fp == link.fingerprint)
+                let linked = target_fp
+                    .as_deref()
+                    .is_some_and(|fp| fp == link.fingerprint)
                     || target_fp.as_deref().is_some_and(|fp| {
                         load_merged_peer_book(dir)
                             .peers
@@ -8505,11 +8749,7 @@ async fn handle_topology_event(
                 let target_geometry_fp = router
                     .screen(target)
                     .and_then(|s| s.peer_fingerprint.clone());
-                adopt_peer_geometry(
-                    router,
-                    target_geometry_fp.as_deref(),
-                    session.peer_geometry,
-                );
+                adopt_peer_geometry(router, target_geometry_fp.as_deref(), session.peer_geometry);
                 router.set_overshoot_entry(session.peer_overshoot_entry);
                 *active = Some(session);
                 arm_motion_trace();
@@ -8728,7 +8968,7 @@ async fn open_topology_session(request: TopologyOpen<'_>) -> Result<TopologySess
     // outbound sender from the live association's peer address. Without
     // this every topology episode falls back to the QUIC stream (the
     // lag): only the fixed-peer path used to arm it.
-    if capabilities.udp_motion {
+    let udp_sender = if capabilities.udp_motion {
         if let Some(epoch) = link_id {
             arm_udp_motion_sender(
                 &identity.fingerprint_hex(),
@@ -8736,19 +8976,22 @@ async fn open_topology_session(request: TopologyOpen<'_>) -> Result<TopologySess
                 epoch,
                 conn.remote_address(),
             )
-            .await;
+            .await
         } else {
             tracing::debug!("udp motion negotiated without a link epoch; motion stays on QUIC");
+            None
         }
     } else {
         tracing::info!("peer did not accept udp motion; motion stays on QUIC");
-    }
+        None
+    };
     let mut session = spawn_episode_driver(
         conn,
         send,
         recv,
         motion_send,
         capabilities,
+        udp_sender,
         target,
         event_barrier,
     );
@@ -9243,23 +9486,29 @@ async fn prewarm_link_stream(
     // Same arming as a fresh open (see above): a pre-warmed episode that
     // gets resumed directly must already have its sender, or its motion
     // falls back to QUIC until the next fresh open.
-    if capabilities.udp_motion {
-        if let Some(epoch) = link.link_id {
-            arm_udp_motion_sender(
-                &identity.fingerprint_hex(),
-                &link.fingerprint,
-                epoch,
-                conn.remote_address(),
-            )
-            .await;
+    let udp_sender = if capabilities.udp_motion {
+        match link.link_id {
+            Some(epoch) => {
+                arm_udp_motion_sender(
+                    &identity.fingerprint_hex(),
+                    &link.fingerprint,
+                    epoch,
+                    conn.remote_address(),
+                )
+                .await
+            }
+            None => None,
         }
-    }
+    } else {
+        None
+    };
     Ok(Some(spawn_episode_driver(
         conn,
         send,
         recv,
         motion_send,
         capabilities,
+        udp_sender,
         target,
         0,
     )))
@@ -9340,12 +9589,14 @@ fn handoff_wire_target(
 /// snapshot, quiet census. Handoff/state/first-input go out next (fresh
 /// open sends them inline below; parked reuse sends them in
 /// `resume_parked_session`).
+#[allow(clippy::too_many_arguments)]
 fn spawn_episode_driver(
     connection: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     motion_send: Option<quinn::SendStream>,
     capabilities: SessionCapabilities,
+    udp_sender: Option<UdpMotionSender>,
     target: ScreenId,
     event_barrier: u64,
 ) -> TopologySession {
@@ -9386,6 +9637,7 @@ fn spawn_episode_driver(
         motion_sum_dy: 0,
         datagrams_sent: 0,
         udp_motion: capabilities.udp_motion,
+        udp_sender,
         udp_packets_sent: 0,
         deferred: std::collections::VecDeque::new(),
         last_progress: None,
@@ -9623,9 +9875,7 @@ fn create_sender_capture(
         if !disabled && !recently_failed {
             match crate::windows_helper::create_system_capture_backend() {
                 Ok(backend) => {
-                    tracing::info!(
-                        "sender capture via SYSTEM helper (foreground-integrity proof)"
-                    );
+                    tracing::info!("sender capture via SYSTEM helper (foreground-integrity proof)");
                     return Ok(backend);
                 }
                 Err(error) => {
@@ -9802,6 +10052,34 @@ fn start_capture(
                 // below): a wedged task must never park this thread — the
                 // watchdog check above is what releases suppression then.
                 if matches!(event, InputEvent::Pinch { .. } | InputEvent::PinchEnd) {
+                    // Flush banked travel first (see the Key/Button arm):
+                    // it predates this gesture in event_id order.
+                    if let Some((px, py, pid)) = pending_wheel.take() {
+                        let flush = CapturedEvent {
+                            event: InputEvent::SmoothWheel { x: px, y: py },
+                            event_id: pid,
+                        };
+                        match motion_tx.try_send(flush) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                                if priority_tx.try_send(back).is_err() {
+                                    pending_wheel = Some((px, py, pid));
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                break 'capture;
+                            }
+                        }
+                    }
+                    if let Some((px, py, pid)) = pending_move.take() {
+                        let flush = CapturedEvent {
+                            event: InputEvent::MouseMove { dx: px, dy: py },
+                            event_id: pid,
+                        };
+                        if motion_tx.try_send(flush).is_err() {
+                            pending_move = Some((px, py, pid));
+                        }
+                    }
                     let event_id = thread_state
                         .lock()
                         .map(|mut state| state.next_event_id())
@@ -9840,6 +10118,39 @@ fn start_capture(
                 // overflows to the reliable queue instead of dying
                 // silently (see below).
                 if matches!(event, InputEvent::Key(_) | InputEvent::MouseButton { .. }) {
+                    // Flush first: travel banked during a motion-channel
+                    // stall predates this priority event (event_id order)
+                    // and must not be overtaken by it — a click that jumps
+                    // ahead of the motion that preceded it lands at the
+                    // wrong position and breaks double-click distance.
+                    // (This flush was previously unreachable dead code:
+                    // every event kind continued past it.)
+                    if let Some((px, py, pid)) = pending_wheel.take() {
+                        let flush = CapturedEvent {
+                            event: InputEvent::SmoothWheel { x: px, y: py },
+                            event_id: pid,
+                        };
+                        match motion_tx.try_send(flush) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                                if priority_tx.try_send(back).is_err() {
+                                    pending_wheel = Some((px, py, pid));
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                break 'capture;
+                            }
+                        }
+                    }
+                    if let Some((px, py, pid)) = pending_move.take() {
+                        let flush = CapturedEvent {
+                            event: InputEvent::MouseMove { dx: px, dy: py },
+                            event_id: pid,
+                        };
+                        if motion_tx.try_send(flush).is_err() {
+                            pending_move = Some((px, py, pid));
+                        }
+                    }
                     if !capture_send_bounded(
                         &priority_tx,
                         captured,
@@ -12138,8 +12449,7 @@ impl CaptureGuard {
         }
         // Verified warp as the belt: warp + readback retry (with a
         // delayed final confirmation inside — see warp_cursor_verified).
-        let result =
-            kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from);
+        let result = kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from);
         // Crossing record (scaffolding): every homecoming warp leaves
         // one structured line so fast-fling centre relapses can be read
         // straight out of the journal — target, ack wait, verdict.
@@ -12173,8 +12483,7 @@ impl CaptureGuard {
                         if exclusive_flag.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
-                        if let Ok(Some((cx, cy))) =
-                            kvm_platform::capture::current_cursor_position()
+                        if let Ok(Some((cx, cy))) = kvm_platform::capture::current_cursor_position()
                         {
                             samples.push((cx, cy));
                         }
@@ -12631,14 +12940,16 @@ async fn run_capture_stream(
                 // Bounded (freeze-proofing): an unbounded Ping pends
                 // forever on a half-dead association and stalls this
                 // whole loop behind it.
-                if let Err(error) = tokio::time::timeout(
+                match write_frame_bounded(
+                    &mut send,
+                    &WireMessage::Ping { nonce: sequence },
                     Duration::from_secs(2),
-                    write_frame(&mut send, &WireMessage::Ping { nonce: sequence }),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("keep-alive ping stalled"))?
                 {
-                    break Err(error.into());
+                    Ok(true) => {}
+                    Ok(false) => break Err(anyhow::anyhow!("keep-alive ping stalled")),
+                    Err(error) => break Err(error.into()),
                 }
             }
             _ = &mut remote_closed_rx => {
@@ -12670,7 +12981,9 @@ pub async fn run() -> Result<()> {
     {
         let displays = kvm_platform::display::enumerate_displays();
         if displays.is_empty() {
-            tracing::info!("display enumeration unavailable in this session (single-rect fallback)");
+            tracing::info!(
+                "display enumeration unavailable in this session (single-rect fallback)"
+            );
         } else {
             let summary: Vec<String> = displays
                 .iter()
@@ -13341,6 +13654,14 @@ fn spawn_udp_motion_listener(port: u16) {
         tracing::info!(port, "UDP motion listener ready");
         let mut last_seq: std::collections::HashMap<[u8; 32], u64> =
             std::collections::HashMap::new();
+        // Key -> fingerprint index (so a sink-generation change can
+        // clear exactly that peer's sequence state) and the last sink
+        // generation applied per fingerprint (see
+        // bump_udp_sink_generation).
+        let mut key_fingerprint: std::collections::HashMap<[u8; 32], String> =
+            std::collections::HashMap::new();
+        let mut sink_generations: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
         let mut buffer = [0u8; 2048];
         let mut census = UdpMotionCensus::default();
         loop {
@@ -13363,6 +13684,21 @@ fn spawn_udp_motion_listener(port: u16) {
                 continue;
             };
             census.last_key_prefix = udp_key_prefix(&key);
+            // New episode for this peer (sink re-registered): reset its
+            // sequence space so a restarted sender's near-zero sequences
+            // are accepted instead of reading stale against the old
+            // incarnation's high-water mark forever.
+            let generation = udp_sink_generation(&fingerprint_hex);
+            if sink_generations.get(&fingerprint_hex).copied() != Some(generation) {
+                sink_generations.insert(fingerprint_hex.clone(), generation);
+                last_seq.retain(|key, _| {
+                    key_fingerprint
+                        .get(key)
+                        .is_none_or(|fp| fp != &fingerprint_hex)
+                });
+                key_fingerprint.retain(|_, fp| fp != &fingerprint_hex);
+            }
+            key_fingerprint.insert(key, fingerprint_hex.clone());
             let seq = frame.sequence;
             // Sequence dedup: UDP is unordered; old or replayed motion is
             // dropped while the next fresh delta still glides the cursor.
@@ -13381,6 +13717,7 @@ fn spawn_udp_motion_listener(port: u16) {
                 // Bounded: drop an arbitrary stale entry.
                 if let Some(old) = last_seq.keys().next().copied() {
                     last_seq.remove(&old);
+                    key_fingerprint.remove(&old);
                 }
             }
             // The owning episode injects this delta through its single
@@ -13534,13 +13871,19 @@ async fn handle_connection(
                 reject(&mut send, "peer is not paired").await?;
                 bail!("untrusted peer fingerprint {peer_fingerprint}");
             }
+            // Android clients never listen on a daemon port: every
+            // address-healing / layout / auto-connect side effect below
+            // is desktop-only. Fabricating a dialable 42110 address for
+            // a phone made the UI dial-back into the void and wrote the
+            // phone into the screen layout as a 1920x1080 peer.
+            let peer_is_android = hello.client_kind == kvm_core::ClientKind::Android;
             // Heal the allowed-connections address from this verified
             // inbound connection: the peer's TLS fingerprint is pinned
             // (checked above), so its source IP is truth — record it at
             // the listen port (the wire source port is ephemeral) in
             // the LIVE book, so the UI's Allowed connections row shows
             // the current IP within one poll cycle, not after a restart.
-            {
+            if !peer_is_android {
                 let healed = std::net::SocketAddr::new(conn.remote_address().ip(), DEFAULT_PORT)
                     .to_string();
                 let mut book = peers.write().await;
@@ -13961,7 +14304,10 @@ async fn handle_connection(
             // control never worked), so prefer the peer book's saved
             // daemon address and otherwise the inbound IP on the standard
             // daemon port.
-            let dialable = {
+            let dialable = if peer_is_android {
+                // Display-only (ephemeral source): never dialed back.
+                conn.remote_address().to_string()
+            } else {
                 let peer_book = peers.read().await;
                 dialable_peer_address(
                     &peer_book,
@@ -13970,7 +14316,7 @@ async fn handle_connection(
                     conn.remote_address(),
                 )
             };
-            {
+            if !peer_is_android {
                 let mut peer_book = peers.write().await;
                 let need_update = peer_book
                     .peers
@@ -13996,14 +14342,15 @@ async fn handle_connection(
             {
                 let mut shared_cfg = config_shared.write().await;
                 let mut cfg_changed = false;
-                if shared_cfg.auto_connect_enabled
+                if !peer_is_android
+                    && shared_cfg.auto_connect_enabled
                     && shared_cfg.mode != Mode::ClientOnly
                     && shared_cfg.auto_connect_address.as_deref() != Some(dialable.as_str())
                 {
                     shared_cfg.auto_connect_address = Some(dialable.clone());
                     cfg_changed = true;
                 }
-                if shared_cfg.layout.screens.len() < 2 {
+                if !peer_is_android && shared_cfg.layout.screens.len() < 2 {
                     let peer_label = if hello.node_name.trim().is_empty() {
                         format!("peer-{}", &peer_fingerprint[..8])
                     } else {
@@ -14033,6 +14380,7 @@ async fn handle_connection(
                 &peer_fingerprint,
                 &hello.node_name,
                 &dialable,
+                hello.client_kind,
                 hello.link_id,
             );
             // UDP fast-path motion: when both sides negotiated it on a link
@@ -14114,6 +14462,12 @@ async fn handle_connection(
             let mut motion_lane_closed = !hello.motion_lane;
             let mut seen_sequences = BTreeSet::new();
             let mut motion_sequence = MotionSequence::default();
+            // Cross-lane ordering barrier: highest sequence of any
+            // non-motion packet processed on the episode stream. Motion
+            // arriving later on UDP/lane/datagram lanes with seq <= this
+            // predates that click/key and must not move the cursor after
+            // it (see process_remote_input).
+            let mut stream_barrier_seq: u64 = 0;
             let mut last_activity = Instant::now();
             // Edge return parks the episode: the driver sends ReleaseAll
             // and keeps pinging, so this session must become explicitly
@@ -14260,6 +14614,11 @@ async fn handle_connection(
                     hot_stamp = Instant::now();
                 }
                 tokio::select! {
+                    // Biased toward the authenticated episode stream:
+                    // without it, tokio picks arms randomly and a UDP /
+                    // motion-lane flood can starve queued clicks/keys
+                    // for many iterations (double-click windows blown).
+                    biased;
                     message = read_frame(&mut recv) => {
                         let Some(message) = message.inspect_err(|error| {
                             end_reason = "stream read failed";
@@ -14282,6 +14641,30 @@ async fn handle_connection(
                                 }
                             }
                             WireMessage::StateSync(state) => {
+                                // Single-driver gate: a sync releases and
+                                // re-presses held controls, so it must never
+                                // run for a second controller while another
+                                // holds the slot. First sync claims lazily
+                                // (the fixed-peer adoption point).
+                                if input_permit.is_none() {
+                                    match input_session_slot.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            input_permit = Some(permit);
+                                            link_driving.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            dropped_busy += 1;
+                                            tracing::warn!(
+                                                dropped_busy,
+                                                "dropping state sync: another input session already controls this node"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 sync_state(&state)?;
                                 injector.sync_state(&state)?;
                             }
@@ -14291,6 +14674,27 @@ async fn handle_connection(
                                 // after a handoff/park.
                                 if remote_idle {
                                     continue;
+                                }
+                                // Single-driver gate (see the Input arm):
+                                // typed text is injection like any other.
+                                if input_permit.is_none() {
+                                    match input_session_slot.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            input_permit = Some(permit);
+                                            link_driving.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            dropped_busy += 1;
+                                            tracing::warn!(
+                                                dropped_busy,
+                                                "dropping text input: another input session already controls this node"
+                                            );
+                                            continue;
+                                        }
+                                    }
                                 }
                                 // A failed injection must NOT end the session:
                                 // the phone would drop back to its device list
@@ -14305,6 +14709,38 @@ async fn handle_connection(
                                 note_inbound_activity(&link_input_events, &link_last_input);
                             }
                             WireMessage::Input(packet) => {
+                                // Single-driver gate (same lazy claim as the
+                                // datagram/UDP arms): stream input from a
+                                // second controller must never inject
+                                // alongside the permit holder. The first
+                                // frame claims — the deliberate adoption
+                                // point for fixed-peer drivers and Android
+                                // clients, which send no PointerHandoff;
+                                // claiming also raises the live-drive
+                                // signal (link_driving) for them.
+                                if input_permit.is_none() {
+                                    match input_session_slot.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            input_permit = Some(permit);
+                                            link_driving.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            dropped_busy += 1;
+                                            if dropped_busy == 1
+                                                || dropped_busy.is_multiple_of(100)
+                                            {
+                                                tracing::warn!(
+                                                    dropped_busy,
+                                                    "dropping stream input: another input session already controls this node"
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                                 match packet.event {
                                     InputEvent::MouseMove { .. } => motion_count += 1,
                                     InputEvent::Wheel(_) => wheel_count += 1,
@@ -14353,6 +14789,15 @@ async fn handle_connection(
                                     &mut config_revision_seen,
                                 )
                                 .await;
+                                if !matches!(
+                                    packet.event,
+                                    InputEvent::MouseMove { .. }
+                                        | InputEvent::Wheel(_)
+                                        | InputEvent::SmoothWheel { .. }
+                                ) {
+                                    stream_barrier_seq =
+                                        stream_barrier_seq.max(packet.sequence);
+                                }
                                 if process_remote_input(
                                     DatagramInput {
                                         sequence: packet.sequence,
@@ -14365,6 +14810,7 @@ async fn handle_connection(
                                     &mut remote_cursor,
                                     &mut seen_sequences,
                                     &mut motion_sequence,
+                            &mut stream_barrier_seq,
                                     peer_screen_geometry,
                                     &mut hop_edge,
                                     &mut hop_accum,
@@ -14910,6 +15356,7 @@ async fn handle_connection(
                             &mut remote_cursor,
                             &mut seen_sequences,
                             &mut motion_sequence,
+                            &mut stream_barrier_seq,
                             peer_screen_geometry,
                             &mut hop_edge,
                             &mut hop_accum,
@@ -14994,6 +15441,7 @@ async fn handle_connection(
                             &mut remote_cursor,
                             &mut seen_sequences,
                             &mut motion_sequence,
+                            &mut stream_barrier_seq,
                             peer_screen_geometry,
                             &mut hop_edge,
                             &mut hop_accum,
@@ -15189,6 +15637,26 @@ async fn handle_connection(
                                 if remote_idle {
                                     continue;
                                 }
+                                // Single-driver gate (see the stream arms).
+                                if input_permit.is_none() {
+                                    match input_session_slot.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            input_permit = Some(permit);
+                                            link_driving.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            dropped_busy += 1;
+                                            tracing::warn!(
+                                                dropped_busy,
+                                                "dropping lane text input: another input session already controls this node"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 match injector.send_text(&text, paste, recv_display.as_deref()) {
                                     Ok(()) => key_count += text.chars().count() as u64,
                                     Err(error) => {
@@ -15201,14 +15669,57 @@ async fn handle_connection(
                             WireMessage::Input(packet) => {
                                 // Byte-identical handling to the episode
                                 // stream arm above: the sender guarantees
-                                // MouseMove-only on this lane, sequence and
-                                // dedup state are shared across lanes, and
-                                // responses still go out on `send`.
+                                // MouseMove/Wheel/SmoothWheel-only on this
+                                // lane, sequence and dedup state are shared
+                                // across lanes, and responses still go out
+                                // on `send`.
                                 // Parked: a lane frame already in flight
                                 // when the return happened must not inject
                                 // motion after control came home. The next
                                 // Handoff revives the lane.
                                 if remote_idle {
+                                    continue;
+                                }
+                                // Single-driver gate (see the stream Input
+                                // arm): lane motion from a second controller
+                                // must never inject alongside the holder.
+                                if input_permit.is_none() {
+                                    match input_session_slot.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            input_permit = Some(permit);
+                                            link_driving.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            dropped_busy += 1;
+                                            if dropped_busy == 1
+                                                || dropped_busy.is_multiple_of(100)
+                                            {
+                                                tracing::warn!(
+                                                    dropped_busy,
+                                                    "dropping motion-lane input: another input session already controls this node"
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // Lane contract enforcement: keys, buttons
+                                // and pinch belong on the episode stream
+                                // (ordered with everything else); a lane
+                                // frame carrying them is a peer bug — drop
+                                // it loudly instead of injecting unordered.
+                                if !matches!(
+                                    packet.event,
+                                    InputEvent::MouseMove { .. }
+                                        | InputEvent::Wheel(_)
+                                        | InputEvent::SmoothWheel { .. }
+                                ) {
+                                    tracing::warn!(
+                                        "dropping non-motion/wheel input on the motion lane"
+                                    );
                                     continue;
                                 }
                                 match packet.event {
@@ -15252,6 +15763,7 @@ async fn handle_connection(
                                     &mut remote_cursor,
                                     &mut seen_sequences,
                                     &mut motion_sequence,
+                            &mut stream_barrier_seq,
                                     peer_screen_geometry,
                                     &mut hop_edge,
                                     &mut hop_accum,
@@ -15587,9 +16099,7 @@ fn receiver_edge_truth_veto(
     let truth_read = {
         seed_session_xauthority();
         match receiver_display() {
-            Some(display) => {
-                kvm_platform::capture::current_cursor_position_on(Some(&display))
-            }
+            Some(display) => kvm_platform::capture::current_cursor_position_on(Some(&display)),
             None => kvm_platform::capture::current_cursor_position(),
         }
     };
@@ -15644,25 +16154,59 @@ fn receiver_edge_truth_veto(
 /// whose fingerprint matches our own becomes the local screen, and every
 /// other placed machine becomes a peer screen. The existing edge router
 /// then derives adjacency (including right-edge wrap) from grid positions.
+/// Structural validation for a pushed mesh arrangement, BEFORE it can
+/// touch the live layout: 2..=15 screens, this machine present exactly
+/// once, unique fingerprints/names/cells, names non-empty, cells in the
+/// 5x3 grid. A self-less or duplicate-name mesh previously applied
+/// cleanly and wiped a working layout (self_screen=None persisted;
+/// name-based handoff routing became ambiguous). Pure for tests.
+fn validate_mesh_arrangement(screens: &[MeshScreen], me: &str) -> std::result::Result<(), String> {
+    if screens.len() < 2 {
+        return Err("mesh arrangement needs at least two machines".into());
+    }
+    if screens.len() > 15 {
+        return Err("mesh arrangement exceeds 15 machines".into());
+    }
+    let mut fingerprints = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut cells = BTreeSet::new();
+    let mut self_count = 0usize;
+    for screen in screens {
+        let fingerprint = screen.fingerprint_hex.to_ascii_lowercase();
+        if fingerprint == me {
+            self_count += 1;
+        }
+        if !fingerprints.insert(fingerprint) {
+            return Err("duplicate machine in mesh arrangement".into());
+        }
+        let name = screen.node_name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("mesh entry without a device name".into());
+        }
+        if !names.insert(name) {
+            return Err("duplicate device name in mesh arrangement".into());
+        }
+        if !(0..5).contains(&screen.col) || !(0..3).contains(&screen.row) {
+            return Err("mesh cell outside the 5x3 grid".into());
+        }
+        if !cells.insert((screen.col, screen.row)) {
+            return Err("duplicate cell in mesh arrangement".into());
+        }
+    }
+    if self_count != 1 {
+        return Err("mesh arrangement does not contain this machine exactly once".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn apply_mesh_config(
     mesh: &MeshConfig,
     shared: &tokio::sync::RwLock<Config>,
 ) -> Result<()> {
-    if mesh.screens.len() > 15 {
-        bail!("mesh arrangement exceeds 15 machines");
-    }
-    let mut seen = BTreeSet::new();
-    for screen in &mesh.screens {
-        if !seen.insert(screen.fingerprint_hex.to_ascii_lowercase()) {
-            bail!("duplicate machine in mesh arrangement");
-        }
-        if !(0..5).contains(&screen.col) || !(0..3).contains(&screen.row) {
-            bail!("mesh cell outside the 5x3 grid");
-        }
-    }
     let me = Identity::load_or_create(&data_dir())?
         .fingerprint_hex()
         .to_ascii_lowercase();
+    validate_mesh_arrangement(&mesh.screens, &me).map_err(|error| anyhow::anyhow!(error))?;
     let mut layout = Layout::default();
     let mut self_screen = None;
     for (index, entry) in mesh.screens.iter().enumerate() {
@@ -15725,13 +16269,17 @@ pub(crate) async fn apply_mesh_config(
             .iter()
             .filter(|entry| !entry.fingerprint_hex.eq_ignore_ascii_case(&me))
             .filter_map(|entry| {
-                entry.address.as_ref().filter(|a| !a.trim().is_empty()).map(|a| {
-                    (
-                        entry.fingerprint_hex.to_ascii_lowercase(),
-                        entry.node_name.clone(),
-                        a.clone(),
-                    )
-                })
+                entry
+                    .address
+                    .as_ref()
+                    .filter(|a| !a.trim().is_empty())
+                    .map(|a| {
+                        (
+                            entry.fingerprint_hex.to_ascii_lowercase(),
+                            entry.node_name.clone(),
+                            a.clone(),
+                        )
+                    })
             })
             .collect();
         if !addressed.is_empty() {
@@ -15743,7 +16291,9 @@ pub(crate) async fn apply_mesh_config(
                         } else {
                             name.clone()
                         };
-                        if let Err(error) = book.pin_with_address(label, fingerprint.clone(), Some(address.clone())) {
+                        if let Err(error) =
+                            book.pin_with_address(label, fingerprint.clone(), Some(address.clone()))
+                        {
                             tracing::warn!(%error, peer = %fingerprint, "mesh address pin failed");
                         }
                     }
@@ -15807,6 +16357,7 @@ async fn process_remote_input(
     remote_cursor: &mut Option<(u32, u32)>,
     seen_sequences: &mut BTreeSet<u64>,
     motion_sequence: &mut MotionSequence,
+    barrier_seq: &mut u64,
     peer_screen_geometry: Option<ScreenGeometry>,
     hop_edge: &mut Option<kvm_core::Edge>,
     hop_accum: &mut i64,
@@ -15818,6 +16369,21 @@ async fn process_remote_input(
 ) -> Result<bool> {
     if !seen_sequences.insert(packet.sequence) {
         *dropped_duplicate += 1;
+        return Ok(false);
+    }
+    // Ordering barrier: motion/wheel at or below the stream barrier
+    // sequence physically preceded a click/key the receiver already
+    // injected — applying it now would move the cursor after the fact
+    // (wrong-element clicks, broken double-click position). Drop as
+    // stale; the sender now barriers before priority sends, so this
+    // only catches network reordering across lanes.
+    if packet.sequence <= *barrier_seq
+        && matches!(
+            packet.event,
+            InputEvent::MouseMove { .. } | InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. }
+        )
+    {
+        *dropped_stale += 1;
         return Ok(false);
     }
     if matches!(packet.event, InputEvent::MouseMove { .. })
@@ -15869,9 +16435,7 @@ async fn process_remote_input(
                             i64::from(screen.height.saturating_sub(1)) - i64::from(y)
                         }
                     };
-                    let credit = if dist_from_edge
-                        > i64::from(kvm_core::PHANTOM_START_GUARD_PX)
-                    {
+                    let credit = if dist_from_edge > i64::from(kvm_core::PHANTOM_START_GUARD_PX) {
                         overflow.min(kvm_core::EDGE_PUSH_PX - 1)
                     } else {
                         overflow
@@ -16411,8 +16975,7 @@ impl ReceiverInjector {
                     // so a failed/refused placement can't start the drive
                     // unplaced from a stale position while the tracker
                     // believes the snapped edge.
-                    kvm_platform::capture::warp_cursor_verified(x, y)
-                        .map_err(anyhow::Error::from)
+                    kvm_platform::capture::warp_cursor_verified(x, y).map_err(anyhow::Error::from)
                 }
             }
             #[cfg(target_os = "windows")]
@@ -17892,21 +18455,21 @@ async fn send_input(
     // lane (or best-effort on the stream) instead of head-of-line
     // blocking clicks behind a reliable write. RELEASES never come here
     // either (see send_release): a dropped release is a stuck key.
-    match tokio::time::timeout(
-        Duration::from_millis(500),
-        write_frame(
-            &mut *send,
-            &WireMessage::Input(InputPacket { sequence, event }),
-        ),
-    )
-    .await
-    {
-        Ok(result) => {
-            result?;
-            Ok(true)
+    // Frame-atomic bounded writes (see write_frame_bounded): retrying
+    // after Ok(false) is safe because zero bytes were accepted, so a
+    // press is never abandoned mid-frame and never desyncs the stream.
+    // A partial frame past the overall deadline returns Err, which the
+    // drive loop treats as episode end (StateSync reconciles on the
+    // next episode) — never silent stream corruption, never a dropped
+    // click on <1.5s stalls.
+    let packet = WireMessage::Input(InputPacket { sequence, event });
+    for _attempt in 0..3 {
+        match write_frame_bounded(&mut *send, &packet, Duration::from_millis(500)).await? {
+            true => return Ok(true),
+            false => continue,
         }
-        Err(_) => Ok(false),
     }
+    Ok(false)
 }
 
 /// Reliable send for hold-ending events (key/button releases, pinch-end
@@ -17922,21 +18485,16 @@ async fn send_release(
     sequence: u64,
     event: InputEvent,
 ) -> Result<bool> {
-    match tokio::time::timeout(
-        Duration::from_millis(2000),
-        write_frame(
-            &mut *send,
-            &WireMessage::Input(InputPacket { sequence, event }),
-        ),
-    )
-    .await
-    {
-        Ok(result) => {
-            result?;
-            Ok(true)
+    // Frame-atomic bounded writes: retry while nothing was accepted
+    // (safe), propagate the partial-frame error as episode end.
+    let packet = WireMessage::Input(InputPacket { sequence, event });
+    for _attempt in 0..2 {
+        match write_frame_bounded(&mut *send, &packet, Duration::from_millis(1000)).await? {
+            true => return Ok(true),
+            false => continue,
         }
-        Err(_) => Ok(false),
     }
+    Ok(false)
 }
 
 /// Best-effort send for loss-tolerant pointer and scroll deltas (both
@@ -17953,21 +18511,14 @@ async fn send_motion_best_effort(
     sequence: u64,
     event: InputEvent,
 ) -> Result<bool> {
-    match tokio::time::timeout(
-        Duration::from_millis(120),
-        write_frame(
-            &mut *send,
-            &WireMessage::Input(InputPacket { sequence, event }),
-        ),
-    )
-    .await
-    {
-        Ok(result) => {
-            result?;
-            Ok(true)
-        }
-        Err(_) => Ok(false),
-    }
+    // Frame-atomic bounded write: Ok(false) means nothing was written
+    // (safe drop); a partial frame errors so the episode ends and the
+    // stream is reopened — the old timeout-cancel could append the
+    // next frame after a partial one and desync the receiver.
+    let packet = WireMessage::Input(InputPacket { sequence, event });
+    write_frame_bounded(&mut *send, &packet, Duration::from_millis(120))
+        .await
+        .map_err(Into::into)
 }
 
 /// Wheel transport rule: scroll deltas may ride the motion lane only when
@@ -17984,14 +18535,13 @@ fn wheel_use_lane(lane_open: bool, keys_held: bool, pinch_held: bool) -> bool {
 
 async fn send_state_sync(send: &mut quinn::SendStream, state: InputState) -> Result<()> {
     // Bounded like every other drive-loop write (see send_input): an
-    // unbounded sync pends forever on a half-dead association.
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        write_frame(send, &WireMessage::StateSync(state)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("state sync stalled"))??;
-    Ok(())
+    // unbounded sync pends forever on a half-dead association. Nothing
+    // written (Ok(false)) and a partial frame (Err) both fail the sync
+    // without desyncing the stream silently.
+    match write_frame_bounded(send, &WireMessage::StateSync(state), Duration::from_secs(2)).await? {
+        true => Ok(()),
+        false => Err(anyhow::anyhow!("state sync stalled")),
+    }
 }
 
 async fn reject(send: &mut quinn::SendStream, reason: &str) -> std::io::Result<()> {
@@ -18858,18 +19408,36 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_user_fallback_ignores_greeter_and_service_accounts() {
+        // Greeter service accounts hold /run/user/<uid>/bus at the login
+        // screen; classifying one as logged-in dead-ends pre-login
+        // control (the GDM-Wayland trap).
+        assert!(!run_user_dir_counts_as_human(120, Some("gdm")));
+        assert!(!run_user_dir_counts_as_human(998, Some("sddm")));
+        assert!(!run_user_dir_counts_as_human(109, Some("lightdm")));
+        assert!(!run_user_dir_counts_as_human(999, None));
+        assert!(!run_user_dir_counts_as_human(1001, Some("_svc")));
+        assert!(!run_user_dir_counts_as_human(1002, Some("greeter")));
+        assert!(run_user_dir_counts_as_human(1000, Some("alice")));
+        assert!(run_user_dir_counts_as_human(1000, None));
+    }
+
     #[test]
     fn recent_inbound_hides_banned_and_expired_peers() {
         let fresh = RecentInboundRecordView {
             node_name: "mint".into(),
             address: "192.168.1.7:42110".into(),
             link_id: Some(11),
+            kind: kvm_core::ClientKind::Desktop,
             age_secs: 0,
         };
         let old = RecentInboundRecordView {
             node_name: "old".into(),
             address: "192.168.1.9:42110".into(),
             link_id: None,
+            kind: kvm_core::ClientKind::Android,
             age_secs: RECENT_INBOUND_MAX_SECS + 1,
         };
         let records = vec![("fp-fresh", &fresh), ("fp-old", &old)];
@@ -19358,6 +19926,79 @@ mod tests {
     }
 
     #[test]
+    fn mesh_arrangement_validation_rejects_selfless_and_duplicate_meshes() {
+        let me = "aa".repeat(32);
+        let screen = |fp: &str, name: &str, col: i32, row: i32| MeshScreen {
+            fingerprint_hex: fp.to_owned(),
+            node_name: name.to_owned(),
+            col,
+            row,
+            address: None,
+        };
+        let valid = vec![
+            screen(&me, "this-pc", 0, 0),
+            screen(&"bb".repeat(32), "peer", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&valid, &me).is_ok());
+        // Self-less mesh (the layout-wiping case).
+        let selfless = vec![
+            screen(&"bb".repeat(32), "peer", 0, 0),
+            screen(&"cc".repeat(32), "other", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&selfless, &me).is_err());
+        // Self twice (via duplicate fingerprint).
+        let dup_self = vec![
+            screen(&me, "this-pc", 0, 0),
+            screen(&me.to_uppercase(), "again", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&dup_self, &me).is_err());
+        // Duplicate names make name-based handoff routing ambiguous.
+        let dup_name = vec![
+            screen(&me, "same", 0, 0),
+            screen(&"bb".repeat(32), "SAME", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&dup_name, &me).is_err());
+        // Duplicate cells.
+        let dup_cell = vec![
+            screen(&me, "this-pc", 0, 0),
+            screen(&"bb".repeat(32), "peer", 0, 0),
+        ];
+        assert!(validate_mesh_arrangement(&dup_cell, &me).is_err());
+        // Too few / too many / out of grid / empty name.
+        assert!(validate_mesh_arrangement(&valid[..1], &me).is_err());
+        let off_grid = vec![
+            screen(&me, "this-pc", 5, 0),
+            screen(&"bb".repeat(32), "peer", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&off_grid, &me).is_err());
+        let empty_name = vec![
+            screen(&me, "  ", 0, 0),
+            screen(&"bb".repeat(32), "peer", 1, 0),
+        ];
+        assert!(validate_mesh_arrangement(&empty_name, &me).is_err());
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_and_caps_without_a_fixed_cadence() {
+        // 0 attempts is the first-retry delay; growth is exponential,
+        // always within ±20% jitter of the 1/2/4/8/16/30s ladder, and
+        // never exceeds the 30s cap (36s with +20% jitter).
+        let ladder_ms = [1000u64, 2000, 4000, 8000, 16000, 30000, 30000];
+        for (attempts, base) in ladder_ms.iter().enumerate() {
+            let delay = reconnect_backoff(attempts as u64 + 1).as_millis() as u64;
+            assert!(
+                delay * 100 >= base * 80 && delay * 100 <= base * 120,
+                "attempt {} delay {delay}ms outside ±20% of {base}ms",
+                attempts + 1
+            );
+        }
+        // Deterministic: same attempt, same delay (no RNG in the loop).
+        assert_eq!(reconnect_backoff(7), reconnect_backoff(7));
+        // Deep failure stays bounded.
+        assert!(reconnect_backoff(10_000).as_secs() <= 36);
+    }
+
+    #[test]
     fn stall_breaker_trips_on_sustained_silence_only() {
         // Brief loss bursts never trip, however deep: the episode rides
         // them out in drops and recovers.
@@ -19667,8 +20308,13 @@ mod tests {
         assert!(!drop_inbound_link(&fp));
         assert!(list_inbound_links().iter().all(|s| s.fingerprint_hex != fp));
         // Register: listed with name and address, droppable.
-        let (id, _rx, inputs, driving, last_input) =
-            register_inbound_link(&fp, "mint", "192.168.1.7:42110", Some(7));
+        let (id, _rx, inputs, driving, last_input) = register_inbound_link(
+            &fp,
+            "mint",
+            "192.168.1.7:42110",
+            kvm_core::ClientKind::Desktop,
+            Some(7),
+        );
         let listed: Vec<_> = list_inbound_links()
             .into_iter()
             .filter(|s| s.fingerprint_hex == fp)
@@ -20005,8 +20651,13 @@ mod tests {
         // 45s lease, so "old" is constructed arithmetically.
         let fp = "fd".repeat(32);
         assert!(!registry_input_recent_at(&fp, 1_000_000));
-        let (id, _drop, _events, _driving, last_input) =
-            register_inbound_link(&fp, "lease-probe", "192.168.1.9:42110", Some(7));
+        let (id, _drop, _events, _driving, last_input) = register_inbound_link(
+            &fp,
+            "lease-probe",
+            "192.168.1.9:42110",
+            kvm_core::ClientKind::Desktop,
+            Some(7),
+        );
         // Registered but silent: the sentinel is not freshness.
         assert!(!registry_input_recent_at(&fp, 1_000_000));
         last_input.store(900_000, std::sync::atomic::Ordering::Relaxed);
@@ -20428,7 +21079,10 @@ mod tests {
             exit_border_point(kvm_core::Edge::Right, (1500, 400), 1536, 960),
             (1535, 400)
         );
-        assert_eq!(exit_border_point(kvm_core::Edge::Left, (5, 5), 1, 1), (5, 5));
+        assert_eq!(
+            exit_border_point(kvm_core::Edge::Left, (5, 5), 1, 1),
+            (5, 5)
+        );
     }
 
     #[cfg(target_os = "windows")]

@@ -1,0 +1,174 @@
+# Changelog
+
+All notable changes are recorded here. Versioning follows the workspace
+version in `Cargo.toml`; `0.9.99` is the current release line and its
+assets are refreshed in place under the existing GitHub tag.
+
+## Unreleased — reliability / scalability / packaging round
+
+Theme: nine deep-research subagents traced every connection type
+(Windows↔Windows, Windows↔Linux, Linux↔Linux X11, Wayland, Android,
+transport/mesh, resource use, packaging). This round lands the
+correctness fixes that are headless-verifiable; items that need
+specific hardware (Wayland portal session seeding, X11 grab behaviour
+on a given Xorg, scroll calibration per compositor) are documented in
+`docs/RELIABILITY-SCALABILITY-PACKAGING.md` with the exact on-device
+checks, instead of being guessed at.
+
+### Reliability under load
+- Episode-stream writes are frame-atomic under deadline
+  (`write_frame_bounded`): a timed-out slice has accepted zero bytes
+  and is retried; a partial frame past the deadline errors the episode
+  (StateSync reconciles on the next one) instead of desyncing the
+  length-prefixed stream. Presses retry up to 3×500ms and releases 2×1s
+  before counting a stall — a stalled send delays a click, it no
+  longer deletes it mid-frame. Pings and ReleaseAll-before-park use
+  the same bounded path; a poisoned parked stream is finished, never
+  reused.
+- Capture-thread overflow travel (banked wheel/motion) flushes before
+  priority key/button/pinch sends instead of being overtaken (the old
+  flush branch was unreachable dead code).
+- Receiver episode loop is biased toward the authenticated stream, so
+  queued clicks are no longer starved by motion floods.
+- Unknown HID usages at either injector are logged and dropped instead
+  of tearing down the whole session.
+- `connect()` reconnect uses exponential backoff (1s→30s ±20% jitter,
+  reset on success) instead of a fixed 1s loop with a full heal
+  (status probes + discovery sweep + DNS) per retry.
+- Windows receiver drains banked wheel debt on `release_all` (it was
+  cleared twice and discarded — stall-merged flicks scrolled short);
+  Linux receiver flushes sub-detent hi-res remainders and zeroes its
+  banks so a tail cannot detonate into the next session's scroll.
+
+### Cross-lane ordering (double-click position correctness)
+- Sender: queued motion/wheel is drained and handled before priority
+  key/button events, so shared sequence allocation matches physical
+  order (a click no longer takes a lower sequence than the motion
+  that preceded it).
+- Receiver: a stream ordering barrier — once a non-motion stream
+  packet is processed, motion/wheel with sequence ≤ barrier arriving
+  on UDP/lane/datagram lanes is dropped as stale instead of moving
+  the cursor after the click.
+
+### Input fidelity (all connection types)
+- X11 horizontal scroll sign corrected to the repo-wide right-positive
+  convention (buttons 6/7 and valuators); a Mint-X11 sender no longer
+  pans the opposite direction from evdev/Wayland/Windows senders.
+- Linux receiver de-duplicates button presses/releases against held
+  state (a lost release can no longer manufacture a phantom click).
+- X11 raw motion arriving in the same report as scroll is preserved
+  (pending-motion queue) instead of being discarded.
+- Evdev press de-duplication is per-device (a stale hold on one
+  device can no longer eat another device's click), and button events
+  decoded in a report emit AFTER that report's motion/wheel at SYN,
+  so clicks land at the moved-to position.
+- XI grab sweep now enumerates the server's real master devices
+  (instead of assuming ids 2/3) and retries with a cooked-only mask
+  when a strict server refuses RAW classes inside an active grab.
+- ISO "<>|" key (scan 0x56 / VK_OEM_102 → HID 0x64) now crosses
+  Windows→Linux like every other key.
+
+### Wayland
+- Portal consent timeout raised 10s→60s with detach-instead-of-join
+  (the old code joined a worker blocked on the human's dialog click —
+  startup could hang forever behind it).
+- Worker select is biased (commands win over event floods); release
+  errors degrade instead of killing the worker.
+- Held keys/buttons are tracked: repeats are synthesized (500ms/33ms)
+  for the edge-only libei stream, and synthetic releases flush before
+  any portal release and at worker exit (no more stuck keys on the
+  peer after lock/home-return).
+- The portal is released only on NoTarget/Locked clamps — never during
+  push-budget accumulation, which previously deactivated capture after
+  the first excess pixel and reset the cursor inside the barrier.
+- Greeter classification: the `/run/user` fallback now runs only when
+  logind didn't answer, and skips uid<1000 / greeter accounts (a GDM
+  Wayland greeter's own runtime dir previously read as a logged-in
+  human and dead-ended pre-login control).
+- Backend selection: no more silent Xwayland XInput2 fallback on
+  Wayland sessions (it cannot see native Wayland input); portal is
+  attempted only on real Wayland sessions (plus the explicit override).
+- Wayland scroll test corrected to the true libei sign (discrete
+  positive = down) and continuous-axis scaling/banking pinned by test.
+
+### Receiver arbitration & transport
+- The single-driver permit is now enforced on every injecting lane
+  (episode stream Input, StateSync, TextInput, motion lane), not just
+  PointerHandoff/datagram/UDP: a second controller's frames are
+  dropped and counted busy instead of interleaving into the injector.
+  First frame claims lazily — the adoption point for fixed-peer drivers
+  and Android clients (which also now raise the live-drive signal).
+- Motion lane contract enforced: key/button/pinch frames on the lane
+  are dropped loudly instead of injecting unordered.
+- UDP motion sender is per-session (stored in the episode, armed at
+  open/pre-warm) instead of a process-global slot: a parked session
+  resumed after another peer was armed no longer sends its motion
+  encrypted for the wrong peer.
+- UDP sequence state resets when a peer's episode re-registers its
+  sink: a restarted sender child (same derived key, sequence near
+  zero) no longer black-holes forever against the old high-water mark.
+- Mesh arrangement validation: 2..=15 screens, this machine present
+  exactly once, unique names/cells/fingerprints — a self-less or
+  duplicate mesh can no longer wipe a working layout.
+
+### Multi-node (>2 machines)
+- Inbound session lists are sorted deterministically, so UI dial-back
+  no longer flips between peers when several machines are linked.
+- Layout wrap-around never targets the screen itself (diagonal/L
+  layouts clamp cleanly), and the Double-mode lone-pair fallback
+  respects the horizontal-edges toggle.
+
+### Android
+- Daemon kind-gating: an Android Hello no longer fabricates a dialable
+  daemon address, writes a 1920×1080 layout screen, or overwrites the
+  auto-connect address; `kind` is carried on ActiveSession/
+  RecentInbound and the desktop UI never dials back or arranges a
+  phone. Peer-book kind upgrades Desktop→Android (never downgrades).
+- JNI engine: background auto-connects no longer steal the active
+  target mid-drag; keep-alive pings every session (background sessions
+  no longer lease-expire after 45s); the input pump coalesces motion/
+  wheel bursts; duplicate-down touch resets release a latched drag
+  instead of stranding the button; Stop is per-peer (with a connect
+  generation so in-flight dials can't resurrect); fallbacks follow
+  connection order.
+- Legacy Slint Android engine compiles again against current wire
+  structs (overshoot_entry, MeshScreen.address, mesh edge flags).
+
+### Discovery correctness (UI)
+- Nearby devices now disappear when a peer stops answering: periodic
+  auto-scans publish empty results (previously discarded), tap-to-connect
+  probes liveness before dialling, and stale progressive-reveal steps
+  can no longer resurrect dead rows.
+- The offline banner's Start-service button is vertically centred with
+  the banner text (layout alignment fix).
+
+### Packaging & distribution
+- ARM64 release artifacts: Linux ARM64 (.deb + tarball) and Windows
+  ARM64 (setup + zip) built in CI on native ARM runners; ARM64 CI jobs
+  (Linux workspace check, Windows platform check) run on every push.
+- One-paste Linux installer detects architecture and package manager
+  (.deb on Debian family, tarball elsewhere), verifies SHA-256 against
+  the release `SHA256SUMS.txt`, and pins `--version` for source builds.
+- Windows one-paste installer (`install-one-liner.ps1`) detects x64 vs
+  ARM64, verifies checksums, and runs setup silently.
+- `LICENSE` (GPL-3.0) added and wired into the Inno wizard, the .deb,
+  the RPM spec (`thekvm.spec`) and Arch `PKGBUILD` (both new).
+- .deb builder takes version/arch from the environment (no more sed
+  mutation), ships the product icon + desktop entry, and its postinst
+  no longer fails when systemd is not PID 1.
+- `install.sh` gains Gentoo (emerge) and Void (xbps) dependency
+  branches, installs the hicolor icon, and degrades gracefully without
+  systemd instead of aborting.
+- Inno wizard: architecture-parameterized builds, dark-grey custom
+  options page, version synced with Cargo.toml; both Windows exes now
+  carry the product icon; manual-zip installer defaults to both-ways
+  mode and opens the UDP motion port (42112), matching the wizard path.
+- Release workflow publishes `SHA256SUMS.txt`, ships the extra Windows
+  scripts and Linux docs/icon in the portable archives.
+
+## 0.9.99 — spatial / scroll / multi-monitor round
+
+See `docs/SPATIAL-SCROLL-MULTIMON.md`: 2-D spatial mode with axis
+toggles and wrap-around, scroll-pipeline overhaul (magnitude-aware
+Windows dedup, stall-debt banking, X11 Core-grab valuators, evdev span
+normalization), multi-monitor detection phase 1, logs/guide polish.

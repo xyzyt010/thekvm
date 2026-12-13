@@ -416,8 +416,11 @@ impl PeerBook {
     }
 
     /// Pin with the device kind learned from the pairing wire message
-    /// (CON-03 yellow Android rows). An existing entry keeps its kind on
-    /// re-pin, so a legacy re-pin never downgrades an Android to Desktop.
+    /// (CON-03 yellow Android rows). Kind upgrades are monotonic: a
+    /// Desktop entry re-pinned with Android kind becomes Android (a peer
+    /// first pinned by a mesh/PinPeer path defaults to Desktop and must
+    /// be correctable), but an Android entry is never downgraded back by
+    /// a legacy re-pin.
     pub fn pin_with_kind(
         &mut self,
         name: impl Into<String>,
@@ -460,6 +463,10 @@ impl PeerBook {
             }
             if address.is_some() && peer.address != address {
                 peer.address = address;
+                changed = true;
+            }
+            if peer.kind == kvm_core::ClientKind::Desktop && kind == kvm_core::ClientKind::Android {
+                peer.kind = kind;
                 changed = true;
             }
             if changed {
@@ -834,6 +841,36 @@ mod peer_tests {
         assert!(peers
             .pin("bad fingerprint", "not-a-fingerprint".into())
             .is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn peer_kind_upgrades_to_android_but_never_downgrades() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("thekvm-peer-kind-{nonce}"));
+        let mut peers = PeerBook::load_or_create(&root).unwrap();
+        let fingerprint = "ef".repeat(32);
+        // First pinned as a desktop (e.g. by a mesh/PinPeer path).
+        peers
+            .pin_with_address("phone", fingerprint.clone(), None)
+            .unwrap();
+        assert_eq!(peers.peers[0].kind, kvm_core::ClientKind::Desktop);
+        // Re-pinned from the pairing wire with Android kind: upgrades.
+        peers
+            .pin_with_kind(
+                "phone",
+                fingerprint.clone(),
+                None,
+                kvm_core::ClientKind::Android,
+            )
+            .unwrap();
+        assert_eq!(peers.peers[0].kind, kvm_core::ClientKind::Android);
+        // A later legacy (Desktop) re-pin must not downgrade it back.
+        peers.pin_with_address("phone", fingerprint, None).unwrap();
+        assert_eq!(peers.peers[0].kind, kvm_core::ClientKind::Android);
         let _ = std::fs::remove_dir_all(root);
     }
 

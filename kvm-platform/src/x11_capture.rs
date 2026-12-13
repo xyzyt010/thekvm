@@ -170,6 +170,13 @@ pub struct X11Capture {
     /// refreshes the stamp, so synthesis never doubles it). Modifiers never
     /// repeat by OS convention and are excluded at emission time.
     held_keys: HashMap<u16, (std::time::Instant, std::time::Instant)>,
+    /// Motion derived from a raw report that ALSO carried a whole
+    /// scroll detent: the wheel returns first, the pointer step is
+    /// queued here and emitted by the next next_event call instead of
+    /// being discarded (scroll-while-moving drift was lost at report
+    /// rate). Bounded: past the cap the extra step drops, motion is
+    /// superseded by the next report anyway.
+    pending_events: std::collections::VecDeque<InputEvent>,
 }
 
 /// Initial hold before the first synthesized repeat, then the steady rate.
@@ -426,10 +433,14 @@ fn absolute_delta(last: Option<(f64, f64)>, x: f64, y: f64) -> (Option<(f64, f64
 
 /// Derive SmoothWheel 120ths from one raw motion's scroll valuators.
 /// Pure apart from the bank/lock maps: fractional deltas accumulate across
-/// events (slow scrolls survive), whole 120ths emit. Sign convention:
-/// XI positive scroll = fingers down/right = legacy buttons 5/7 =
-/// negative 120ths (buttons 4/6 are +120). Returns None when no scroll
-/// valuator on this device moved a whole unit yet.
+/// events (slow scrolls survive), whole 120ths emit. Sign convention
+/// (repo-wide canonical): SmoothWheel.y positive = up/away, x positive =
+/// right. XI valuators report fingers down/right as positive deltas, so
+/// vertical negates (button 5/down = -120, button 4/up = +120) while
+/// horizontal stays right-positive (button 7/right = +120, button
+/// 6/left = -120) — matching evdev REL_HWHEEL_HI_RES, Wayland, and the
+/// Windows PTP/HWHEEL paths. Returns None when no scroll valuator on
+/// this device moved a whole unit yet.
 ///
 /// Both axes always forward: a dominant-axis lock that zeroes the wobble
 /// axis killed horizontal scroll whenever a pan had any vertical finger
@@ -508,7 +519,9 @@ fn derive_scroll_wheel(
         let bank = banks.entry((sourceid, axis.axis)).or_insert(0.0);
         let whole = take_integer(bank, delta * axis.units_120ths);
         if axis.horizontal {
-            wheel_x -= whole;
+            // Right-positive (see the sign convention above): a positive
+            // XI horizontal delta is fingers moving right.
+            wheel_x += whole;
         } else {
             wheel_y -= whole;
         }
@@ -694,6 +707,7 @@ impl X11Capture {
             // empty tap only disables pinch, never capture startup.
             mt_pinch: crate::mt_pinch::MtPinchTap::open(),
             held_keys: HashMap::new(),
+            pending_events: std::collections::VecDeque::new(),
         };
         let left_ptr = capture.ensure_left_ptr();
         if left_ptr != 0 {
@@ -963,6 +977,120 @@ impl X11Capture {
         }
     }
 
+    /// Pointer-motion derivation for one XI raw report: relative deltas
+    /// banked sub-pixel; absolute sources (Xwayland pointers, tablets)
+    /// differenced against their last reported position. Returns None
+    /// under a Core grab (the core stream owns motion there, so nothing
+    /// double-counts) and for zero steps.
+    fn raw_motion_event(
+        &mut self,
+        event: &x11rb::protocol::xinput::RawMotionEvent,
+    ) -> Option<InputEvent> {
+        if self.grab_kind == GrabKind::Core {
+            return None;
+        }
+        XI_MOTION.fetch_add(1, Ordering::Relaxed);
+        // Never-seen motion source: resolve its semantics once
+        // (a failed query keeps the Relative default — today's
+        // behavior — and the next new device retries). Merged,
+        // never flipped: a device's mode cannot change at
+        // runtime, so a live entry is never overwritten.
+        if !self.motion_absolute.contains_key(&event.sourceid) {
+            for (id, absolute) in query_absolute_motion_sources(&self.connection) {
+                self.motion_absolute.entry(id).or_insert(absolute);
+            }
+            if self.motion_absolute.len() > 512 {
+                self.motion_absolute.clear();
+                self.abs_pos.clear();
+            }
+            if self
+                .motion_absolute
+                .get(&event.sourceid)
+                .copied()
+                .unwrap_or(false)
+            {
+                static FIRST_ABSOLUTE: std::sync::Once = std::sync::Once::new();
+                FIRST_ABSOLUTE.call_once(|| {
+                    tracing::info!(
+                        source = event.sourceid,
+                        "x11 absolute-motion source detected; raw positions difference into crossing deltas"
+                    );
+                });
+            }
+        }
+        let absolute = self
+            .motion_absolute
+            .get(&event.sourceid)
+            .copied()
+            .unwrap_or(false);
+        let raw_dx = axis_value(&event.valuator_mask, &event.axisvalues_raw, 0);
+        let raw_dy = axis_value(&event.valuator_mask, &event.axisvalues_raw, 1);
+        // Xwayland absolute pointers (see motion_absolute): raw
+        // axes 0/1 carry screen POSITIONS. Differencing
+        // consecutive reports yields the same relative steps
+        // classic servers deliver directly; feeding positions in
+        // as deltas would integrate screen coords as giant
+        // flings, and ignoring them drops every move.
+        let (dx, dy) = if absolute {
+            match (raw_dx, raw_dy) {
+                (Some(x), Some(y)) => {
+                    let last = self.abs_pos.get(&event.sourceid).copied();
+                    let (delta, anchor) = absolute_delta(last, x, y);
+                    self.abs_pos.insert(event.sourceid, anchor);
+                    match delta {
+                        Some((fdx, fdy)) => (
+                            take_integer(&mut self.motion_x, fdx),
+                            take_integer(&mut self.motion_y, fdy),
+                        ),
+                        None => (0, 0),
+                    }
+                }
+                _ => (0, 0),
+            }
+        } else {
+            (
+                raw_dx
+                    .map(|value| take_integer(&mut self.motion_x, value))
+                    .unwrap_or(0),
+                raw_dy
+                    .map(|value| take_integer(&mut self.motion_y, value))
+                    .unwrap_or(0),
+            )
+        };
+        if dx == 0 && dy == 0 {
+            // Counted, but quiet when the axes are present: a
+            // stationary absolute report or sub-pixel banking is
+            // normal tracking, not lost motion. Axes ABSENT is the
+            // wedge (device speaks valuators we never read) and
+            // stays loud, rate-limited, until motion flows again.
+            if raw_dx.is_none() && raw_dy.is_none() {
+                static ZERO_TOTAL: AtomicU64 = AtomicU64::new(0);
+                static ZERO_LAST_LOG: std::sync::OnceLock<
+                    std::sync::Mutex<Option<std::time::Instant>>,
+                > = std::sync::OnceLock::new();
+                let total = ZERO_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+                let slot = ZERO_LAST_LOG.get_or_init(|| std::sync::Mutex::new(None));
+                if let Ok(mut at) = slot.lock() {
+                    let now = std::time::Instant::now();
+                    if at.is_none_or(|when| {
+                        now.duration_since(when) >= std::time::Duration::from_secs(60)
+                    }) {
+                        *at = Some(now);
+                        tracing::info!(
+                            total,
+                            source = event.sourceid,
+                            absolute,
+                            mask_words = event.valuator_mask.len(),
+                            "x11 raw motion carries no usable axes; edge pushes cannot cross while this is all the server delivers"
+                        );
+                    }
+                }
+            }
+            return None;
+        }
+        Some(InputEvent::MouseMove { dx, dy })
+    }
+
     fn translate(&mut self, event: x11rb::protocol::Event) -> Option<InputEvent> {
         // Periodic own-device re-resolve (see OWN_SOURCE_REFRESH): the
         // injector's uinput slaves are born after this backend, so the name
@@ -1044,132 +1172,39 @@ impl X11Capture {
                 // still stops at the Core check — the core stream owns
                 // it there, so nothing double-counts.
                 // Smooth-scroll valuators FIRST: a scroll gesture carries
-                // no pointer motion, and motion below derives nothing —
-                // but when both move, the wheel wins (a scroll that also
-                // nudges the pointer must still scroll). Disjoint field
+                // no pointer motion, and motion derivation below yields
+                // nothing for it — but when BOTH move in one report, the
+                // wheel returns first and the pointer step queues in
+                // pending_events instead of being discarded with the
+                // report (scroll-while-moving drift). Disjoint field
                 // borrows: the axes map reads while only the bank writes.
-                if let Some(axes) = self.scroll_axes.get(&event.sourceid) {
-                    if let Some(wheel) = derive_scroll_wheel(
+                let wheel = match self.scroll_axes.get(&event.sourceid) {
+                    Some(axes) => derive_scroll_wheel(
                         event.sourceid,
                         &event.valuator_mask,
                         &event.axisvalues_raw,
                         axes,
                         &mut self.scroll_bank,
                         &mut self.scroll_phase,
-                    ) {
-                        static FIRST_SMOOTH: std::sync::Once = std::sync::Once::new();
-                        FIRST_SMOOTH.call_once(|| {
-                            tracing::info!(
-                                source = event.sourceid,
-                                "x11 smooth-scroll valuator derived into wheel events"
-                            );
-                        });
-                        return count_button_event(Some(wheel));
-                    }
-                }
-                if self.grab_kind == GrabKind::Core {
-                    return None;
-                }
-                XI_MOTION.fetch_add(1, Ordering::Relaxed);
-                // Never-seen motion source: resolve its semantics once
-                // (a failed query keeps the Relative default — today's
-                // behavior — and the next new device retries). Merged,
-                // never flipped: a device's mode cannot change at
-                // runtime, so a live entry is never overwritten.
-                if !self.motion_absolute.contains_key(&event.sourceid) {
-                    for (id, absolute) in query_absolute_motion_sources(&self.connection) {
-                        self.motion_absolute.entry(id).or_insert(absolute);
-                    }
-                    if self.motion_absolute.len() > 512 {
-                        self.motion_absolute.clear();
-                        self.abs_pos.clear();
-                    }
-                    if self
-                        .motion_absolute
-                        .get(&event.sourceid)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        static FIRST_ABSOLUTE: std::sync::Once = std::sync::Once::new();
-                        FIRST_ABSOLUTE.call_once(|| {
-                            tracing::info!(
-                                source = event.sourceid,
-                                "x11 absolute-motion source detected; raw positions difference into crossing deltas"
-                            );
-                        });
-                    }
-                }
-                let absolute = self
-                    .motion_absolute
-                    .get(&event.sourceid)
-                    .copied()
-                    .unwrap_or(false);
-                let raw_dx = axis_value(&event.valuator_mask, &event.axisvalues_raw, 0);
-                let raw_dy = axis_value(&event.valuator_mask, &event.axisvalues_raw, 1);
-                // Xwayland absolute pointers (see motion_absolute): raw
-                // axes 0/1 carry screen POSITIONS. Differencing
-                // consecutive reports yields the same relative steps
-                // classic servers deliver directly; feeding positions in
-                // as deltas would integrate screen coords as giant
-                // flings, and ignoring them drops every move.
-                let (dx, dy) = if absolute {
-                    match (raw_dx, raw_dy) {
-                        (Some(x), Some(y)) => {
-                            let last = self.abs_pos.get(&event.sourceid).copied();
-                            let (delta, anchor) = absolute_delta(last, x, y);
-                            self.abs_pos.insert(event.sourceid, anchor);
-                            match delta {
-                                Some((fdx, fdy)) => (
-                                    take_integer(&mut self.motion_x, fdx),
-                                    take_integer(&mut self.motion_y, fdy),
-                                ),
-                                None => (0, 0),
-                            }
-                        }
-                        _ => (0, 0),
-                    }
-                } else {
-                    (
-                        raw_dx
-                            .map(|value| take_integer(&mut self.motion_x, value))
-                            .unwrap_or(0),
-                        raw_dy
-                            .map(|value| take_integer(&mut self.motion_y, value))
-                            .unwrap_or(0),
-                    )
+                    ),
+                    None => None,
                 };
-                if dx == 0 && dy == 0 {
-                    // Counted, but quiet when the axes are present: a
-                    // stationary absolute report or sub-pixel banking is
-                    // normal tracking, not lost motion. Axes ABSENT is the
-                    // wedge (device speaks valuators we never read) and
-                    // stays loud, rate-limited, until motion flows again.
-                    if raw_dx.is_none() && raw_dy.is_none() {
-                        static ZERO_TOTAL: AtomicU64 = AtomicU64::new(0);
-                        static ZERO_LAST_LOG: std::sync::OnceLock<
-                            std::sync::Mutex<Option<std::time::Instant>>,
-                        > = std::sync::OnceLock::new();
-                        let total = ZERO_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-                        let slot = ZERO_LAST_LOG.get_or_init(|| std::sync::Mutex::new(None));
-                        if let Ok(mut at) = slot.lock() {
-                            let now = std::time::Instant::now();
-                            if at.is_none_or(|when| {
-                                now.duration_since(when) >= std::time::Duration::from_secs(60)
-                            }) {
-                                *at = Some(now);
-                                tracing::info!(
-                                    total,
-                                    source = event.sourceid,
-                                    absolute,
-                                    mask_words = event.valuator_mask.len(),
-                                    "x11 raw motion carries no usable axes; edge pushes cannot cross while this is all the server delivers"
-                                );
-                            }
+                if wheel.is_some() {
+                    static FIRST_SMOOTH: std::sync::Once = std::sync::Once::new();
+                    FIRST_SMOOTH.call_once(|| {
+                        tracing::info!(
+                            source = event.sourceid,
+                            "x11 smooth-scroll valuator derived into wheel events"
+                        );
+                    });
+                    if self.pending_events.len() < 8 {
+                        if let Some(motion) = self.raw_motion_event(&event) {
+                            self.pending_events.push_back(motion);
                         }
                     }
-                    return None;
+                    return count_button_event(wheel);
                 }
-                Some(InputEvent::MouseMove { dx, dy })
+                self.raw_motion_event(&event)
             }
             // Grabbed-core stream (see GrabKind::Core): live ONLY while
             // core-grabbed. Core events carry no source id, so no
@@ -1263,6 +1298,9 @@ impl CaptureBackend for X11Capture {
             }
             if let Some(gesture) = self.mt_pinch.take_pending() {
                 return Ok(gesture);
+            }
+            if let Some(event) = self.pending_events.pop_front() {
+                return Ok(event);
             }
             // Typematic hold-repeat (see held_keys): X servers that emit a
             // single press per hold would otherwise starve Windows receivers
@@ -1537,6 +1575,63 @@ const XI_GRAB_SINGLETONS: [u16; 2] = [0, 1];
 const XI_GRAB_MASTER_PAIR: [u16; 2] = [2, 3];
 const XI_UNGRAB_SWEEP: [u16; 4] = [0, 1, 2, 3];
 
+/// Master pointer/keyboard device ids from one XIQueryDevice reply,
+/// sorted + deduped. Pure for tests: the sweep must grab the REAL
+/// masters (ids are server-assigned, not invariably 2/3).
+fn master_device_ids(infos: &[xinput::XIDeviceInfo]) -> Vec<u16> {
+    let mut ids: Vec<u16> = infos
+        .iter()
+        .filter(|info| {
+            info.type_ == xinput::DeviceType::MASTER_POINTER
+                || info.type_ == xinput::DeviceType::MASTER_KEYBOARD
+        })
+        .map(|info| info.deviceid)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Enumerate the server's master devices (XIQueryDevice on XIAllDevices).
+/// Empty on any failure — callers fall back to the historical [2, 3].
+fn query_master_devices(connection: &RustConnection) -> Vec<u16> {
+    let reply = connection
+        .xinput_xi_query_device(0u16)
+        .map_err(|error| format!("query XInput2 masters: {error}"))
+        .and_then(|cookie| {
+            cookie
+                .reply()
+                .map_err(|error| format!("read XInput2 masters: {error}"))
+        });
+    match reply {
+        Ok(reply) => master_device_ids(&reply.infos),
+        Err(error) => {
+            tracing::debug!(%error, "XInput2 master enumeration unavailable; using fallback ids");
+            Vec::new()
+        }
+    }
+}
+
+/// All-or-none grab of one selector set under one mask variant: a
+/// partial hold (pointer grabbed, keyboard refused) leaks local keys
+/// while driving, so any refusal unwinds the whole set before the
+/// caller advances to the next strategy.
+fn try_grab_set(
+    connection: &RustConnection,
+    grab_window: xproto::Window,
+    cursor: u32,
+    selectors: &[u16],
+    cooked_only: bool,
+) -> Result<Vec<u16>, String> {
+    for deviceid in selectors {
+        if let Err(error) = xi_grab(connection, grab_window, *deviceid, cursor, cooked_only) {
+            let _ = xi_ungrab_selectors(connection, selectors);
+            return Err(format!("{selectors:?} cooked_only={cooked_only}: {error}"));
+        }
+    }
+    Ok(selectors.to_vec())
+}
+
 /// XI2 active grab of all master devices (raw-device semantics). Free
 /// function so the capture trait keeps only the backend interface.
 /// The grab targets OUR OWN invisible window, never root: a
@@ -1559,13 +1654,25 @@ fn xi_grab(
     grab_window: xproto::Window,
     deviceid: u16,
     cursor: u32,
+    cooked_only: bool,
 ) -> Result<(), PlatformError> {
-    let mask = [raw_mask()
-        | u32::from(xinput::XIEventMask::BUTTON_PRESS)
+    // Cooked-only retry: strict servers reject RAW classes inside an
+    // active-grab mask (BadValue) while accepting the same grab with
+    // cooked classes alone. Raw events keep flowing to our root-window
+    // selection either way (raw delivery bypasses grabs by XI2 design),
+    // so a cooked-only hold still captures everything AND suppresses
+    // local delivery — strictly better than the core-grab fallback,
+    // which kills raw delivery (and smooth valuators) entirely.
+    let cooked = u32::from(xinput::XIEventMask::BUTTON_PRESS)
         | u32::from(xinput::XIEventMask::BUTTON_RELEASE)
         | u32::from(xinput::XIEventMask::MOTION)
         | u32::from(xinput::XIEventMask::KEY_PRESS)
-        | u32::from(xinput::XIEventMask::KEY_RELEASE)];
+        | u32::from(xinput::XIEventMask::KEY_RELEASE);
+    let mask = [if cooked_only {
+        cooked
+    } else {
+        raw_mask() | cooked
+    }];
     let status = connection
         .xinput_xi_grab_device(
             grab_window,
@@ -1601,30 +1708,44 @@ fn xi_grab_sweep(
     cursor: u32,
 ) -> Result<Vec<u16>, PlatformError> {
     let mut refusals = Vec::new();
-    for deviceid in XI_GRAB_SINGLETONS {
-        match xi_grab(connection, grab_window, deviceid, cursor) {
-            Ok(()) => return Ok(vec![deviceid]),
+    // Real master ids from the server (never assume 2/3); the hardcoded
+    // pair stays as the enumeration-failure fallback.
+    let masters = query_master_devices(connection);
+    let master_set: Vec<u16> = if masters.is_empty() {
+        XI_GRAB_MASTER_PAIR.to_vec()
+    } else {
+        masters
+    };
+    // Strategy ladder: abstract selectors, then concrete masters —
+    // each first with the full RAW+cooked mask, then cooked-only for
+    // servers that refuse RAW classes inside an active grab mask.
+    for cooked_only in [false, true] {
+        for deviceid in XI_GRAB_SINGLETONS {
+            match xi_grab(connection, grab_window, deviceid, cursor, cooked_only) {
+                Ok(()) => return Ok(vec![deviceid]),
+                Err(error) => {
+                    tracing::debug!(deviceid, cooked_only, %error, "XI grab selector refused");
+                    refusals.push(format!("{deviceid} cooked_only={cooked_only}: {error}"));
+                }
+            }
+        }
+        match try_grab_set(connection, grab_window, cursor, &master_set, cooked_only) {
+            Ok(held) => return Ok(held),
             Err(error) => {
-                tracing::debug!(deviceid, %error, "XI grab selector refused");
-                refusals.push(format!("{deviceid}: {error}"));
+                tracing::debug!(%error, "XI concrete-master grab refused");
+                refusals.push(error);
             }
         }
     }
-    // Concrete masters last: two holds or none (see above).
-    let pair = XI_GRAB_MASTER_PAIR
-        .into_iter()
-        .map(|deviceid| xi_grab(connection, grab_window, deviceid, cursor))
-        .collect::<Vec<_>>();
-    if pair.iter().all(|result| result.is_ok()) {
-        return Ok(XI_GRAB_MASTER_PAIR.to_vec());
-    }
-    for result in &pair {
-        if let Err(error) = result {
-            tracing::debug!(%error, "XI concrete-master grab refused");
-            refusals.push(format!("master-pair: {error}"));
+    // Unwind anything a partial attempt may have armed (best-effort,
+    // sweep includes both enumerated and historical ids).
+    let mut sweep: Vec<u16> = XI_UNGRAB_SWEEP.to_vec();
+    for id in &master_set {
+        if !sweep.contains(id) {
+            sweep.push(*id);
         }
     }
-    let _ = xi_ungrab_selectors(connection, &XI_UNGRAB_SWEEP);
+    let _ = xi_ungrab_selectors(connection, &sweep);
     Err(PlatformError::Capture(format!(
         "XInput2 device grab was rejected ({})",
         refusals.join("; ")
@@ -1753,9 +1874,11 @@ fn button_event(detail: u32, pressed: bool) -> Option<InputEvent> {
         // detent is 120 smooth units, so old peers get their exact detent
         // back through the sender-side downgrade.
         4..=7 if pressed => Some(InputEvent::SmoothWheel {
+            // X11: 4=up, 5=down, 6=left, 7=right. Canonical wire signs:
+            // y positive = up, x positive = right.
             x: match detail {
-                6 => 120,
-                7 => -120,
+                6 => -120,
+                7 => 120,
                 _ => 0,
             },
             y: match detail {
@@ -1950,7 +2073,8 @@ mod tests {
             derive_scroll_wheel(13, &mask, &[tick], &vertical, &mut banks, &mut phases),
             Some(InputEvent::SmoothWheel { x: 0, y: -1 })
         );
-        // Horizontal valuators drive x with the same right-negative sign.
+        // Horizontal valuators drive x right-positive (canonical wire
+        // sign; evdev/Wayland/Windows all agree).
         let horizontal = vec![ScrollAxis {
             axis: 3,
             horizontal: true,
@@ -1961,7 +2085,7 @@ mod tests {
         let hmask = [0b1000u32];
         assert_eq!(
             derive_scroll_wheel(13, &hmask, &[one], &horizontal, &mut banks, &mut phases),
-            Some(InputEvent::SmoothWheel { x: -120, y: 0 })
+            Some(InputEvent::SmoothWheel { x: 120, y: 0 })
         );
         // Axes the device never advertised contribute nothing.
         assert_eq!(
@@ -2024,7 +2148,7 @@ mod tests {
                     &mut banks,
                     &mut phases
                 ),
-                Some(InputEvent::SmoothWheel { x: -120, y: -30 })
+                Some(InputEvent::SmoothWheel { x: 120, y: -30 })
             );
         }
         // A true 1:1 diagonal on another device forwards both at once.
@@ -2033,7 +2157,7 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(
                 derive_scroll_wheel(14, &mask, &[x_one, x_one], &axes, &mut banks, &mut phases),
-                Some(InputEvent::SmoothWheel { x: -120, y: -120 })
+                Some(InputEvent::SmoothWheel { x: 120, y: -120 })
             );
         }
     }
@@ -2077,9 +2201,60 @@ mod tests {
                     &mut banks,
                     &mut phases
                 ),
-                Some(InputEvent::SmoothWheel { x: -60, y: -30 })
+                Some(InputEvent::SmoothWheel { x: 60, y: -30 })
             );
         }
+    }
+
+    #[test]
+    fn button_scroll_signs_match_the_canonical_wire_convention() {
+        use super::button_event;
+        // X11 detent buttons: 4=up, 5=down, 6=left, 7=right. Wire:
+        // y positive = up, x positive = right (evdev/Wayland/PTP agree).
+        assert_eq!(
+            button_event(4, true),
+            Some(InputEvent::SmoothWheel { x: 0, y: 120 })
+        );
+        assert_eq!(
+            button_event(5, true),
+            Some(InputEvent::SmoothWheel { x: 0, y: -120 })
+        );
+        assert_eq!(
+            button_event(6, true),
+            Some(InputEvent::SmoothWheel { x: -120, y: 0 })
+        );
+        assert_eq!(
+            button_event(7, true),
+            Some(InputEvent::SmoothWheel { x: 120, y: 0 })
+        );
+        // Releases of scroll buttons never emit wheel travel.
+        assert_eq!(button_event(4, false), None);
+        assert_eq!(button_event(7, false), None);
+    }
+
+    #[test]
+    fn master_device_ids_pick_real_masters_not_assumed_2_and_3() {
+        use super::master_device_ids;
+        use x11rb::protocol::xinput::{DeviceType, XIDeviceInfo};
+        let info = |deviceid, type_| XIDeviceInfo {
+            deviceid,
+            type_,
+            attachment: 0,
+            enabled: true,
+            name: Vec::new(),
+            classes: Vec::new(),
+        };
+        // Masters at unusual ids (multi-seat / reordered servers) are
+        // found; slaves and floating devices are ignored; dupes collapse.
+        let infos = vec![
+            info(9, DeviceType::MASTER_KEYBOARD),
+            info(4, DeviceType::SLAVE_POINTER),
+            info(12, DeviceType::MASTER_POINTER),
+            info(9, DeviceType::MASTER_KEYBOARD),
+            info(7, DeviceType::FLOATING_SLAVE),
+        ];
+        assert_eq!(master_device_ids(&infos), vec![9, 12]);
+        assert!(master_device_ids(&[]).is_empty());
     }
 
     #[test]

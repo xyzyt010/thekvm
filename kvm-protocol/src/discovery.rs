@@ -200,6 +200,40 @@ pub async fn scan(timeout: Duration) -> std::io::Result<Vec<(SocketAddr, Adverti
     Ok(results)
 }
 
+/// Liveness probe for one already-discovered address: send the discovery
+/// request unicast to `target`'s host (the discovery port, whatever QUIC
+/// port the caller dials) and report whether a valid advertisement comes
+/// back from that same host before `timeout`. The UI probes a Nearby
+/// row at tap time so a computer whose app died after the last scan is
+/// dropped from the list instead of failing minutes later at dial time.
+/// A `false` result is only ever used to refresh the list, never to
+/// block a manual/IP connect.
+pub async fn probe_target(target: SocketAddr, timeout: Duration) -> bool {
+    let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return false;
+    };
+    let _ = socket.set_broadcast(true);
+    let destination = SocketAddr::from((target.ip(), DISCOVERY_PORT));
+    if socket.send_to(REQUEST, destination).await.is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut buffer = [0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let received = tokio::time::timeout(remaining, socket.recv_from(&mut buffer)).await;
+        let Ok(Ok((length, source))) = received else {
+            return false;
+        };
+        if source.ip() == target.ip() && decode_advertisement(&buffer[..length]).is_ok() {
+            return true;
+        }
+    }
+}
+
 fn validate(advertisement: &Advertisement) -> std::io::Result<()> {
     if advertisement.node_name.trim().is_empty()
         || advertisement.node_name.len() > MAX_DEVICE_NAME_BYTES

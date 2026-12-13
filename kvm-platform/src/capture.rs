@@ -213,10 +213,10 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
         let Some((px, py)) = virtual_centre() else {
             return false;
         };
-        let dist_target = (i64::from(cx) - i64::from(x)).abs()
-            + (i64::from(cy) - i64::from(y)).abs();
-        let dist_park = (i64::from(cx) - i64::from(px)).abs()
-            + (i64::from(cy) - i64::from(py)).abs();
+        let dist_target =
+            (i64::from(cx) - i64::from(x)).abs() + (i64::from(cy) - i64::from(y)).abs();
+        let dist_park =
+            (i64::from(cx) - i64::from(px)).abs() + (i64::from(cy) - i64::from(py)).abs();
         dist_park > 64 && dist_target < dist_park
     }
     warp_cursor(x, y)?;
@@ -252,9 +252,7 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
         y,
         "warp_cursor_verified: cursor did not land on the warp target after retries"
     );
-    Err(PlatformError::Capture(
-        "warp did not land on target".into(),
-    ))
+    Err(PlatformError::Capture("warp did not land on target".into()))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -867,8 +865,11 @@ pub fn create_capture(
             }
             None => {}
         }
-        let wayland = _prefer_wayland || is_wayland_session();
-        if wayland {
+        // The portal is attempted only on actual Wayland sessions (plus
+        // the explicit override above): topology startup passes
+        // prefer_wayland=true unconditionally, and prompting for portal
+        // consent on a pure X11 session is wrong (and slow to fail).
+        if is_wayland_session() {
             match crate::wayland_capture::WaylandCapture::create(_exclusive, true) {
                 Ok(capture) => {
                     tracing::info!("using Wayland input-capture portal backend");
@@ -878,18 +879,20 @@ pub fn create_capture(
                     tracing::debug!(%error, "Wayland input-capture portal unavailable; trying evdev")
                 }
             }
-            if is_wayland_session() {
-                match DefaultCapture::create() {
-                    Ok(capture) => {
-                        tracing::info!("using evdev kernel capture backend for Wayland session");
-                        return Ok(Box::new(capture));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "evdev capture unavailable in Wayland session; falling back to Xwayland"
-                        );
-                    }
+            match DefaultCapture::create() {
+                Ok(capture) => {
+                    tracing::info!("using evdev kernel capture backend for Wayland session");
+                    return Ok(Box::new(capture));
+                }
+                Err(error) => {
+                    // No Xwayland XInput2 fallback here: it connects
+                    // happily but only ever sees X11-window input, never
+                    // native Wayland surfaces — a backend that reports
+                    // ready while topology is silently dead. Fail loudly
+                    // with the actionable fix instead.
+                    return Err(PlatformError::Capture(format!(
+                        "Wayland session: input-capture portal unavailable or denied and evdev capture unavailable ({error}); approve the portal prompt, or add this user to the 'input' group and log in again"
+                    )));
                 }
             }
         }
@@ -918,12 +921,12 @@ mod win32_hooks {
     use windows::Win32::Foundation::{
         CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, DESKTOPHORZRES};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, DESKTOPHORZRES};
     use windows::Win32::UI::Input::{
         GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUTDEVICE,
         RAWINPUTHEADER, RAWMOUSE, RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDEV_REMOVE, RID_INPUT,
@@ -933,17 +936,16 @@ mod win32_hooks {
         CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
         KillTimer, LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor,
-        SetCursorPos, SetTimer,
-        SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU, HWND_MESSAGE, HWND_TOPMOST,
-        IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        SM_CXVIRTUALSCREEN, SM_CXSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+        SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
+        ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, HC_ACTION, HMENU,
+        HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+        PM_NOREMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
     };
 
     static SENDER: OnceLock<Mutex<Option<Sender<InputEvent>>>> = OnceLock::new();
@@ -1457,8 +1459,7 @@ mod win32_hooks {
         let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
         if thread_id != 0 {
             unsafe {
-                let _ =
-                    PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -1696,8 +1697,7 @@ mod win32_hooks {
             // Shield-hold expiry timer (see SHIELD_HOLD_UNTIL_MS): destroy
             // the deferred shield unless a new drive re-armed meanwhile.
             if message.hwnd.0.is_null() && message.message == WM_TIMER {
-                if !BLOCK_LOCAL.load(Ordering::Acquire)
-                    && GUARD_PIXEL.load(Ordering::Acquire) != 0
+                if !BLOCK_LOCAL.load(Ordering::Acquire) && GUARD_PIXEL.load(Ordering::Acquire) != 0
                 {
                     let _ = scroll_guard_pixel(false);
                 }
@@ -2392,10 +2392,7 @@ mod win32_hooks {
                 "crossing record: PARK WARP executed"
             );
             PARK_WARP_COUNT.fetch_add(1, Ordering::Relaxed);
-            PARK_WARP_LAST_BLOCK.store(
-                BLOCK_LOCAL.load(Ordering::Acquire),
-                Ordering::Release,
-            );
+            PARK_WARP_LAST_BLOCK.store(BLOCK_LOCAL.load(Ordering::Acquire), Ordering::Release);
             PARK_WARP_LAST_MS.store(uptime_ms(), Ordering::Release);
             unsafe {
                 let _ = SetCursor(driving_cursor());
@@ -3581,8 +3578,9 @@ mod win32_hooks {
         /// only arm the echo buckets, never the dedup window.
         fn note_hook(&mut self, x: i32, y: i32, own: bool, now: std::time::Instant) {
             if own {
-                self.own_echoes
-                    .retain(|(at, _, _)| now.duration_since(*at).as_millis() <= WHEEL_ECHO_WINDOW_MS);
+                self.own_echoes.retain(|(at, _, _)| {
+                    now.duration_since(*at).as_millis() <= WHEEL_ECHO_WINDOW_MS
+                });
                 self.own_echoes.push_back((now, x, y));
                 while self.own_echoes.len() > 64 {
                     self.own_echoes.pop_front();
@@ -5441,6 +5439,7 @@ mod win32_hooks {
             0x3b..=0x44 => 0x3a + (scan_code - 0x3b),
             0x45 => 0x53,
             0x46 => 0x47,
+            0x56 => 0x64, // ISO "<>|" extra key (VK_OEM_102), HID Non-US backslash
             0x57 => 0x44,
             0x58 => 0x45,
             _ => return None,
@@ -5492,6 +5491,7 @@ mod win32_hooks {
             0x5b => 0xe3,
             0x5c => 0xe7,
             0x5d => 0x65,
+            0xe2 => 0x64, // VK_OEM_102: ISO "<>|" key, HID Non-US backslash
             // F-row media keys: captured as virtual keys (they carry no
             // useful scan code) and injected back as VK on the peer — the
             // VK -> HID -> VK round trip mirrors key_virtual_key.
@@ -5510,8 +5510,7 @@ mod win32_hooks {
         #[test]
         fn scroll_shield_covers_the_screen_and_lifts() {
             use super::{
-                scroll_guard_pixel, GetCursorPos, WindowFromPoint, GUARD_PIXEL, GUARD_SHIELD,
-                POINT,
+                scroll_guard_pixel, GetCursorPos, WindowFromPoint, GUARD_PIXEL, GUARD_SHIELD, POINT,
             };
             use std::sync::atomic::Ordering;
             // Parking centers the cursor for exact motion sampling; save
@@ -5528,10 +5527,8 @@ mod win32_hooks {
                 let under = WindowFromPoint(saved);
                 if !under.0.is_null() {
                     let mut name = [0u16; 64];
-                    let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(
-                        under,
-                        &mut name,
-                    );
+                    let len =
+                        windows::Win32::UI::WindowsAndMessaging::GetClassNameW(under, &mut name);
                     let class = String::from_utf16_lossy(&name[..len.max(0) as usize]);
                     if class == "TheKvmGuard" {
                         return;
@@ -5544,7 +5541,10 @@ mod win32_hooks {
             }
             let raw = GUARD_PIXEL.load(Ordering::Acquire);
             assert_ne!(raw, 0, "shield hwnd must be published");
-            assert!(GUARD_SHIELD.load(Ordering::Acquire), "full-screen shield expected");
+            assert!(
+                GUARD_SHIELD.load(Ordering::Acquire),
+                "full-screen shield expected"
+            );
             let mut point = POINT::default();
             // SAFETY: plain Win32 queries on the test's own desktop.
             unsafe {
@@ -5659,7 +5659,10 @@ mod win32_hooks {
             let mut saved = POINT::default();
             let have_saved = unsafe { GetCursorPos(&mut saved) }.is_ok();
             set_exclusive(true);
-            assert!(scroll_guard_pixel(true), "guard pixel/shield must be created");
+            assert!(
+                scroll_guard_pixel(true),
+                "guard pixel/shield must be created"
+            );
             let park = park_point().expect("park point set by the guard");
             // An escape the hook missed must become forwarded motion. The
             // old slow tick warped it away unseen: a live drive captured
@@ -5773,7 +5776,12 @@ mod win32_hooks {
             assert_eq!(hid_from_scan_code(0x38, true), Some(0xe6)); // RAlt
             assert_eq!(hid_from_vk(0x5b), Some(0xe3)); // LWin fallback
             assert_eq!(hid_from_vk(0x5c), Some(0xe7)); // RWin fallback
-                                                       // F-row media keys (round trip with key_virtual_key).
+                                                       // ISO 102nd key "<>|": scan 0x56 / VK_OEM_102 -> HID 0x64, so
+                                                       // it crosses Windows->Linux like every other key (the Linux
+                                                       // injector already maps HID 0x64 back to evdev 86).
+            assert_eq!(hid_from_scan_code(0x56, false), Some(0x64));
+            assert_eq!(hid_from_vk(0xe2), Some(0x64));
+            // F-row media keys (round trip with key_virtual_key).
             assert_eq!(hid_from_vk(0xAD), Some(0x7f)); // mute
             assert_eq!(hid_from_vk(0xAF), Some(0x80)); // volume up
             assert_eq!(hid_from_vk(0xAE), Some(0x81)); // volume down

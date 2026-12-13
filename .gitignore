@@ -26,3 +26,14 @@ dist/**/thekvm-*-setup.exe
 /android-app/**/build/
 /android-app/local.properties
 /android-app/app/src/main/jniLibs/
+
+# Root-level scratch from heads-down sessions (unrelated debs, probes);
+# real artifacts live under dist/ or packaging/.
+/*.deb
+/*.zip
+/*.exe
+/*.apk
+/deb-extract*/
+extract_deb.py
+listpool.py
+probe_test.rs

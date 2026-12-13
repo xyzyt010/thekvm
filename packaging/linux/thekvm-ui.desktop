@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TheKVM
+GenericName=Cross-OS keyboard/mouse sharing
+Comment=Pair and control nearby machines with one keyboard and mouse
+Exec=/usr/bin/kvm-ui
+Icon=thekvm
+Terminal=false
+Categories=Network;Utility;
+Keywords=kvm;keyboard;mouse;synergy;deskflow;

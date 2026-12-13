@@ -615,11 +615,10 @@ where
     const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
     #[cfg(not(target_os = "windows"))]
     const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-    let request =
-        match tokio::time::timeout(FIRST_FRAME_TIMEOUT, read_request(&mut stream)).await {
-            Ok(result) => result?,
-            Err(_) => return Ok(()),
-        };
+    let request = match tokio::time::timeout(FIRST_FRAME_TIMEOUT, read_request(&mut stream)).await {
+        Ok(result) => result?,
+        Err(_) => return Ok(()),
+    };
     let Some(request) = request else {
         return Ok(());
     };

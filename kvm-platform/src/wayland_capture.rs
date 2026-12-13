@@ -24,7 +24,11 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::LocalSet;
 
-const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Portal consent is a human decision (a dialog): recorded GNOME runs
+/// take ~13s to approve, so 10s timed out on normal users. 60s covers
+/// walking to the machine; the timeout path detaches (never joins) the
+/// worker — see `create`.
+const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(60);
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 enum Command {
@@ -79,11 +83,24 @@ impl WaylandCapture {
                 let _ = worker.join();
                 Err(PlatformError::Capture(error))
             }
-            Err(error) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // The worker is blocked awaiting the portal consent
+                // dialog; joining would hang startup behind the human
+                // indefinitely. Detach instead: ready_rx drops with this
+                // call, so when the portal eventually answers, the
+                // worker's ready send fails, it terminates the session,
+                // and the thread exits on its own.
+                drop(worker);
+                Err(PlatformError::Capture(
+                    "Wayland input capture initialization timed out waiting for portal consent"
+                        .into(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = worker.join();
-                Err(PlatformError::Capture(format!(
-                    "Wayland input capture initialization timed out: {error}"
-                )))
+                Err(PlatformError::Capture(
+                    "Wayland input capture worker exited during initialization".into(),
+                ))
             }
         }
     }
@@ -210,32 +227,94 @@ async fn run_wayland_capture(
 
     let mut exclusive = initial_exclusive;
     let mut accumulator = EventAccumulator::default();
+    // Held keys (usage -> (pressed_at, last_repeat_at)) for repeat
+    // synthesis: libei delivers pure press/release edges, so a held key
+    // toward a Windows receiver would type exactly one character
+    // without synthesized repeats (delay/rate follow the X11 backend's
+    // 500ms/33ms convention). Held buttons ride along for the
+    // stuck-hold flush on release/exit.
+    let mut held_keys: std::collections::HashMap<u16, (std::time::Instant, std::time::Instant)> =
+        std::collections::HashMap::new();
+    let mut held_buttons: Vec<MouseButton> = Vec::new();
+    let mut repeat_tick = tokio::time::interval(Duration::from_millis(50));
     let result = loop {
         tokio::select! {
+            // Commands first (biased): a release/shutdown must never
+            // queue behind a portal event flood.
+            biased;
             command = command_rx.recv() => match command {
                 Some(Command::SetExclusive(enabled)) => {
                     exclusive = enabled;
                     // Releasing a portal capture is the compositor-safe way
                     // to return control locally. The next barrier crossing
                     // can activate it again when the peer becomes available.
+                    // Flush held controls first (the peer must see the ups)
+                    // and tolerate release errors: a failed release must
+                    // degrade, never kill the worker (and strand holds).
                     if !enabled {
-                        capture.release().await.map_err(|error| format!("release Wayland capture: {error}"))?;
+                        flush_held_holds(&event_tx, &mut held_keys, &mut held_buttons);
+                        if let Err(error) = capture.release().await {
+                            tracing::warn!(%error, "Wayland capture release failed; continuing");
+                        }
                     }
                 }
                 Some(Command::Release) => {
-                    capture.release().await.map_err(|error| format!("release Wayland capture: {error}"))?;
+                    flush_held_holds(&event_tx, &mut held_keys, &mut held_buttons);
+                    if let Err(error) = capture.release().await {
+                        tracing::warn!(%error, "Wayland capture release failed; continuing");
+                    }
                 }
                 Some(Command::Shutdown) | None => break Ok(()),
+            },
+            _ = repeat_tick.tick() => {
+                let now = std::time::Instant::now();
+                for (usage, (pressed_at, last_repeat)) in held_keys.iter_mut() {
+                    if now.duration_since(*pressed_at) >= Duration::from_millis(500)
+                        && now.duration_since(*last_repeat) >= Duration::from_millis(33)
+                    {
+                        *last_repeat = now;
+                        let _ = event_tx.send(InputEvent::Key(KeyEvent {
+                            usage: *usage,
+                            pressed: true,
+                            repeat: true,
+                        }));
+                    }
+                }
             },
             event = capture.next() => match event {
                 Some(Ok((_handle, CaptureEvent::Begin))) => {
                     if !exclusive && !capture_when_inactive {
-                        capture.release().await.map_err(|error| format!("release inactive Wayland capture: {error}"))?;
+                        if let Err(error) = capture.release().await {
+                            tracing::warn!(%error, "inactive Wayland capture release failed; continuing");
+                        }
                     }
                 }
                 Some(Ok((_handle, CaptureEvent::Input(event))))
                     if exclusive || capture_when_inactive => {
                     if let Some(event) = translate_event(event, &mut accumulator) {
+                        match &event {
+                            InputEvent::Key(key) => {
+                                if key.pressed {
+                                    held_keys
+                                        .entry(key.usage)
+                                        .or_insert_with(|| {
+                                            (std::time::Instant::now(), std::time::Instant::now())
+                                        });
+                                } else {
+                                    held_keys.remove(&key.usage);
+                                }
+                            }
+                            InputEvent::MouseButton { button, pressed } => {
+                                if *pressed {
+                                    if !held_buttons.contains(button) {
+                                        held_buttons.push(*button);
+                                    }
+                                } else {
+                                    held_buttons.retain(|held| held != button);
+                                }
+                            }
+                            _ => {}
+                        }
                         if event_tx.send(event).is_err() {
                             break Ok(());
                         }
@@ -247,11 +326,40 @@ async fn run_wayland_capture(
             },
         }
     };
+    // Never strand a hold on the peer because the backend died or
+    // released mid-press: synthesize the ups before terminating.
+    flush_held_holds(&event_tx, &mut held_keys, &mut held_buttons);
 
     if let Err(error) = capture.terminate().await {
         return result.and_then(|()| Err(format!("terminate Wayland capture: {error}")));
     }
     result
+}
+
+/// Emit synthetic releases for every key/button the portal path
+/// currently holds, and clear the hold sets. Called before any portal
+/// release and before worker exit: without the ups, the peer keeps the
+/// key/button pressed (auto-repeat makes it endless on Windows) until
+/// episode teardown.
+fn flush_held_holds(
+    event_tx: &Sender<InputEvent>,
+    held_keys: &mut std::collections::HashMap<u16, (std::time::Instant, std::time::Instant)>,
+    held_buttons: &mut Vec<MouseButton>,
+) {
+    let keys: Vec<u16> = held_keys.drain().map(|(usage, _)| usage).collect();
+    for usage in keys {
+        let _ = event_tx.send(InputEvent::Key(KeyEvent {
+            usage,
+            pressed: false,
+            repeat: false,
+        }));
+    }
+    for button in held_buttons.drain(..) {
+        let _ = event_tx.send(InputEvent::MouseButton {
+            button,
+            pressed: false,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -405,12 +513,16 @@ mod tests {
         );
         // Sub-detent touchpad motion is forwarded raw, not banked: 60
         // 120ths arrives as 60 120ths (old code truncated it to zero).
+        // Sign: libei discrete POSITIVE = scroll DOWN (mutter/KWin send
+        // +120 for down); wire SmoothWheel positive = up — so +60 down
+        // arrives as y=-60. (The code was right; this expectation used
+        // to assert the wrong sign and could never pass on Linux CI.)
         assert_eq!(
             translate_event(
                 Event::Pointer(PointerEvent::AxisDiscrete120 { axis: 0, value: 60 }),
                 &mut accumulator,
             ),
-            Some(InputEvent::SmoothWheel { x: 0, y: 60 })
+            Some(InputEvent::SmoothWheel { x: 0, y: -60 })
         );
         assert_eq!(
             translate_event(
@@ -421,6 +533,48 @@ mod tests {
                 &mut accumulator,
             ),
             Some(InputEvent::SmoothWheel { x: -30, y: 0 })
+        );
+    }
+
+    #[test]
+    fn continuous_axis_scales_negates_y_and_banks_fractions() {
+        let mut accumulator = EventAccumulator::default();
+        // Continuous Axis is pixel units (positive = down for Y, right
+        // for X): 1.0px at 8 120ths/px = 8 120ths, Y negated.
+        assert_eq!(
+            translate_event(
+                Event::Pointer(PointerEvent::Axis {
+                    time: 0,
+                    axis: 0,
+                    value: 1.0
+                }),
+                &mut accumulator,
+            ),
+            Some(InputEvent::SmoothWheel { x: 0, y: -8 })
+        );
+        // Sub-unit horizontal travel banks across events: 0.1px = 0.8
+        // 120ths — nothing whole yet, then the second sample floors to 1.
+        assert_eq!(
+            translate_event(
+                Event::Pointer(PointerEvent::Axis {
+                    time: 0,
+                    axis: 1,
+                    value: 0.1
+                }),
+                &mut accumulator,
+            ),
+            None
+        );
+        assert_eq!(
+            translate_event(
+                Event::Pointer(PointerEvent::Axis {
+                    time: 0,
+                    axis: 1,
+                    value: 0.1
+                }),
+                &mut accumulator,
+            ),
+            Some(InputEvent::SmoothWheel { x: 1, y: 0 })
         );
     }
 

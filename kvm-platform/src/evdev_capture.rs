@@ -173,6 +173,12 @@ struct Device {
     queue: VecDeque<InputEvent>,
     pressed_keys: BTreeSet<u16>,
     pressed_buttons: BTreeSet<MouseButton>,
+    /// Button events decoded from the CURRENT report, held until its
+    /// SYN_REPORT: at the SYN they emit AFTER the motion/wheel they
+    /// accompanied, so a click lands at the moved-to position instead
+    /// of the pre-motion one (hardware batches REL+BTN in one report;
+    /// emitting the button on sight inverted that order).
+    frame_buttons: Vec<InputEvent>,
     grabbed: bool,
 }
 
@@ -211,6 +217,7 @@ impl Device {
                 queue: VecDeque::new(),
                 pressed_keys: BTreeSet::new(),
                 pressed_buttons: BTreeSet::new(),
+                frame_buttons: Vec::new(),
                 grabbed: false,
             }));
         }
@@ -274,6 +281,7 @@ impl Device {
             queue: VecDeque::new(),
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
+            frame_buttons: Vec::new(),
             grabbed: false,
         }))
     }
@@ -303,11 +311,11 @@ impl Device {
                                 } else {
                                     MouseButton::Left
                                 };
-                                output.push(InputEvent::MouseButton {
+                                self.frame_buttons.push(InputEvent::MouseButton {
                                     button,
                                     pressed: true,
                                 });
-                                output.push(InputEvent::MouseButton {
+                                self.frame_buttons.push(InputEvent::MouseButton {
                                     button,
                                     pressed: false,
                                 });
@@ -354,7 +362,8 @@ impl Device {
                                 }
                             }
                             self.touchpad.tap_start = None;
-                            output.push(InputEvent::MouseButton { button, pressed });
+                            self.frame_buttons
+                                .push(InputEvent::MouseButton { button, pressed });
                             if pressed {
                                 self.pressed_buttons.insert(button);
                             } else {
@@ -404,7 +413,8 @@ impl Device {
             EV_KEY if self.is_mouse => {
                 if let Some(button) = mouse_button(event.code) {
                     if let Some(pressed) = key_pressed(event.value) {
-                        output.push(InputEvent::MouseButton { button, pressed });
+                        self.frame_buttons
+                            .push(InputEvent::MouseButton { button, pressed });
                         if pressed {
                             self.pressed_buttons.insert(button);
                         } else {
@@ -542,6 +552,9 @@ impl Device {
                         y: flush_y,
                     });
                 }
+                // Buttons decoded from this report emit after its
+                // motion/wheel (see frame_buttons).
+                output.append(&mut self.frame_buttons);
                 self.dx = 0;
                 self.dy = 0;
                 self.scroll_x_120ths = 0;
@@ -578,8 +591,19 @@ impl Device {
                 }));
                 return None;
             }
+            // Same-device duplicate press (value 1 while already held):
+            // not a transition — drop it here so cross-device state in
+            // accept_event/downstream never has to guess. (Value-2
+            // repeats were handled above and still flow.)
+            if self.pressed_keys.contains(&usage) {
+                return None;
+            }
             self.pressed_keys.insert(usage);
         } else {
+            // Spurious release for a key this device does not hold.
+            if !self.pressed_keys.contains(&usage) {
+                return None;
+            }
             self.pressed_keys.remove(&usage);
         }
         Some(InputEvent::Key(KeyEvent {
@@ -780,26 +804,33 @@ impl EvdevCapture {
         let accepted =
             match event {
                 InputEvent::Key(KeyEvent { usage, pressed, .. }) => {
+                    // Transitions are filtered per device in
+                    // Device::process; forwarding here is unconditional
+                    // (the daemon capture state aggregates devices). The
+                    // shared set is only the union mirror remove_devices
+                    // uses to synthesize releases for a vanished device:
+                    // a press from device B must never be eaten because
+                    // device A still (stale-)holds the same key.
                     if pressed {
-                        self.pressed_keys.insert(usage).then_some(event)
-                    } else if self.devices.iter().enumerate().any(|(index, device)| {
+                        self.pressed_keys.insert(usage);
+                    } else if !self.devices.iter().enumerate().any(|(index, device)| {
                         index != source && device.pressed_keys.contains(&usage)
                     }) {
-                        None
-                    } else {
-                        self.pressed_keys.remove(&usage).then_some(event)
+                        self.pressed_keys.remove(&usage);
                     }
+                    Some(event)
                 }
                 InputEvent::MouseButton { button, pressed } => {
+                    // See the Key arm: forward unconditionally, maintain
+                    // the union set for disconnect synthesis only.
                     if pressed {
-                        self.pressed_buttons.insert(button).then_some(event)
-                    } else if self.devices.iter().enumerate().any(|(index, device)| {
+                        self.pressed_buttons.insert(button);
+                    } else if !self.devices.iter().enumerate().any(|(index, device)| {
                         index != source && device.pressed_buttons.contains(&button)
                     }) {
-                        None
-                    } else {
-                        self.pressed_buttons.remove(&button).then_some(event)
+                        self.pressed_buttons.remove(&button);
                     }
+                    Some(event)
                 }
                 _ => Some(event),
             };
@@ -1243,6 +1274,7 @@ mod tests {
             queue: VecDeque::new(),
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
+            frame_buttons: Vec::new(),
             grabbed: false,
         }
     }
@@ -1573,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_overlapping_controls_across_devices() {
+    fn per_device_transitions_forward_independently() {
         let mut capture = EvdevCapture {
             devices: vec![test_device(), test_device()],
             pending_events: VecDeque::new(),
@@ -1590,10 +1622,16 @@ mod tests {
             pressed: true,
             repeat: false,
         });
+        // Each device forwards its own transitions (filtered at the
+        // source); the second device's press is NOT eaten because the
+        // first still holds the key — downstream capture-state dedupe
+        // aggregates, and a stale hold on device A can no longer eat
+        // device B's click.
         capture.devices[0].pressed_keys.insert(0x04);
         assert_eq!(capture.accept_event(0, key), Some(key));
         capture.devices[1].pressed_keys.insert(0x04);
-        assert_eq!(capture.accept_event(1, key), None);
+        assert_eq!(capture.accept_event(1, key), Some(key));
+        assert!(capture.pressed_keys.contains(&0x04));
 
         let release = InputEvent::Key(KeyEvent {
             usage: 0x04,
@@ -1601,9 +1639,13 @@ mod tests {
             repeat: false,
         });
         capture.devices[0].pressed_keys.remove(&0x04);
-        assert_eq!(capture.accept_event(0, release), None);
+        assert_eq!(capture.accept_event(0, release), Some(release));
+        // Union mirror still tracks device 1's hold after device 0's
+        // release (disconnect synthesis relies on it).
+        assert!(capture.pressed_keys.contains(&0x04));
         capture.devices[1].pressed_keys.remove(&0x04);
         assert_eq!(capture.accept_event(1, release), Some(release));
+        assert!(!capture.pressed_keys.contains(&0x04));
 
         capture.devices[0].pressed_buttons.insert(MouseButton::Left);
         capture.pressed_buttons.insert(MouseButton::Left);

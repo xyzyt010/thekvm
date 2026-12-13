@@ -6,11 +6,16 @@ set -eu
 # where ~ is /root while the binaries were staged in $HOME as the runner
 # user). Default keeps the documented ~/thekvm-build layout for Mint builds.
 BUILD_DIR="${THEKVM_BUILD_DIR:-$HOME/thekvm-build}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$BUILD_DIR"
-VER=0.9.99
+# Version and architecture are env-driven (CI passes the tag + the
+# runner's dpkg arch) so one script builds amd64 and arm64 .debs; the
+# defaults keep the documented Mint x86_64 build unchanged.
+VER="${THEKVM_VERSION:-0.9.99}"
+ARCH="${THEKVM_ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 PKG=thekvm
 ROOT=debroot
-sudo rm -rf "$ROOT" "${PKG}_${VER}_amd64.deb"
+sudo rm -rf "$ROOT" "${PKG}_${VER}_${ARCH}.deb"
 mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/usr/bin" \
          "$ROOT/lib/systemd/system" \
@@ -19,6 +24,7 @@ mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/etc/modules-load.d" \
           "$ROOT/usr/share/applications" \
           "$ROOT/etc/xdg/autostart" \
+          "$ROOT/usr/share/icons/hicolor/256x256/apps" \
           "$ROOT/usr/share/doc/$PKG"
 
 install -m 0755 in/kvm-daemon "$ROOT/usr/bin/kvm-daemon"
@@ -125,23 +131,32 @@ EOF
 
 printf 'uinput\n' > "$ROOT/etc/modules-load.d/thekvm.conf"
 
-cat > "$ROOT/usr/share/applications/thekvm-ui.desktop" <<'EOF'
+if [ -f "$SCRIPT_DIR/thekvm-ui.desktop" ]; then
+    install -m 0644 "$SCRIPT_DIR/thekvm-ui.desktop" "$ROOT/usr/share/applications/thekvm-ui.desktop"
+else
+    cat > "$ROOT/usr/share/applications/thekvm-ui.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=TheKVM
 GenericName=Cross-OS keyboard/mouse sharing
 Comment=Pair and control nearby machines with one keyboard and mouse
 Exec=/usr/bin/kvm-ui
-Icon=preferences-desktop-peripherals
+Icon=thekvm
 Terminal=false
 Categories=Network;Utility;
 Keywords=kvm;keyboard;mouse;synergy;deskflow;
 EOF
+fi
 
 # Start the UI at graphical login so approvals can never be missed because
 # the app was never opened. The UI single-instance lock makes a manual
 # launch alongside this harmless.
 cp "$ROOT/usr/share/applications/thekvm-ui.desktop" "$ROOT/etc/xdg/autostart/thekvm-ui.desktop"
+
+# Product icon (hicolor 256), shipped beside this script.
+if [ -f "$SCRIPT_DIR/thekvm.png" ]; then
+    install -m 0644 "$SCRIPT_DIR/thekvm.png" "$ROOT/usr/share/icons/hicolor/256x256/apps/thekvm.png"
+fi
 
 cat > "$ROOT/usr/share/doc/$PKG/copyright" <<'EOF'
 TheKVM is licensed under GPL-3.0-or-later.
@@ -153,8 +168,8 @@ Package: $PKG
 Version: $VER
 Section: net
 Priority: optional
-Architecture: amd64
-Depends: libfontconfig1 (>= 2.13), libayatana-appindicator3-1 | libappindicator3-1
+Architecture: $ARCH
+Depends: libc6 (>= 2.34), libfontconfig1 (>= 2.13), libayatana-appindicator3-1 | libappindicator3-1
 Maintainer: TheKVM project
 Homepage: https://github.com/xyzyt010/thekvm
 Description: Cross-OS software KVM over QUIC
@@ -238,14 +253,21 @@ case "$1" in
         echo "TheKVM: /dev/uinput is not available; lock-screen input will not work until the kernel module loads." >&2
     fi
 
-    systemctl daemon-reload
-    if systemctl is-active --quiet thekvmd.service 2>/dev/null; then
-        # Upgrade: the running daemon still executes the replaced binary.
-        systemctl restart thekvmd.service
+    # Only touch systemd when it is actually PID 1: installs inside
+    # Docker/WSL/chroot provisioning must succeed (files + account +
+    # config) and simply defer the enable to the next real boot.
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+        if systemctl is-active --quiet thekvmd.service 2>/dev/null; then
+            # Upgrade: the running daemon still executes the replaced binary.
+            systemctl restart thekvmd.service
+        else
+            systemctl enable --now thekvmd.service
+        fi
+        echo "TheKVM receiver service installed and running."
     else
-        systemctl enable --now thekvmd.service
+        echo "TheKVM receiver installed; systemd is not running here, so the service was not enabled (it will start on next boot on a systemd system)."
     fi
-    echo "TheKVM receiver service installed and running."
     echo "Log out and back in so the 'thekvm' group applies to your desktop session, then launch TheKVM from the start menu."
     ;;
 esac
@@ -274,5 +296,5 @@ chmod 0755 "$ROOT/DEBIAN/preinst" "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "
 # dpkg-deb needs root-owned files for correct ownership; fakeroot is not
 # guaranteed, and we run this under sudo on the target anyway.
 sudo chown -R root:root "$ROOT"
-sudo dpkg-deb --build --root-owner-group "$ROOT" "${PKG}_${VER}_amd64.deb"
-echo "BUILT: $BUILD_DIR/${PKG}_${VER}_amd64.deb"
+sudo dpkg-deb --build --root-owner-group "$ROOT" "${PKG}_${VER}_${ARCH}.deb"
+echo "BUILT: $BUILD_DIR/${PKG}_${VER}_${ARCH}.deb"

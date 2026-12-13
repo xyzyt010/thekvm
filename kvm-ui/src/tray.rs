@@ -615,8 +615,7 @@ const MENU_WINDOW_SUBCLASS_ID: usize = 0x0BAD_C1A1;
 pub fn apply_window_theme(dark: bool) {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
@@ -628,8 +627,7 @@ pub fn apply_window_theme(dark: bool) {
         if pid != std::process::id() {
             return true.into();
         }
-        if unsafe { GetWindowTextLengthW(hwnd) } == 0
-            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        if unsafe { GetWindowTextLengthW(hwnd) } == 0 || !unsafe { IsWindowVisible(hwnd) }.as_bool()
         {
             return true.into();
         }
