@@ -275,7 +275,7 @@ fn build_tray_handles() -> Option<TrayHandles> {
     let logs_id = logs.id();
     let quit_id = quit.id();
     menu.append_items(&[&show, &disconnect, &logs, &quit]);
-    // Code-drawn glyph (see build_icon below).
+    // Canonical logo mark (see build_icon below).
     let icon = build_icon();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -293,61 +293,52 @@ fn build_tray_handles() -> Option<TrayHandles> {
 }
 
 fn build_icon() -> Icon {
-    const W: usize = 64;
-    const H: usize = 64;
-    let mut rgba = vec![0u8; W * H * 4];
-    let mut px = |x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        if x < W && y < H {
-            let i = (y * W + x) * 4;
-            rgba[i] = r;
-            rgba[i + 1] = g;
-            rgba[i + 2] = b;
-            rgba[i + 3] = a;
+    // ONE canonical mark everywhere: the embedded logo PNG derived from
+    // packaging/windows/assets/logo.png (same source as the exe ICO,
+    // installer, Linux desktop icon and the Android launcher icon).
+    // The old code-drawn glyph (grey/green rectangles) was a fifth
+    // different logo.
+    const LOGO_PNG: &[u8] = include_bytes!("../../packaging/windows/assets/tray-256.png");
+    let decoded = (|| -> Option<(Vec<u8>, u32, u32)> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let (width, height, color_type, bit_depth) = {
+            let info = reader.info();
+            (info.width, info.height, info.color_type, info.bit_depth)
+        };
+        if bit_depth != png::BitDepth::Eight {
+            return None;
         }
-    };
-    // Dark rounded backdrop.
-    for y in 0..H {
-        for x in 0..W {
-            let dx = (x as i32 - 32).abs();
-            let dy = (y as i32 - 32).abs();
-            if dx.max(dy) <= 30 && dx + dy <= 56 {
-                px(x, y, 0x11, 0x11, 0x11, 0xff);
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut buf).ok()?;
+        buf.truncate(frame.buffer_size());
+        let rgba = match color_type {
+            png::ColorType::Rgba => buf,
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+                for px in buf.chunks_exact(3) {
+                    out.extend_from_slice(px);
+                    out.push(0xff);
+                }
+                out
             }
+            _ => return None,
+        };
+        Some((rgba, width, height))
+    })();
+    if let Some((rgba, width, height)) = decoded {
+        if let Ok(icon) = Icon::from_rgba(rgba, width, height) {
+            return icon;
         }
     }
-    let mut frame = |x0: usize, y0: usize, x1: usize, y1: usize, r: u8, g: u8, b: u8| {
-        for x in x0..=x1 {
-            px(x, y0, r, g, b, 0xff);
-            px(x, y1, r, g, b, 0xff);
-        }
-        for y in y0..=y1 {
-            px(x0, y, r, g, b, 0xff);
-            px(x1, y, r, g, b, 0xff);
-        }
-    };
-    // Local screen (grey) left, peer screen (green) right.
-    frame(10, 20, 26, 42, 0xd1, 0xd5, 0xdb);
-    frame(38, 20, 54, 42, 0x22, 0xc5, 0x5e);
-    // Link arrow between them.
-    for x in 28..38 {
-        px(x, 31, 0x22, 0xc5, 0x5e, 0xff);
-    }
-    for y in 26..37 {
-        px(32, y, 0x22, 0xc5, 0x5e, 0xff);
-    }
-    match Icon::from_rgba(rgba, W as u32, H as u32) {
-        Ok(icon) => icon,
-        // A transparent fallback was a way to ship an invisible tray icon
-        // (no menu reachable without an Explorer restart). Fall back to a
-        // solid green glyph instead so the menu is always reachable.
-        Err(_) => {
-            let solid: Vec<u8> = (0..24 * 24)
-                .flat_map(|_| [0x22, 0xc5, 0x5e, 0xff])
-                .collect();
-            Icon::from_rgba(solid, 24, 24)
-                .unwrap_or_else(|_| unreachable!("solid 24x24 RGBA icon is always valid"))
-        }
-    }
+    // Fallback only if the embedded PNG cannot decode: a solid glyph
+    // keeps the menu reachable (an invisible tray icon strands it).
+    let solid: Vec<u8> = (0..24 * 24)
+        .flat_map(|_| [0x3b, 0x5b, 0xdb, 0xff])
+        .collect();
+    Icon::from_rgba(solid, 24, 24)
+        .unwrap_or_else(|_| unreachable!("solid 24x24 RGBA icon is always valid"))
 }
 
 // ---------------------------------------------------------------------------

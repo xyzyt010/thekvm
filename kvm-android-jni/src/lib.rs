@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,13 +34,14 @@ const DEFAULT_PORT: u16 = 42110;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 /// A tap is a press shorter than this that moved less than `TAP_MAX_MOVE`.
 const TAP_MAX_MS: u128 = 320;
-const TAP_MAX_MOVE: f32 = 10.0;
+const TAP_MAX_MOVE: f32 = 5.0;
 /// Press-and-hold: after this long with one finger down the left button
-/// latches so the next motion drags or selects text.
-const DRAG_HOLD_MS: u64 = 300;
+/// latches so the next motion drags or selects text. 450 ms, not 300:
+/// pausing to aim must not read as a drag latch ("hair-trigger").
+const DRAG_HOLD_MS: u64 = 450;
 /// Short guard before a tap's click is emitted, so a two-finger gesture
 /// starting right after never leaves a stray left click behind.
-const CLICK_GUARD_MS: u64 = 70;
+const CLICK_GUARD_MS: u64 = 40;
 /// A two-finger span change must exceed this fraction before the gesture
 /// becomes a pinch. Smaller changes are scroll jitter: treating them as
 /// pinch is what zoomed webpages while scrolling.
@@ -50,11 +51,15 @@ const PINCH_ENTER_SCALE: f32 = 0.15;
 /// ~63dp on every phone and tablet — the old raw-pixel feed made the
 /// same slider feel twice as fast on a 440dpi phone as on a 200dpi one.
 /// Desktop pixels travelled per dp at pointer gain 1.0 (before the
-/// velocity boost below); at the default gain 1.4 that is ~3.2 px/dp,
-/// the depth of the previous average device.
-const POINTER_DP_SCALE: f32 = 2.3;
+/// velocity boost below). 1.0 = honest units: the slider value IS the
+/// px/dp multiplier, so the default 1.4 is 1.4 px/dp (~0.5 desktop px
+/// per screen px on a 440dpi phone) — the calm legacy feel. The old
+/// 2.3 constant double-counted the slider default and made flicks
+/// cross a full desktop in one 4 cm stroke.
+const POINTER_DP_SCALE: f32 = 1.0;
 /// Smooth-wheel units per dp of two-finger travel at scroll gain 1.0.
-const SCROLL_DP_SCALE: f32 = 2.0;
+/// 1.0 likewise: default scroll is 63 units/cm (~0.5 detent/cm).
+const SCROLL_DP_SCALE: f32 = 1.0;
 /// Crossing threshold: a two-finger swipe whose centre travels this far
 /// (dp) sideways crosses control to the next/previous connected
 /// computer — the phone equivalent of pushing the pointer through the
@@ -64,8 +69,23 @@ const CROSS_SWIPE_MIN_DP: f32 = 130.0;
 /// Velocity boost for fast finger travel (desktop trackpads accelerate
 /// the same way): slow moves stay 1:1-precise, fast flicks travel
 /// further per centimetre. `speed` is smoothed finger speed in dp/s.
+/// Per-second velocity EMA: the blend factor derives from dt (τ≈60ms)
+/// so boost response is identical at 60Hz and 240Hz panel rates — a
+/// fixed per-sample α made the curve itself rate-dependent. A pause
+/// (>250ms gap) reseeds instead of decaying one stale step.
+fn ema_speed(ema: f32, speed: f32, dt: f32) -> f32 {
+    if ema <= 0.0 || dt > 0.25 {
+        return speed;
+    }
+    let alpha = 1.0 - (-dt / 0.06).exp();
+    ema + (speed - ema) * alpha
+}
+
 fn accel_boost(speed_dp_s: f32) -> f32 {
-    1.0 + ((speed_dp_s - 300.0) / 1200.0).clamp(0.0, 1.3)
+    // Knee at 900 dp/s (~14 cm/s finger speed): deliberate strokes stay
+    // unboosted; only genuine flicks gain, capped at +60%. The old
+    // 300 dp/s knee (~5 cm/s) engaged on virtually every movement.
+    1.0 + ((speed_dp_s - 900.0) / 2500.0).clamp(0.0, 0.6)
 }
 
 /// Which way a two-finger centre displacement crosses to another
@@ -149,6 +169,11 @@ struct Store {
     natural_scroll: bool,
     #[serde(default)]
     rotation: i32,
+    /// One-time migration marker: stored gains written before the
+    /// POINTER_DP_SCALE/SCROLL_DP_SCALE honest-units fix were tuned
+    /// against multipliers of 2.3/2.0 (see Store::load).
+    #[serde(default)]
+    gain_scale_v2: bool,
 }
 
 fn default_true() -> bool {
@@ -169,6 +194,26 @@ impl Store {
             .unwrap_or_default();
         if store.pointer_speed <= 0.0 {
             store.pointer_speed = 1.4;
+        }
+        if !store.gain_scale_v2 {
+            // Gains saved under the old 2.3x pointer / 2.0x scroll
+            // scales would feel ~2x slower overnight for users who had
+            // compensated downwards. Divide non-default values back so
+            // their tuned feel survives; exact-default stores (slider
+            // never moved) keep the honest defaults. Persist at once so
+            // the migration can never run twice.
+            let mut migrated = false;
+            if store.pointer_speed > 0.0 && (store.pointer_speed - 1.4).abs() > 0.001 {
+                store.pointer_speed /= 2.3;
+                migrated = true;
+            }
+            if store.scroll_speed > 0.0 && (store.scroll_speed - 1.0).abs() > 0.001 {
+                store.scroll_speed /= 2.0;
+                migrated = true;
+            }
+            store.gain_scale_v2 = true;
+            let _ = migrated;
+            store.save(dir);
         }
         store
     }
@@ -234,6 +279,10 @@ struct Snapshot {
     remembered: Vec<RememberedDto>,
     connected: Vec<ConnectedDto>,
     settings: SettingsDto,
+    /// Latest typed-text delivery verdict: `text_result_seq` changes
+    /// exactly once per ack; Java clears its field only on ok.
+    text_result_seq: u64,
+    text_ok: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +313,10 @@ struct ConnectedDevice {
     #[allow(dead_code)]
     address: String,
     session: Arc<Session>,
+    /// Desktop logical width from its session Accepted (auto-calibration).
+    desktop_width: Option<u32>,
+    /// Whether this desktop accepted raw Pinch events.
+    pinch: bool,
 }
 
 #[derive(Default)]
@@ -276,8 +329,22 @@ struct TouchState {
     frac_dx: f32,
     frac_dy: f32,
     /// Smoothed one-finger speed (dp/s) for the acceleration curve.
+    /// `last_ms` is the touch panel's own event timestamp (Java passes
+    /// MotionEvent times through): historical sub-samples arrive
+    /// microseconds apart in wall-clock but 4-8 ms apart on panel time,
+    /// and only panel time yields a true velocity for them.
     last_at: Option<Instant>,
+    last_ms: Option<i64>,
     speed_ema: f32,
+    /// Finger-down origin (dp): tap/hold verdicts use DISPLACEMENT
+    /// from here, not Manhattan path length (wiggling in place must
+    /// still tap; a diagonal must not be penalised √2).
+    origin: (f32, f32),
+    /// Tap eligibility: true only from a genuine kind-0 down on an
+    /// empty pad. Cleared by cancel and by the move-miss re-arm, so a
+    /// surviving finger after a two-finger gesture can never invent a
+    /// phantom left-click on top of the right-click.
+    tap_ok: bool,
 }
 
 struct GestureState {
@@ -302,6 +369,7 @@ struct GestureState {
     start_center: (f32, f32),
     crossed: bool,
     last_at: Option<Instant>,
+    last_ms: Option<i64>,
     speed_ema: f32,
 }
 
@@ -320,6 +388,7 @@ impl Default for GestureState {
             start_center: (0.0, 0.0),
             crossed: false,
             last_at: None,
+            last_ms: None,
             speed_ema: 0.0,
         }
     }
@@ -367,6 +436,25 @@ struct Controller {
     /// Live sessions in connection order: the crossing cycle order for
     /// two-finger swipe computer-switching and the header list.
     session_order: Mutex<Vec<String>>,
+    /// Typed-text acknowledgement sequence + latest verdict
+    /// `(seq, ok)`; the snapshot carries both so Java can clear its
+    /// field only after the desktop confirms injection.
+    text_seq: AtomicU64,
+    text_result: Mutex<(u64, bool)>,
+    /// Auto-sensitivity factor from the panel density scan (Java
+    /// reports it once): pointer gain is normalized so desktop px per
+    /// screen px is constant across densities instead of varying
+    /// 0.4-0.7 with the hardware. Stored as f32 bits.
+    density_factor: AtomicU32,
+    /// Pad size in dp (Java onSizeChanged): the other half of the
+    /// per-desktop auto-calibration (see desktop_factor).
+    pad_w_dp: AtomicU32,
+    pad_h_dp: AtomicU32,
+    /// Active desktop's logical width from its session Accepted
+    /// (0 = unknown: older desktop or none advertised yet).
+    active_desktop_width: AtomicU32,
+    /// Whether the active desktop accepted raw Pinch events.
+    pinch_agreed: AtomicBool,
 }
 
 impl Controller {
@@ -400,7 +488,7 @@ impl Controller {
             connecting: Mutex::new(std::collections::HashSet::new()),
             next_sequence: AtomicU64::new(1),
             phase: Mutex::new("devices".into()),
-            status: Mutex::new("Discovered · scanning for computers...".into()),
+            status: Mutex::new("Discovered — scanning for computers...".into()),
             connected_name: Mutex::new(String::new()),
             reconnecting: AtomicBool::new(false),
             auto_disconnected: AtomicBool::new(false),
@@ -408,6 +496,13 @@ impl Controller {
             connect_generation: AtomicU64::new(0),
             devices: Mutex::new(Vec::new()),
             session_order: Mutex::new(Vec::new()),
+            text_seq: AtomicU64::new(1),
+            text_result: Mutex::new((0, false)),
+            density_factor: AtomicU32::new(1.0f32.to_bits()),
+            pad_w_dp: AtomicU32::new(0.0f32.to_bits()),
+            pad_h_dp: AtomicU32::new(0.0f32.to_bits()),
+            active_desktop_width: AtomicU32::new(0),
+            pinch_agreed: AtomicBool::new(false),
         })
     }
 
@@ -552,6 +647,8 @@ impl Controller {
                 paste_mode: *self.paste_mode.lock().unwrap(),
                 horizontal_mode: *self.horizontal_mode.lock().unwrap(),
             },
+            text_result_seq: self.text_result.lock().unwrap().0,
+            text_ok: self.text_result.lock().unwrap().1,
         };
         if let Ok(json) = serde_json::to_string(&snapshot) {
             bridge::emit(&json);
@@ -602,17 +699,29 @@ impl Controller {
     }
 
     fn activate(&self, fingerprint: &str) {
-        let name = {
+        let (name, width, pinch) = {
             let sessions = self.sessions.lock().unwrap();
-            sessions.get(fingerprint).map(|device| device.name.clone())
+            match sessions.get(fingerprint) {
+                Some(device) => (
+                    device.name.clone(),
+                    device.desktop_width.unwrap_or(0),
+                    device.pinch,
+                ),
+                None => return,
+            }
         };
-        let Some(name) = name else { return };
+        let name = name;
+        // Per-session calibration follows the ACTIVE desktop (multi-
+        // computer switching must never calibrate against the wrong
+        // machine's width).
+        self.active_desktop_width.store(width, Ordering::Relaxed);
+        self.pinch_agreed.store(pinch, Ordering::Relaxed);
         *self.active.lock().unwrap() = Some(fingerprint.to_owned());
         self.reconnecting.store(false, Ordering::Relaxed);
-        *self.connected_name.lock().unwrap() = format!("{} · {}", name, short_fp(fingerprint));
+        *self.connected_name.lock().unwrap() = format!("{} — {}", name, short_fp(fingerprint));
         *self.phase.lock().unwrap() = "control".into();
         *self.status.lock().unwrap() = format!(
-            "Live · Controlling {} · {} connected",
+            "Live — Controlling {} — {} connected",
             name,
             self.connected_count()
         );
@@ -652,7 +761,7 @@ impl Controller {
             .map(|device| device.name.clone())
             .unwrap_or_default();
         self.set_status(format!(
-            "Live · Controlling {name} · {} connected · two-finger swipe sideways crosses to the next computer",
+            "Live — Controlling {name} — {} connected — two-finger swipe sideways crosses to the next computer",
             order.len()
         ));
     }
@@ -674,6 +783,55 @@ impl Controller {
 
     fn scroll_gain(&self) -> f32 {
         *self.scroll_speed.lock().unwrap()
+    }
+
+    /// Auto-sensitivity from the panel scan: normalize by density so
+    /// desktop px per screen px (~0.55 at the 1.4 default) is the same
+    /// on a 200dpi tablet and a 440dpi phone. Reference density 2.75
+    /// keeps today's tuned feel on mid-range phones.
+    fn density_factor(&self) -> f32 {
+        f32::from_bits(self.density_factor.load(Ordering::Relaxed))
+    }
+
+    fn set_density(&self, density: f32) {
+        if density > 0.1 {
+            let factor = (density / 2.75).clamp(0.35, 2.0);
+            self.density_factor.store(factor.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn set_pad_size(&self, width_dp: f32, height_dp: f32) {
+        if width_dp > 1.0 {
+            self.pad_w_dp.store(width_dp.to_bits(), Ordering::Relaxed);
+        }
+        if height_dp > 1.0 {
+            self.pad_h_dp.store(height_dp.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Per-desktop auto-calibration: one slow edge-to-edge finger
+    /// traverse of the pad moves the cursor ¼ of the desktop width,
+    /// whatever the desktop (1366→1.02 px/dp, 1920→1.43, 3440→2.56 at
+    /// pad 336dp, default slider). Anchored at today's 1080p feel;
+    /// the slider then scales honestly around it. Falls back to the
+    /// density factor when the desktop advertised no geometry (older
+    /// peer) or the pad size is unknown yet. Never both: pad width in
+    /// dp already contains the density normalization.
+    fn desktop_factor(&self) -> f32 {
+        let width = self.active_desktop_width.load(Ordering::Relaxed);
+        let odd_rotation = (*self.rotation.lock().unwrap() & 3) % 2 == 1;
+        let pad = f32::from_bits(
+            if odd_rotation {
+                self.pad_h_dp.load(Ordering::Relaxed)
+            } else {
+                self.pad_w_dp.load(Ordering::Relaxed)
+            },
+        );
+        if (640..=16384).contains(&width) && pad > 1.0 {
+            ((0.25 * width as f32 / pad) / 1.4).clamp(0.3, 4.3)
+        } else {
+            self.density_factor()
+        }
     }
 
     fn deferred_click(&self, button: MouseButton) {
@@ -707,7 +865,11 @@ impl Controller {
                 return;
             }
             let mut state = touch.lock().unwrap();
-            if state.points.len() == 1 && !state.dragging && state.moved < TAP_MAX_MOVE {
+            if state.points.len() == 1
+                && !state.dragging
+                && state.moved < TAP_MAX_MOVE
+                && state.speed_ema < 40.0
+            {
                 state.dragging = true;
                 let _ = events.send(InputEvent::MouseButton {
                     button: MouseButton::Left,
@@ -766,6 +928,19 @@ impl Controller {
         };
         let side = next % 2 == 1;
         *self.horizontal_mode.lock().unwrap() = side;
+        // Fractional carries are denominated in rotated/output axes:
+        // zero them so a mid-touch rotation toggle cannot mix frames.
+        {
+            let mut touch = self.touch.lock().unwrap();
+            touch.frac_dx = 0.0;
+            touch.frac_dy = 0.0;
+        }
+        {
+            let mut gesture = self.gesture.lock().unwrap();
+            gesture.frac_x = 0.0;
+            gesture.frac_y = 0.0;
+            gesture.frac_zoom = 0.0;
+        }
         let mut store = self.store();
         store.rotation = next;
         store.horizontal_mode = side;
@@ -783,7 +958,7 @@ impl Controller {
 
     // ---- Trackpad gestures -------------------------------------------------
 
-    fn on_trackpad(&self, kind: i32, x: f32, y: f32, finger: i32) {
+    fn on_trackpad(&self, kind: i32, x: f32, y: f32, finger: i32, time_ms: i64) {
         if self.active_session().is_none() {
             return;
         }
@@ -793,9 +968,17 @@ impl Controller {
                 if touch.points.is_empty() {
                     touch.down_at = Some(Instant::now());
                     touch.moved = 0.0;
+                    touch.origin = (x, y);
+                    touch.tap_ok = true;
+                    // A fresh down cancels any deferred click still in
+                    // flight: otherwise it fired mid-move at this new
+                    // finger's position (clicks landing where fingers
+                    // no longer are).
+                    self.cancel_pending();
                     touch.frac_dx = 0.0;
                     touch.frac_dy = 0.0;
                     touch.last_at = None;
+                    touch.last_ms = None;
                     touch.speed_ema = 0.0;
                     touch.multi = false;
                     touch.dragging = false;
@@ -810,6 +993,8 @@ impl Controller {
                     touch.points.clear();
                     touch.down_at = Some(Instant::now());
                     touch.moved = 0.0;
+                    touch.origin = (x, y);
+                    touch.tap_ok = true;
                     touch.frac_dx = 0.0;
                     touch.frac_dy = 0.0;
                     touch.multi = false;
@@ -829,31 +1014,55 @@ impl Controller {
                     Some(pos) => pos,
                     None => {
                         touch.down_at.get_or_insert_with(Instant::now);
+                        // Re-armed by a stray move (survivor finger after
+                        // a two-finger gesture): never tap-eligible.
+                        touch.tap_ok = false;
                         touch.points.insert(finger, (x, y));
                         return;
                     }
                 };
                 let dx = x - old.0;
                 let dy = y - old.1;
-                touch.moved += dx.abs() + dy.abs();
+                // Displacement from the down origin (Euclidean), NOT
+                // accumulated path length: wiggle-in-place still taps,
+                // diagonals are not penalised √2.
+                touch.moved = (x - touch.origin.0).hypot(y - touch.origin.1);
                 touch.points.insert(finger, (x, y));
                 if touch.points.len() == 1 && !self.multi_finger.load(Ordering::Relaxed) {
                     // Velocity-tracked acceleration (dp in, desktop px
                     // out): slow = precise 1:1 feel, fast flicks gain.
                     let now = Instant::now();
-                    if let Some(last) = touch.last_at.replace(now) {
-                        let dt = now.duration_since(last).as_secs_f32();
-                        if dt > 0.001 {
-                            let speed = (dx.abs() + dy.abs()) / dt;
-                            touch.speed_ema = if touch.speed_ema <= 0.0 {
-                                speed
-                            } else {
-                                touch.speed_ema * 0.7 + speed * 0.3
-                            };
+                    // Prefer panel timestamps: batched historical
+                    // samples land microseconds apart in wall-clock but
+                    // milliseconds apart on the panel clock; stamping
+                    // Instant::now() per JNI call made velocity depend
+                    // on how the panel batches (120Hz vs 60Hz devices
+                    // felt different). Wall-clock is the fallback for
+                    // a missing/stale panel stamp.
+                    let dt = match touch.last_ms {
+                        Some(prev) if time_ms > prev && time_ms - prev < 500 => {
+                            Some((time_ms - prev) as f32 / 1000.0)
                         }
+                        _ => touch
+                            .last_at
+                            .map(|last| now.duration_since(last).as_secs_f32())
+                            .filter(|d| *d > 0.0005),
+                    };
+                    touch.last_at = Some(now);
+                    touch.last_ms = Some(time_ms);
+                    if let Some(dt) = dt.filter(|d| *d >= 0.0005) {
+                        // Euclidean speed: Manhattan inflates
+                        // diagonals by up to 41% and trips boost early.
+                        // Per-second EMA (see ema_speed): the curve no
+                        // longer depends on the panel's sample rate.
+                        let speed = dx.hypot(dy) / dt;
+                        touch.speed_ema = ema_speed(touch.speed_ema, speed, dt);
                     }
                     let boost = accel_boost(touch.speed_ema);
-                    let factor = boost * self.pointer_gain() * POINTER_DP_SCALE;
+                    let factor = boost
+                        * self.pointer_gain()
+                        * POINTER_DP_SCALE
+                        * self.desktop_factor();
                     let (rx, ry) = self.rotate(dx, dy);
                     let want_x = rx * factor + touch.frac_dx;
                     let want_y = ry * factor + touch.frac_dy;
@@ -879,7 +1088,11 @@ impl Controller {
                             at.elapsed().as_millis() < TAP_MAX_MS && touch.moved < TAP_MAX_MOVE
                         })
                         .unwrap_or(false);
-                    if tap && !touch.multi && !self.multi_finger.load(Ordering::Relaxed) {
+                    if tap
+                        && touch.tap_ok
+                        && !touch.multi
+                        && !self.multi_finger.load(Ordering::Relaxed)
+                    {
                         self.deferred_click(MouseButton::Left);
                     }
                 }
@@ -895,6 +1108,7 @@ impl Controller {
                 touch.points.clear();
                 touch.down_at = None;
                 touch.multi = false;
+                touch.tap_ok = false;
                 self.multi_finger.store(false, Ordering::Relaxed);
                 self.cancel_pending();
             }
@@ -915,12 +1129,13 @@ impl Controller {
         g.start_center = (x, y);
         g.crossed = false;
         g.last_at = None;
+        g.last_ms = None;
         g.speed_ema = 0.0;
         self.multi_finger.store(true, Ordering::Relaxed);
         self.cancel_pending();
     }
 
-    fn gesture_update(&self, x: f32, y: f32, scale: f32) {
+    fn gesture_update(&self, x: f32, y: f32, scale: f32, time_ms: i64) {
         let (dx, dy, zoom, pinch_mode, boost) = {
             let mut g = self.gesture.lock().unwrap();
             if !g.active {
@@ -928,7 +1143,10 @@ impl Controller {
             }
             let dx = x - g.last_center.0;
             let dy = y - g.last_center.1;
-            g.moved += dx.abs() + dy.abs();
+            // Displacement from gesture origin (not path length): the
+            // two-finger tap verdict must not be defeated by landing
+            // jitter that nets to zero.
+            g.moved = (x - g.start_center.0).hypot(y - g.start_center.1);
             g.last_center = (x, y);
             let raw_zoom = (scale - g.last_scale) * 240.0;
             g.last_scale = scale;
@@ -956,24 +1174,42 @@ impl Controller {
                 return;
             }
             let now = Instant::now();
-            if let Some(last) = g.last_at.replace(now) {
-                let dt = now.duration_since(last).as_secs_f32();
-                if dt > 0.001 {
-                    let speed = (dx.abs() + dy.abs()) / dt;
-                    g.speed_ema = if g.speed_ema <= 0.0 {
-                        speed
-                    } else {
-                        g.speed_ema * 0.7 + speed * 0.3
-                    };
+            // Panel timestamps first (see on_trackpad): two-finger
+            // history is replayed from Java with real event times.
+            let dt = match g.last_ms {
+                Some(prev) if time_ms > prev && time_ms - prev < 500 => {
+                    Some((time_ms - prev) as f32 / 1000.0)
                 }
+                _ => g
+                    .last_at
+                    .map(|last| now.duration_since(last).as_secs_f32())
+                    .filter(|d| *d > 0.0005),
+            };
+            g.last_at = Some(now);
+            g.last_ms = Some(time_ms);
+            if let Some(dt) = dt.filter(|d| *d >= 0.0005) {
+                let speed = dx.hypot(dy) / dt;
+                g.speed_ema = ema_speed(g.speed_ema, speed, dt);
             }
             let zoom = if g.pinch_mode { raw_zoom } else { 0.0 };
             (dx, dy, zoom, g.pinch_mode, accel_boost(g.speed_ema))
         };
         let (rx, ry) = self.rotate(dx, dy);
-        let gain = self.scroll_gain() * SCROLL_DP_SCALE * boost;
+        // Scroll deliberately ignores the pointer velocity boost: two-
+        // finger travel at a constant honest rate is what fingers
+        // expect, and boost made the same swipe scroll 2-3x further
+        // when started fast.
+        let _ = boost;
+        let gain = self.scroll_gain() * SCROLL_DP_SCALE;
         let natural = *self.natural_scroll.lock().unwrap();
-        let want_x = if natural { -rx } else { rx } * gain;
+        // Decoupled axes (repo canonical trackpad convention: fingers
+        // right => +x, fingers up => +y — see capture PTP pan). The old
+        // both-axes negation meant NO setting made the phone behave
+        // like a local trackpad on both axes at once: natural fixed
+        // vertical and broke horizontal. Natural now flips only
+        // vertical (content-follows-finger), horizontal always follows
+        // the canonical sign.
+        let want_x = rx * gain;
         let want_y = if natural { -ry } else { ry } * gain;
         let (sx, sy) = {
             let mut g = self.gesture.lock().unwrap();
@@ -988,7 +1224,7 @@ impl Controller {
         if !pinch_mode && (sx != 0 || sy != 0) {
             let _ = self.events.send(InputEvent::SmoothWheel { x: sx, y: sy });
         }
-        if pinch_mode {
+        if pinch_mode && self.pinch_agreed.load(Ordering::Relaxed) {
             let mut g = self.gesture.lock().unwrap();
             let want = zoom + g.frac_zoom;
             let out = want.trunc() as i32;
@@ -1009,7 +1245,7 @@ impl Controller {
             g.active = false;
             (
                 g.started_at.elapsed() < Duration::from_millis(320),
-                g.moved < 16.0,
+                g.moved < 4.0,
                 g.pinch_mode,
             )
         };
@@ -1023,7 +1259,7 @@ impl Controller {
                 pressed: false,
             });
         }
-        if pinch_mode {
+        if pinch_mode && self.pinch_agreed.load(Ordering::Relaxed) {
             let _ = self.events.send(InputEvent::PinchEnd);
         }
     }
@@ -1056,7 +1292,7 @@ impl Controller {
         }
         if self.connected_count() >= MAX_DEVICES {
             self.set_status(format!(
-                "Error · Already connected to the maximum of {MAX_DEVICES} computers"
+                "Error — Already connected to the maximum of {MAX_DEVICES} computers"
             ));
             return;
         }
@@ -1081,7 +1317,8 @@ impl Controller {
             key: connect_key,
         };
         let watcher = self.clone();
-        let result: Result<(Arc<Session>, String, String)> = self.runtime.block_on(async {
+        let result: Result<(Arc<Session>, String, String, Option<u32>, bool)> =
+            self.runtime.block_on(async {
             let identity = Identity::load_or_create(&self.data_dir)?;
             let endpoint = match known.as_ref() {
                 Some(device) => {
@@ -1127,7 +1364,7 @@ impl Controller {
                     bail!("the computer's identity changed during pairing");
                 }
                 self.set_status(format!(
-                    "Connecting · Allow access on {peer_name} to continue..."
+                    "Connecting — Allow access on {peer_name} to continue..."
                 ));
                 write_frame(
                     &mut pair_send,
@@ -1159,7 +1396,9 @@ impl Controller {
                     clipboard_enabled: false,
                     screen_geometry: None,
                     smooth_scroll: true,
-                    pinch_zoom: false,
+                    // Honest capability: this sender DOES emit raw
+                    // Pinch/PinchEnd (gated on the desktop's Accepted).
+                    pinch_zoom: true,
                     motion_lane: false,
                     link_id: None,
                     udp_motion: false,
@@ -1167,11 +1406,22 @@ impl Controller {
                 }),
             )
             .await?;
-            match read_frame(&mut recv).await? {
-                Some(WireMessage::Accepted { .. }) => {}
+            // Capture what the desktop advertises: its logical width
+            // (auto-calibration: same finger stroke = same desktop
+            // fraction on every machine) and raw-pinch acceptance.
+            let (desktop_width, desktop_pinch) = match read_frame(&mut recv).await? {
+                Some(WireMessage::Accepted {
+                    screen_geometry,
+                    pinch_zoom,
+                    ..
+                }) => (
+                    screen_geometry
+                        .and_then(|geom| (640..=16384).contains(&geom.width).then_some(geom.width)),
+                    pinch_zoom,
+                ),
                 Some(WireMessage::Reject { reason }) => bail!("session rejected: {reason}"),
                 _ => bail!("unexpected session reply"),
-            }
+            };
             write_frame(&mut send, &WireMessage::StateSync(InputState::default())).await?;
 
             let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<WireMessage>();
@@ -1186,7 +1436,86 @@ impl Controller {
                 let writer_fp = fingerprint.clone();
                 let mut send = send;
                 tokio::spawn(async move {
-                    while let Some(message) = frame_rx.recv().await {
+                    // Mirror the pump's coalescing at the writer: after
+                    // a stall, queued motion frames would otherwise
+                    // replay the user's OLD path at the cursor (frames
+                    // are ordered and all accepted). Fold consecutive
+                    // MouseMove/SmoothWheel that are already queued.
+                    let mut pending: Option<WireMessage> = None;
+                    loop {
+                        let mut message = match pending.take() {
+                            Some(message) => message,
+                            None => match frame_rx.recv().await {
+                                Some(message) => message,
+                                None => break,
+                            },
+                        };
+                        match &mut message {
+                            WireMessage::Input(packet) => match &mut packet.event {
+                                InputEvent::MouseMove { dx, dy } => {
+                                    while let Ok(next) = frame_rx.try_recv() {
+                                        match next {
+                                            WireMessage::Input(next_packet) => {
+                                                match next_packet.event {
+                                                    InputEvent::MouseMove {
+                                                        dx: ndx,
+                                                        dy: ndy,
+                                                    } => {
+                                                        *dx = dx.saturating_add(ndx);
+                                                        *dy = dy.saturating_add(ndy);
+                                                    }
+                                                    other => {
+                                                        pending = Some(WireMessage::Input(
+                                                            kvm_core::InputPacket {
+                                                                sequence: next_packet.sequence,
+                                                                event: other,
+                                                            },
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            other => {
+                                                pending = Some(other);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                InputEvent::SmoothWheel { x, y } => {
+                                    while let Ok(next) = frame_rx.try_recv() {
+                                        match next {
+                                            WireMessage::Input(next_packet) => {
+                                                match next_packet.event {
+                                                    InputEvent::SmoothWheel {
+                                                        x: nx,
+                                                        y: ny,
+                                                    } => {
+                                                        *x = x.saturating_add(nx);
+                                                        *y = y.saturating_add(ny);
+                                                    }
+                                                    other => {
+                                                        pending = Some(WireMessage::Input(
+                                                            kvm_core::InputPacket {
+                                                                sequence: next_packet.sequence,
+                                                                event: other,
+                                                            },
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            other => {
+                                                pending = Some(other);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
                         let written = tokio::time::timeout(
                             Duration::from_millis(2000),
                             write_frame(&mut send, &message),
@@ -1206,18 +1535,28 @@ impl Controller {
             let watch_controller = watcher.clone();
             tokio::spawn(async move {
                 while let Ok(Some(message)) = read_frame(&mut recv).await {
-                    if let WireMessage::Ping { nonce } = message {
-                        let _ = watch.queue(WireMessage::Pong { nonce });
+                    match message {
+                        WireMessage::Ping { nonce } => {
+                            let _ = watch.queue(WireMessage::Pong { nonce });
+                        }
+                        WireMessage::TextResult { seq, ok } => {
+                            // Delivery verdict for the typing bar: record
+                            // and push a snapshot so Java clears (or keeps)
+                            // the field based on what the desktop confirms.
+                            *watch_controller.text_result.lock().unwrap() = (seq, ok);
+                            watch_controller.emit();
+                        }
+                        _ => {}
                     }
                 }
                 watch.alive.store(false, Ordering::Relaxed);
                 watch_controller.on_session_lost(&watch_fp, &watch);
             });
-            Ok((session, fingerprint, peer_name))
+            Ok((session, fingerprint, peer_name, desktop_width, desktop_pinch))
         });
 
         match result {
-            Ok((session, fingerprint, peer_name)) => {
+            Ok((session, fingerprint, peer_name, desktop_width, desktop_pinch)) => {
                 let name = if known.is_some() {
                     display_name
                 } else {
@@ -1247,6 +1586,8 @@ impl Controller {
                         name: name.clone(),
                         address: address.clone(),
                         session,
+                        desktop_width,
+                        pinch: desktop_pinch,
                     },
                 );
                 if let Some(old) = replaced {
@@ -1282,21 +1623,21 @@ impl Controller {
                 self.reconnecting.store(false, Ordering::Relaxed);
                 if should_activate {
                     *self.connected_name.lock().unwrap() =
-                        format!("{} · {}", name, short_fp(&fingerprint));
+                        format!("{} — {}", name, short_fp(&fingerprint));
                     *self.phase.lock().unwrap() = "control".into();
                     *self.status.lock().unwrap() = format!(
-                        "Live · Controlling {name} · {} connected",
+                        "Live — Controlling {name} — {} connected",
                         self.connected_count()
                     );
                 } else {
                     *self.status.lock().unwrap() = format!(
-                        "Live · {name} connected in background · {} connected",
+                        "Live — {name} connected in background — {} connected",
                         self.connected_count()
                     );
                 }
                 self.emit();
             }
-            Err(error) => self.set_status(format!("Error · {error:#}")),
+            Err(error) => self.set_status(format!("Error — {error:#}")),
         }
     }
 
@@ -1369,7 +1710,7 @@ impl Controller {
             *self.connected_name.lock().unwrap() = String::new();
             *self.phase.lock().unwrap() = "devices".into();
             *self.status.lock().unwrap() =
-                "Idle · auto-connect resumes after restart or Connect".into();
+                "Idle — auto-connect resumes after restart or Connect".into();
             self.emit();
         }
     }
@@ -1418,7 +1759,7 @@ impl Controller {
             self.activate(&next);
         } else {
             self.reconnecting.store(true, Ordering::Relaxed);
-            self.set_status("Reconnecting · connection dropped — retrying...".into());
+            self.set_status("Reconnecting — connection dropped — retrying...".into());
         }
     }
 
@@ -1437,7 +1778,7 @@ impl Controller {
             self.stop(fingerprint.clone());
         }
         self.set_status(format!(
-            "Idle · pairing deleted · {} will not auto-connect",
+            "Idle — pairing deleted — {} will not auto-connect",
             short_fp(&fingerprint)
         ));
     }
@@ -1445,11 +1786,19 @@ impl Controller {
     /// Returns false when no computer is live, so Java can keep the
     /// typed text instead of clearing a field whose text never sent.
     fn send_text(&self, text: String) -> bool {
+        // The wire validator caps TextInput at 48 KiB and the writer
+        // treats ANY write error as session-fatal: an oversize paste
+        // into the field must fail the send (Java keeps the text),
+        // never nuke the connection. 40k leaves JSON-escape headroom.
+        if text.len() > 40_000 {
+            return false;
+        }
         let paste = *self.paste_mode.lock().unwrap();
         let Some(session) = self.active_session() else {
             return false;
         };
-        session.queue(WireMessage::TextInput { text, paste })
+        let seq = self.text_seq.fetch_add(1, Ordering::Relaxed);
+        session.queue(WireMessage::TextInput { text, paste, seq })
     }
 
     /// One press+release for the explicit Left/Right click buttons. Sent
@@ -1583,7 +1932,7 @@ fn discovery_loop(controller: Arc<Controller>) {
                     .into()
             } else {
                 format!(
-                    "{count} computer(s) found · {} connected · remembered devices connect automatically",
+                    "{count} computer(s) found — {} connected — remembered devices connect automatically",
                     controller.connected_count()
                 )
             };
@@ -1698,9 +2047,10 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeTrackpad(
     x: jfloat,
     y: jfloat,
     finger: jint,
+    time_ms: i64,
 ) {
     if let Some(controller) = controller() {
-        controller.on_trackpad(kind, x, y, finger);
+        controller.on_trackpad(kind, x, y, finger, time_ms);
     }
 }
 
@@ -1723,9 +2073,10 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeGestureUpdate(
     x: jfloat,
     y: jfloat,
     scale: jfloat,
+    time_ms: i64,
 ) {
     if let Some(controller) = controller() {
-        controller.gesture_update(x, y, scale);
+        controller.gesture_update(x, y, scale, time_ms);
     }
 }
 
@@ -1744,6 +2095,29 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetPointerSpeed(
 ) {
     if let Some(controller) = controller() {
         controller.set_pointer_gain(value);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetDensity(
+    _env: JNIEnv,
+    _class: JClass,
+    density: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.set_density(density);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetPadSize(
+    _env: JNIEnv,
+    _class: JClass,
+    width_dp: jfloat,
+    height_dp: jfloat,
+) {
+    if let Some(controller) = controller() {
+        controller.set_pad_size(width_dp, height_dp);
     }
 }
 
@@ -1822,9 +2196,10 @@ mod tests {
     #[test]
     fn boost_is_calm_slow_and_capped_fast() {
         assert_eq!(accel_boost(0.0), 1.0);
-        assert_eq!(accel_boost(300.0), 1.0);
-        assert!(accel_boost(900.0) > 1.4 && accel_boost(900.0) < 1.6);
-        assert_eq!(accel_boost(100_000.0), 2.3);
+        // Deliberate strokes (~14 cm/s = 900 dp/s) stay unboosted.
+        assert_eq!(accel_boost(900.0), 1.0);
+        assert!(accel_boost(2_150.0) > 1.4 && accel_boost(2_150.0) < 1.6);
+        assert_eq!(accel_boost(100_000.0), 1.6);
     }
 
     #[test]

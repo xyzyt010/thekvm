@@ -338,6 +338,19 @@ pub enum WireMessage {
         text: String,
         #[serde(default)]
         paste: bool,
+        /// Sender sequence for the delivery acknowledgement. 0 (legacy
+        /// senders) means fire-and-forget: no `TextResult` is owed.
+        #[serde(default)]
+        seq: u64,
+    },
+    /// Delivery verdict for one `TextInput`: `ok` is true only when the
+    /// text was actually injected on the receiver. Controller-only
+    /// clients (Android) hold their field text until this arrives, so a
+    /// failed injection never silently eats what the user typed.
+    TextResult {
+        #[serde(default)]
+        seq: u64,
+        ok: bool,
     },
     /// Reliable sender state snapshot, sent before the first event on every
     /// newly established input session.

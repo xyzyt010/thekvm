@@ -1074,6 +1074,14 @@ mod win32_hooks {
     /// cursor is read, the delta taken, and the cursor warped home - so the
     /// second caller always reads the park point and forwards nothing.
     static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
+    /// Sub-pixel remainders (in physical*96 numerator units) for the
+    /// hook sampler's physical->logical delta conversion. Guarded by
+    /// SAMPLE_LOCK at every access (sample_hook_motion holds it;
+    /// park establishment resets it). Banking is what makes slow
+    /// motion at 125%+ DPI move at all: converting each event's point
+    /// independently truncated to 0 logical px half the time, and the
+    /// re-park warp destroyed the fraction instead of carrying it.
+    static HOOK_FRAC_BANK: Mutex<(i64, i64)> = Mutex::new((0, 0));
     /// The park point of the drive that just ended, kept after PARK_VALID is
     /// cleared. Homecoming re-pins the router to OS truth, but a cursor
     /// still sitting on the park is NOT desktop truth (the park is the
@@ -2404,6 +2412,12 @@ mod win32_hooks {
             // while nothing catches the PTP translation.
             let packed_point = (point.x as u32 as u64) | ((point.y as u32 as u64) << 32);
             PARK_POINT.store(packed_point, Ordering::Release);
+            // A new park starts a new physical baseline: drop any
+            // banked sub-pixel remainder from the previous drive so it
+            // cannot emit a phantom pixel at the next entry.
+            if let Ok(mut bank) = HOOK_FRAC_BANK.lock() {
+                *bank = (0, 0);
+            }
             if motion_diag_enabled() {
                 let from = if PARKED_FROM_VALID.load(Ordering::Acquire) {
                     let packed = PARKED_FROM.load(Ordering::Acquire);
@@ -2638,10 +2652,65 @@ mod win32_hooks {
         if dpi <= 96 {
             return point;
         }
+        // Round-to-nearest (was truncating): a warped/converted point
+        // must land on the pixel the OS would choose, or tracked and
+        // visible cursors disagree by a pixel at every hop.
         let scale = |value: i32| -> i32 {
-            (i64::from(value) * 96 / dpi).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            let v = i64::from(value) * 96;
+            let rounded = if v >= 0 {
+                (v + dpi / 2) / dpi
+            } else {
+                -((-v + dpi / 2) / dpi)
+            };
+            rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         };
         (scale(point.0), scale(point.1))
+    }
+
+    /// Banked physical-delta -> logical-delta conversion: the physical
+    /// remainder carries across events, so creeping motion at 125% DPI
+    /// (1 physical px per report from a re-parked cursor) emits a
+    /// logical pixel every 1.25 reports instead of never. Pure for
+    /// tests; `bank` is (x, y) remainders in physical*96 units, always
+    /// kept in (-dpi, dpi) by construction. Truncation toward zero is
+    /// deliberate: reversals spend the bank back symmetrically.
+    fn banked_physical_delta(
+        phys_dx: i64,
+        phys_dy: i64,
+        dpi: u32,
+        bank: &mut (i64, i64),
+    ) -> (i32, i32) {
+        let dpi = i64::from(dpi.max(1));
+        if dpi <= 96 {
+            bank.0 = 0;
+            bank.1 = 0;
+            return (
+                phys_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                phys_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            );
+        }
+        let axis = |delta: i64, remainder: &mut i64| -> i32 {
+            let acc = delta.saturating_mul(96).saturating_add(*remainder);
+            let emit = acc / dpi;
+            *remainder = acc - emit * dpi;
+            emit.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        (axis(phys_dx, &mut bank.0), axis(phys_dy, &mut bank.1))
+    }
+
+    /// Logical park -> physical park, round-half-away-from-zero to match
+    /// win32k's MulDiv conversion behind SetCursorPos/hook points.
+    fn logical_park_to_physical(park: (i32, i32), dpi: u32) -> (i64, i64) {
+        let dpi = i64::from(dpi.max(1));
+        let conv = |v: i32| -> i64 {
+            let scaled = i64::from(v) * dpi;
+            if scaled >= 0 {
+                (scaled + 48) / 96
+            } else {
+                -((-scaled + 48) / 96)
+            }
+        };
+        (conv(park.0), conv(park.1))
     }
 
     /// Deskflow-parity motion sampling while driving: read the OS-ACCELERATED
@@ -2806,8 +2875,30 @@ mod win32_hooks {
         // park, GetCursorPos and the daemon's router are all LOGICAL. Convert
         // before differencing, or every delta carries the park's DPI offset
         // (the phantom drift that walked the peer cursor to an edge).
+        // The conversion now banks sub-pixel remainders across events
+        // (see HOOK_FRAC_BANK): the cursor is re-parked after every
+        // event, so an independent per-event conversion truncated slow
+        // motion to zero about half the time at 125% DPI — the "rigid,
+        // must wiggle" feel. `logical` (per-event rounded point) is
+        // still computed for the stale/diag checks below.
         let logical = physical_to_logical((point.x, point.y));
-        let Some((dx, dy)) = parked_delta(logical, (park.x, park.y)) else {
+        let dpi = capture_dpi();
+        let phys_park = logical_park_to_physical((park.x, park.y), dpi);
+        let (banked_dx, banked_dy) = {
+            let mut bank = HOOK_FRAC_BANK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            banked_physical_delta(
+                i64::from(point.x) - phys_park.0,
+                i64::from(point.y) - phys_park.1,
+                dpi,
+                &mut bank,
+            )
+        };
+        // A banked conversion can emit a delta on an axis the rounded
+        // point would call zero (that's the point) — but the bogus-zone
+        // and stale checks below still reason about the rounded point.
+        let Some((dx, dy)) = (banked_dx != 0 || banked_dy != 0).then_some((banked_dx, banked_dy)) else {
             motion_diag(
                 "hook",
                 Some(logical),
@@ -5589,6 +5680,36 @@ mod win32_hooks {
             assert!(is_bogus_delta(0, -480, 1536, 960));
             // Degenerate dims never reject every delta.
             assert!(!is_bogus_delta(1, 1, 0, 0));
+        }
+
+        #[test]
+        fn banked_delta_preserves_slow_motion_at_125_percent() {
+            use super::banked_physical_delta;
+            // 125% DPI: each report creeps 1 physical px from the
+            // re-parked home. Independent conversion truncates every
+            // one to 0 (the cursor never moves); banking must emit
+            // exactly 4 logical px over 5 reports (5*96/120) and keep
+            // the remainder bounded.
+            let mut bank = (0i64, 0i64);
+            let mut total = 0;
+            for _ in 0..5 {
+                let (dx, _) = banked_physical_delta(1, 0, 120, &mut bank);
+                total += dx;
+            }
+            assert_eq!(total, 4);
+            assert!(bank.0.abs() < 120);
+            // Reversal spends the bank symmetrically, no phantom jump.
+            let mut bank = (0i64, 0i64);
+            let mut total = 0;
+            for _ in 0..5 {
+                let (dx, _) = banked_physical_delta(-1, 0, 120, &mut bank);
+                total += dx;
+            }
+            assert_eq!(total, -4);
+            // 100% is the identity and clears the bank.
+            let mut bank = (7i64, -3i64);
+            assert_eq!(banked_physical_delta(3, -2, 96, &mut bank), (3, -2));
+            assert_eq!(bank, (0, 0));
         }
 
         #[test]

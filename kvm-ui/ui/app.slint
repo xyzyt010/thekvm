@@ -471,8 +471,13 @@ component KvmButton inherits Rectangle {
     // Wider floor for side-by-side pairs (Allow/Deny): same idea as
     // the old std Button min-width, under a name Slint allows.
     in property <length> btn-width: 0px;
+    // Hero sizing for the one main Connect/Disconnect button (slightly
+    // larger than the 36px family anatomy so the primary action reads
+    // as THE action); every other button keeps the defaults.
+    in property <length> btn-height: 36px;
+    in property <length> label-size: 15px;
     callback clicked();
-    height: 36px;
+    height: root.btn-height;
     border-radius: 8px;
     background: !enabled ? Theme.bg
         : hit.pressed ? Theme.border-strong
@@ -543,7 +548,7 @@ component KvmButton inherits Rectangle {
             : root.primary ? (Theme.dark ? #052e16 : #ffffff)
             : root.danger ? #ffffff
             : Theme.text;
-        font-size: 15px;
+        font-size: root.label-size;
         font-weight: 600;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -2295,7 +2300,7 @@ export component AppWindow inherits Window {
     in-out property <[string]> roster-states: [];
     in-out property <[string]> roster-fingerprints: [];
     // Connected Android controllers right now (roster state
-    // "Android · Live"). The Connect page shows them as their own
+    // "Android — Live"). The Connect page shows them as their own
     // small section, never as computers.
     in-out property <int> android-live-count: 0;
     in-out property <[ConnectedPeer]> connected-peers: [];
@@ -2699,6 +2704,8 @@ export component AppWindow inherits Window {
                                 KvmButton {
                                     text: session-active ? "Disconnect" : "Connect";
                                     primary: !session-active;
+                                    btn-height: 44px;
+                                    label-size: 18px;
                                     enabled: session-active || discovered-labels.length > 0;
                                     clicked => {
                                         if (session-active) {
@@ -2754,22 +2761,40 @@ export component AppWindow inherits Window {
                     // everywhere else; there is no green "Live" text label
                     // in this grid. Connecting/Idle text shows only until
                     // the link is verified.
-                    Rectangle {
+                    // Same grid as every connected-peer row below (dot
+                    // column 20px, number column 28px, label after):
+                    // This computer is number 1, so all names start on
+                    // one vertical line and the section reads as a unit.
+                    HorizontalLayout {
                         vertical-stretch: 0;
-                        height: 24px;
+                        height: 40px;
+                        spacing: 4px;
+                        alignment: start;
                         Rectangle {
-                            x: 0px;
-                            y: 7px;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                            width: 20px;
+                            height: 40px;
+                            Rectangle {
+                                x: 0px;
+                                y: 15px;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                            }
                         }
                         Text {
-                            x: 20px;
-                            width: parent.width - 20px;
+                            width: 28px;
                             height: parent.height;
-                            text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
+                            text: "1.";
+                            color: Theme.muted;
+                            font-size: 18px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            height: parent.height;
+                            text: "This computer — " + (root.device-name == "" ? "…" : root.device-name) + " — " + (root.local-address == "" ? "…" : root.local-address);
                             color: Theme.text-2;
                             font-size: 16px;
                             font-weight: 700;
@@ -2781,7 +2806,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         text: "Connected Computers";
                         color: Theme.text;
-                        font-size: 21px;
+                        font-size: 20px;
                         font-weight: 800;
                         vertical-alignment: center;
                         horizontal-alignment: left;
@@ -3017,7 +3042,7 @@ export component AppWindow inherits Window {
                             }
                             KvmButton {
                                 text: "Cancel";
-                                btn-width: 96px;
+                                btn-width: 110px;
                                 clicked => { cancel-pairing(); }
                             }
                         }
@@ -3033,7 +3058,7 @@ export component AppWindow inherits Window {
                         // deadlock with both users staring at unanswerable
                         // code screens until everything timed out.
                         Text {
-                            text: "Incoming pairing · " + incoming-pairing;
+                            text: "Incoming pairing — " + incoming-pairing;
                             color: #f59e0b;
                             font-size: 15px;
                             font-weight: 700;
@@ -3062,9 +3087,12 @@ export component AppWindow inherits Window {
                                 clicked => { reject-incoming-pairing(incoming-pairing-fingerprint); }
                             }
                         }
-                        CheckBox {
-                            text: "Auto-connect this computer next time";
-                            checked <=> root.incoming-autoconnect;
+                        HorizontalLayout {
+                            alignment: center;
+                            CheckBox {
+                                text: "Auto-connect this computer next time";
+                                checked <=> root.incoming-autoconnect;
+                            }
                         }
                     }
                     if incoming-link != "" : VerticalLayout {
@@ -3075,7 +3103,7 @@ export component AppWindow inherits Window {
                         // (Allow once per link — retries and the dial-back
                         // on the same link never ask again).
                         Text {
-                            text: "Link request · " + incoming-link;
+                            text: "Link request — " + incoming-link;
                             color: #6ee7b7;
                             font-size: 15px;
                             font-weight: 700;
@@ -3084,7 +3112,6 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             alignment: center;
-                            Rectangle { horizontal-stretch: 1; }
                             KvmButton {
                                 text: "Allow";
                                 primary: true;
@@ -3097,9 +3124,12 @@ export component AppWindow inherits Window {
                                 clicked => { reject-incoming-link(incoming-link-fingerprint); }
                             }
                         }
-                        CheckBox {
-                            text: "Auto-connect this computer next time";
-                            checked <=> root.incoming-autoconnect;
+                        HorizontalLayout {
+                            alignment: center;
+                            CheckBox {
+                                text: "Auto-connect this computer next time";
+                                checked <=> root.incoming-autoconnect;
+                            }
                         }
                     }
 
@@ -3254,22 +3284,40 @@ export component AppWindow inherits Window {
                     // This computer line, then live computers only. Saved pairings
                     // stay below under "Allowed connections" so rename /
                     // inspect / remove still have a home.
-                    Rectangle {
+                    // Same grid as every connected-peer row below (dot
+                    // column 20px, number column 28px, label after):
+                    // This computer is number 1, so all names start on
+                    // one vertical line and the section reads as a unit.
+                    HorizontalLayout {
                         vertical-stretch: 0;
-                        height: 24px;
+                        height: 40px;
+                        spacing: 4px;
+                        alignment: start;
                         Rectangle {
-                            x: 0px;
-                            y: 7px;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                            width: 20px;
+                            height: 40px;
+                            Rectangle {
+                                x: 0px;
+                                y: 15px;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                            }
                         }
                         Text {
-                            x: 20px;
-                            width: parent.width - 20px;
+                            width: 28px;
                             height: parent.height;
-                            text: "This computer · " + (root.device-name == "" ? "…" : root.device-name) + " · " + (root.local-address == "" ? "…" : root.local-address);
+                            text: "1.";
+                            color: Theme.muted;
+                            font-size: 18px;
+                            font-weight: 700;
+                            horizontal-alignment: left;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            height: parent.height;
+                            text: "This computer — " + (root.device-name == "" ? "…" : root.device-name) + " — " + (root.local-address == "" ? "…" : root.local-address);
                             color: Theme.text-2;
                             font-size: 16px;
                             font-weight: 700;
@@ -3546,20 +3594,20 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     alignment: start;
                                     Text {
-                                        text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
+                                        text: "Address — " + (peer.address == "" ? "unknown" : peer.address);
                                         color: Theme.text-2;
                                         font-size: 15px;
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                        text: "Fingerprint — " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
                                         color: Theme.muted;
                                         font-size: 13px;
                                         wrap: word-wrap;
                                         letter-spacing: 0.5px;
                                     }
                                     Text {
-                                        text: "Trust · Allowed";
+                                        text: "Trust — Allowed";
                                         color: Theme.faint;
                                         font-size: 15px;
                                     }
@@ -4513,20 +4561,20 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     alignment: start;
                                     Text {
-                                        text: "Address · " + (peer.address == "" ? "unknown" : peer.address);
+                                        text: "Address — " + (peer.address == "" ? "unknown" : peer.address);
                                         color: Theme.text-2;
                                         font-size: 15px;
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: "Fingerprint · " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                        text: "Fingerprint — " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
                                         color: Theme.muted;
                                         font-size: 13px;
                                         wrap: word-wrap;
                                         letter-spacing: 0.5px;
                                     }
                                     Text {
-                                        text: "Trust · Allowed";
+                                        text: "Trust — Allowed";
                                         color: Theme.faint;
                                         font-size: 15px;
                                     }
@@ -5161,12 +5209,12 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 alignment: center;
                                 spacing: 10px;
-                                MonitorCard { title: "1 · TOP-LEFT"; name: "Computer 1"; enter-bottom: true; }
+                                MonitorCard { title: "1 — TOP-LEFT"; name: "Computer 1"; enter-bottom: true; }
                                 Rectangle {
                                     width: 36px; height: 118px;
                                     Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13 M 30 7 H 4 M 4 7 L 11 1 M 4 7 L 11 13"; }
                                 }
-                                MonitorCard { title: "2 · TOP-RIGHT"; name: "Computer 2"; enter-left: true; enter-bottom: true; }
+                                MonitorCard { title: "2 — TOP-RIGHT"; name: "Computer 2"; enter-left: true; enter-bottom: true; }
                             }
                             HorizontalLayout {
                                 alignment: center;
@@ -5184,12 +5232,12 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 alignment: center;
                                 spacing: 10px;
-                                MonitorCard { title: "3 · THIS PC"; name: "Your computer"; local: true; exit-top: true; exit-right: true; }
+                                MonitorCard { title: "3 — THIS PC"; name: "Your computer"; local: true; exit-top: true; exit-right: true; }
                                 Rectangle {
                                     width: 36px; height: 118px;
                                     Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13 M 30 7 H 4 M 4 7 L 11 1 M 4 7 L 11 13"; }
                                 }
-                                MonitorCard { title: "4 · BOTTOM-RIGHT"; name: "Computer 4"; enter-left: true; enter-top: true; }
+                                MonitorCard { title: "4 — BOTTOM-RIGHT"; name: "Computer 4"; enter-left: true; enter-top: true; }
                             }
                             Text { text: "From this computer: push UP to cross to computer 1, RIGHT to computer 4. The same works in reverse — every lit edge crosses both ways."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
                             // The two axis toggles, shown as they sit in
@@ -5299,7 +5347,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Pairing request · " + incoming-pairing + (incoming-verification-code == "" ? "" : " · code " + incoming-verification-code);
+                                    text: "Pairing request — " + incoming-pairing + (incoming-verification-code == "" ? "" : " — code " + incoming-verification-code);
                                     color: Theme.dark ? #fde68a : #92400e;
                                     font-size: 15px;
                                     font-weight: 700;
@@ -5337,7 +5385,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Link request · " + incoming-link;
+                                    text: "Link request — " + incoming-link;
                                     color: Theme.dark ? #a7f3d0 : #14532d;
                                     font-size: 15px;
                                     font-weight: 700;
@@ -5441,7 +5489,7 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: 30px;
                         Text {
-                            text: "Arrange computers  ·  5 x 3 grid  ·  right edge wraps to the left";
+                            text: "Arrange computers  —  5 x 3 grid  —  right edge wraps to the left";
                             color: Theme.text;
                             font-size: 16px;
                             font-weight: 700;

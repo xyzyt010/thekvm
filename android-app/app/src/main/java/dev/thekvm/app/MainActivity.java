@@ -78,5 +78,10 @@ public class MainActivity extends AppCompatActivity implements NativeBridge.List
         if (binding.bottomNav.getSelectedItemId() != wanted) {
             binding.bottomNav.setSelectedItemId(wanted);
         }
+        // While driving, the labeled bottom bar is pure height theft
+        // (~70dp of trackpad). Hide it in control phase; it returns on
+        // every other screen. Navigation back is via disconnect/system.
+        binding.bottomNav.setVisibility(
+                "control".equals(state.phase) ? android.view.View.GONE : android.view.View.VISIBLE);
     }
 }

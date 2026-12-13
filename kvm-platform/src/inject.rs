@@ -455,6 +455,16 @@ mod linux_uinput {
             display: Option<&str>,
         ) -> Result<(), PlatformError> {
             if paste || !cfg!(target_os = "linux") {
+                // arboard reads process env only; a headless system
+                // service has no DISPLAY, so thread the session display
+                // in before creating the clipboard (callers serialise
+                // through the shared uinput slot lock).
+                #[cfg(target_os = "linux")]
+                if std::env::var("DISPLAY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                    if let Some(name) = display {
+                        std::env::set_var("DISPLAY", name);
+                    }
+                }
                 let mut clipboard = crate::clipboard::SystemClipboard::create()?;
                 clipboard.set_text(text.to_owned())?;
                 for (usage, down) in [
@@ -494,16 +504,42 @@ mod linux_uinput {
                 // the UI sidecar (the xhost localuser grant authorizes it).
                 let connected = match x11rb::connect(None) {
                     Ok(connection) => Ok(connection),
-                    Err(first) => match display {
-                        Some(name) => x11rb::connect(Some(name)),
-                        None => Err(first),
-                    },
+                    Err(first) => {
+                        // Session sidecar display first, then the stock
+                        // ":0" (parity with the entry-warp path): seeding
+                        // XAUTHORITY is the daemon's job, done per text.
+                        let mut last_err = first;
+                        let mut established = None;
+                        for name in [display, Some(":0")] {
+                            if let Some(name) = name {
+                                match x11rb::connect(Some(name)) {
+                                    Ok(connection) => {
+                                        established = Some(connection);
+                                        break;
+                                    }
+                                    Err(error) => last_err = error,
+                                }
+                            }
+                        }
+                        match established {
+                            Some(connection) => Ok(connection),
+                            None => Err(last_err),
+                        }
+                    }
                 };
                 // Wayland (or no reachable X server) has no keymap to remap.
                 // Fall back to clipboard + Ctrl+V there so text still lands.
                 let (connection, _) = match connected {
                     Ok(connection) => connection,
                     Err(_) => {
+                        if let Some(name) = display {
+                            if std::env::var("DISPLAY")
+                                .map(|v| v.trim().is_empty())
+                                .unwrap_or(true)
+                            {
+                                std::env::set_var("DISPLAY", name);
+                            }
+                        }
                         let mut clipboard = crate::clipboard::SystemClipboard::create()?;
                         clipboard.set_text(text.to_owned())?;
                         for (usage, down) in [
@@ -532,57 +568,67 @@ mod linux_uinput {
                         return Err(PlatformError::Uinput(format!("X11 keymap query: {error}")))
                     }
                 };
-                for ch in text.chars() {
-                    let codepoint = ch as u32;
-                    let keysym = if codepoint < 0x100 {
-                        codepoint
-                    } else {
-                        0x0100_0000 | codepoint
-                    };
-                    connection
-                        .change_keyboard_mapping(1, keycode, 1, &[keysym])
-                        .map_err(|error| {
-                            PlatformError::Uinput(format!("X11 keymap change: {error}"))
+                // Type into a result first so the scratch keycode is
+                // ALWAYS restored — a mid-text failure used to strand
+                // keycode 250 remapped to the last character's keysym.
+                let typing: Result<(), PlatformError> = (|| {
+                    for ch in text.chars() {
+                        let codepoint = ch as u32;
+                        let keysym = if codepoint < 0x100 {
+                            codepoint
+                        } else {
+                            0x0100_0000 | codepoint
+                        };
+                        connection
+                            .change_keyboard_mapping(1, keycode, 1, &[keysym])
+                            .map_err(|error| {
+                                PlatformError::Uinput(format!("X11 keymap change: {error}"))
+                            })?;
+                        connection.flush().map_err(|error| {
+                            PlatformError::Uinput(format!("X11 flush: {error}"))
                         })?;
-                    connection
-                        .flush()
-                        .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
-                    // Round-trip until the remap is applied server-side
-                    // BEFORE the fake key press: without this sync a fast
-                    // press can still carry the scratch keycode's OLD
-                    // keysym and type the wrong character.
-                    connection
-                        .get_input_focus()
-                        .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
-                        .reply()
-                        .map_err(|error| {
-                            PlatformError::Uinput(format!("X11 sync reply: {error}"))
+                        // Round-trip until the remap is applied server-side
+                        // BEFORE the fake key press: without this sync a fast
+                        // press can still carry the scratch keycode's OLD
+                        // keysym and type the wrong character.
+                        connection
+                            .get_input_focus()
+                            .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
+                            .reply()
+                            .map_err(|error| {
+                                PlatformError::Uinput(format!("X11 sync reply: {error}"))
+                            })?;
+                        // X11 event types 2 = KeyPress, 3 = KeyRelease.
+                        match fake_input(&connection, 2, keycode, 0, 0, 0, 0, 0) {
+                            Ok(cookie) => cookie.check().map_err(|error| {
+                                PlatformError::Uinput(format!("X11 key press: {error}"))
+                            })?,
+                            Err(error) => {
+                                return Err(PlatformError::Uinput(format!(
+                                    "X11 key press: {error}"
+                                )))
+                            }
+                        }
+                        match fake_input(&connection, 3, keycode, 0, 0, 0, 0, 0) {
+                            Ok(cookie) => cookie.check().map_err(|error| {
+                                PlatformError::Uinput(format!("X11 key release: {error}"))
+                            })?,
+                            Err(error) => {
+                                return Err(PlatformError::Uinput(format!(
+                                    "X11 key release: {error}"
+                                )))
+                            }
+                        }
+                        // Flush press+release before the next character
+                        // remaps the scratch keycode, so the pair can never
+                        // be re-read under the following character's keysym.
+                        connection.flush().map_err(|error| {
+                            PlatformError::Uinput(format!("X11 flush: {error}"))
                         })?;
-                    // X11 event types 2 = KeyPress, 3 = KeyRelease.
-                    match fake_input(&connection, 2, keycode, 0, 0, 0, 0, 0) {
-                        Ok(cookie) => cookie.check().map_err(|error| {
-                            PlatformError::Uinput(format!("X11 key press: {error}"))
-                        })?,
-                        Err(error) => {
-                            return Err(PlatformError::Uinput(format!("X11 key press: {error}")))
-                        }
                     }
-                    match fake_input(&connection, 3, keycode, 0, 0, 0, 0, 0) {
-                        Ok(cookie) => cookie.check().map_err(|error| {
-                            PlatformError::Uinput(format!("X11 key release: {error}"))
-                        })?,
-                        Err(error) => {
-                            return Err(PlatformError::Uinput(format!("X11 key release: {error}")))
-                        }
-                    }
-                    // Flush press+release before the next character
-                    // remaps the scratch keycode, so the pair can never
-                    // be re-read under the following character's keysym.
-                    connection
-                        .flush()
-                        .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
-                }
-                connection
+                    Ok(())
+                })();
+                let restore = connection
                     .change_keyboard_mapping(
                         1,
                         keycode,
@@ -591,11 +637,21 @@ mod linux_uinput {
                     )
                     .map_err(|error| {
                         PlatformError::Uinput(format!("X11 keymap restore: {error}"))
-                    })?;
-                connection
-                    .flush()
-                    .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
-                Ok(())
+                    })
+                    .and_then(|_| {
+                        connection
+                            .flush()
+                            .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))
+                    });
+                match typing {
+                    Ok(()) => restore,
+                    Err(error) => {
+                        if let Err(restore_error) = restore {
+                            tracing::warn!(%restore_error, "scratch keycode restore also failed");
+                        }
+                        Err(error)
+                    }
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1808,7 +1864,10 @@ mod win32_inject {
         if span <= 0 {
             return 0;
         }
-        ((pos.clamp(0, span) * 65535) / span).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        // Round-to-nearest: truncation biased every absolute point up
+        // to one Sender unit low, compounding with the other hops.
+        (((pos.clamp(0, span) * 65535) + span / 2) / span)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     /// One absolute mouse-move INPUT for a logical point inside a
@@ -1849,8 +1908,9 @@ mod win32_inject {
         if from_span <= 1 || to_span <= 1 {
             return 0;
         }
-        (u64::from(value.min(from_span - 1)) * u64::from(to_span - 1) / u64::from(from_span - 1))
-            as u32
+        ((u64::from(value.min(from_span - 1)) * u64::from(to_span - 1)
+            + u64::from(from_span - 1) / 2)
+            / u64::from(from_span - 1)) as u32
     }
 
     /// System DPI for scaling (helpers run per-monitor-aware, so cursor
@@ -1885,8 +1945,8 @@ mod win32_inject {
             return None;
         }
         Some((
-            (u64::from(width as u32) * 96 / dpi) as u32,
-            (u64::from(height as u32) * 96 / dpi) as u32,
+            ((u64::from(width as u32) * 96 + dpi / 2) / dpi) as u32,
+            ((u64::from(height as u32) * 96 + dpi / 2) / dpi) as u32,
         ))
     }
 
@@ -1897,8 +1957,8 @@ mod win32_inject {
             return (x.min(i32::MAX as u32) as i32, y.min(i32::MAX as u32) as i32);
         }
         (
-            ((u64::from(x) * u64::from(dpi) / 96).min(u64::from(i32::MAX as u32)) as i32),
-            ((u64::from(y) * u64::from(dpi) / 96).min(u64::from(i32::MAX as u32)) as i32),
+            (((u64::from(x) * u64::from(dpi) + 48) / 96).min(u64::from(i32::MAX as u32)) as i32),
+            (((u64::from(y) * u64::from(dpi) + 48) / 96).min(u64::from(i32::MAX as u32)) as i32),
         )
     }
 
@@ -2390,7 +2450,7 @@ mod win32_inject {
             // Wheel events fan out to up to two INPUTs (vertical +
             // horizontal): the old code sent only one axis and dropped the
             // other, losing diagonal trackpad scroll.
-            let inputs: Vec<INPUT> = match event {
+            let mut inputs: Vec<INPUT> = match event {
                 InputEvent::MouseMove { dx, dy } => {
                     // Absolute when armed (ballistics-proof); relative
                     // otherwise. A poisoned motion lock skips the event
@@ -2472,6 +2532,20 @@ mod win32_inject {
                     )
                 }
             };
+            // Flush banked wheel travel on the next ordinary event too:
+            // after a flick ends, the tail beyond the per-call bound
+            // used to sit in debt until the NEXT wheel event (or
+            // forever, if the user stopped scrolling) — visible as a
+            // scroll that stops short, then jumps on the next flick.
+            // Motion/keys piggyback the flush ahead of their own input.
+            if matches!(event, InputEvent::MouseMove { .. } | InputEvent::Key(_)) {
+                let flush = self.wheel_with_debt(0, 0);
+                if !flush.is_empty() {
+                    let mut merged = flush;
+                    merged.extend(inputs);
+                    inputs = merged;
+                }
+            }
             if inputs.is_empty() {
                 return Ok(());
             }
@@ -3127,7 +3201,7 @@ mod win32_inject {
             // logical lands on 1920x1200 physical, edges preserved.
             use super::scale_warp_to_physical;
             assert_eq!(scale_warp_to_physical(0, 0, 120), (0, 0));
-            assert_eq!(scale_warp_to_physical(1535, 959, 120), (1918, 1198));
+            assert_eq!(scale_warp_to_physical(1535, 959, 120), (1919, 1199));
             assert_eq!(scale_warp_to_physical(100, 200, 96), (100, 200));
             assert_eq!(scale_warp_to_physical(100, 200, 0), (100, 200));
         }

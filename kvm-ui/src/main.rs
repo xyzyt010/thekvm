@@ -2294,7 +2294,7 @@ fn main() -> Result<()> {
                         found.iter().find(|(_, _, fp, _)| *fp == fingerprint).map(
                             |(label, addr, fp, _)| {
                                 (
-                                    label.split(" · ").next().unwrap_or(label).trim().to_owned(),
+                                    label.split(" — ").next().unwrap_or(label).trim().to_owned(),
                                     addr.clone(),
                                     fp.clone(),
                                     false,
@@ -2329,7 +2329,7 @@ fn main() -> Result<()> {
             };
             set_status(
                 &weak,
-                format!("Device keys · fingerprint {short} · full fingerprint in Devices details"),
+                format!("Device keys — fingerprint {short} — full fingerprint in Devices details"),
             );
             let entry = roster_peers_slot().lock().ok().and_then(|peers| {
                 peers
@@ -3359,7 +3359,7 @@ fn set_edge_mode_display(weak: &slint::Weak<AppWindow>, mode: EdgeMode, style: D
     });
 }
 
-/// Plain-language role names shown in the dropdown and next to "Role ·".
+/// Plain-language role names shown in the dropdown and next to "Role".
 /// Server = this computer's keyboard and mouse drive the peer (the KVM
 /// server/"hardware" machine); Client = the peer drives this computer;
 /// Both ways = either direction.
@@ -3460,7 +3460,7 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
                 // a live daemon, so hide it and release the click lock.
                 ui.set_service_starting(false);
                 ui.set_status_text(SharedString::from(format!(
-                    "Daemon online · {} trusted peer(s) · {} active session(s)",
+                    "Daemon online — {} trusted peer(s) — {} active session(s)",
                     status.peer_count, status.active_session_count
                 )));
                 ui.set_lock_screen_control(status.allow_lock_screen_control);
@@ -3856,7 +3856,7 @@ fn spawn_mesh_push(
         let result = control_request(ControlRequest::PushMesh { mesh });
         let message = match result {
             Ok(ControlResponse::Applied { .. }) => format!(
-                "Grid applied · {} computers · outer edges wrap around",
+                "Grid applied — {} computers — outer edges wrap around",
                 placed.len()
             ),
             Ok(other) => format!("Mesh push unexpected reply: {other:?}"),
@@ -4017,7 +4017,7 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
                     peer.name.trim()
                 };
                 match peer.address.as_deref() {
-                    Some(address) if !address.is_empty() => format!("{name} · {address}"),
+                    Some(address) if !address.is_empty() => format!("{name} — {address}"),
                     _ => name.to_owned(),
                 }
             })
@@ -4032,7 +4032,7 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             } else {
                 peer.name.trim()
             };
-            format!("{name} · {}", peer.fingerprint_hex)
+            format!("{name} — {}", peer.fingerprint_hex)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -4101,7 +4101,7 @@ fn set_incoming_pairing(weak: &slint::Weak<AppWindow>, pairings: Vec<PendingPair
             };
             (
                 format!(
-                    "{} · {} · {}{}",
+                    "{} — {} — {}{}",
                     pairing.node_name, pairing.address, pairing.fingerprint_hex, suffix
                 ),
                 pairing.fingerprint_hex.clone(),
@@ -4258,7 +4258,7 @@ fn set_incoming_link(weak: &slint::Weak<AppWindow>, links: Vec<PendingLink>) {
                 String::new()
             };
             (
-                format!("{} · {}{}", link.node_name, link.address, suffix),
+                format!("{} — {}{}", link.node_name, link.address, suffix),
                 link.fingerprint_hex.clone(),
             )
         }
@@ -7180,8 +7180,8 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     }
     #[cfg(target_os = "linux")]
     {
-        sources.push("systemd journal · thekvmd.service".to_string());
-        text.push_str("===== systemd journal · thekvmd.service (latest 300) =====\n");
+        sources.push("systemd journal — thekvmd.service".to_string());
+        text.push_str("===== systemd journal — thekvmd.service (latest 300) =====\n");
         match std::process::Command::new("journalctl")
             .args([
                 "-u",
@@ -7254,7 +7254,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     if text.trim().is_empty() {
         text.push_str("No log files found yet. Start a connection and try Refresh.");
     }
-    (text, sources.join("  ·  "))
+    (text, sources.join("  —  "))
 }
 
 /// Open the user state dir (ui.log lives here) in the OS file manager.
@@ -7354,7 +7354,7 @@ fn roster_state(
 ) -> String {
     if android {
         if linked && verified {
-            return "Android · Live".to_owned();
+            return "Android — Live".to_owned();
         }
         return "Android".to_owned();
     }
@@ -7405,14 +7405,14 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         if trusted.iter().any(|(_, a, f, _)| a == addr || f == fp) {
             continue;
         }
-        let name = label.split(" · ").next().unwrap_or(label).trim().to_owned();
+        let name = label.split(" — ").next().unwrap_or(label).trim().to_owned();
         let linked = !linked_addr.is_empty() && *addr == linked_addr;
         names.push(name);
         addresses.push(addr.clone());
         states.push(roster_state(linked, verified, connecting, false, *android));
         fps.push(fp.clone());
     }
-    let android_live = states.iter().filter(|s| *s == "Android · Live").count() as i32;
+    let android_live = states.iter().filter(|s| *s == "Android — Live").count() as i32;
     // Connect lists ONLY connected devices: live desktop peers (with
     // their Ctrl+Shift number = trusted position + 1) and live Android
     // controllers, computed here where trust + link state meet.
@@ -7434,7 +7434,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     let connected_androids: Vec<SharedString> = names
         .iter()
         .zip(states.iter())
-        .filter(|(_, state)| *state == "Android · Live")
+        .filter(|(_, state)| *state == "Android — Live")
         .map(|(name, _)| SharedString::from(name.clone()))
         .collect();
     // Same rows as the Settings list, but with the live-link flag the
@@ -8584,9 +8584,12 @@ fn spawn_clipboard_relay() {
                             kvm_platform::clipboard::file_list_total_bytes(&uri_paths);
                         if total > max_bytes {
                             ui_log(&format!(
-                                "clipboard relay: file copy over limit ({} > {} bytes); notification raised",
+                                "clipboard relay: file copy over limit ({} > {} bytes); not offered",
                                 total, max_bytes
                             ));
+                            // Mark seen so the 800ms poll does not re-log
+                            // the same over-limit copy forever.
+                            clipboard.note_files_seen(&uri_paths);
                             continue;
                         }
                         if let Ok(files) = kvm_platform::clipboard::load_file_list(&uri_paths) {
@@ -8708,9 +8711,10 @@ fn spawn_clipboard_relay() {
                             kvm_platform::clipboard::file_list_total_bytes(&paths);
                         if total > max_bytes {
                             ui_log(&format!(
-                                "clipboard relay: file copy over limit ({} > {} bytes); notification raised",
+                                "clipboard relay: file copy over limit ({} > {} bytes); not offered",
                                 total, max_bytes
                             ));
+                            clipboard.note_files_seen(&paths);
                             continue;
                         }
                         match kvm_platform::clipboard::load_file_list(&paths) {
@@ -9064,25 +9068,39 @@ fn apply_relay_paste(
             let root = data_dir().join("clipboard-relay").join(batch.to_string());
             std::fs::create_dir_all(&root)
                 .map_err(|error| anyhow::anyhow!("stage relay files: {error}"))?;
-            let mut paths = Vec::with_capacity(list.len());
-            for (index, entry) in list.iter().enumerate() {
+            // Decode first and equality-check by CONTENT: the daemon
+            // agent may already have applied this exact paste (under its
+            // own staging paths). Text/Image always had this check; Files
+            // lacked it, so every agent-applied paste was re-staged and
+            // re-offered by this relay — the ping-pong echo loop.
+            let mut decoded: Vec<(String, Vec<u8>)> = Vec::with_capacity(list.len());
+            for entry in list.iter() {
                 use base64::Engine as _;
                 let name = entry
                     .get("name")
                     .and_then(|name| name.as_str())
-                    .unwrap_or("file");
-                let safe = sanitize_relay_name(name);
+                    .unwrap_or("file")
+                    .to_owned();
                 let b64 = entry.get("b64").and_then(|b64| b64.as_str()).unwrap_or("");
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.as_bytes())
                     .map_err(|error| anyhow::anyhow!("decode relay file: {error}"))?;
+                decoded.push((name, bytes));
+            }
+            if clipboard.same_files_content(&decoded) {
+                clipboard.note_files_seen_content(&decoded);
+                return Ok(false);
+            }
+            let mut paths = Vec::with_capacity(decoded.len());
+            for (index, (name, bytes)) in decoded.iter().enumerate() {
+                let safe = sanitize_relay_name(name);
                 // Numbered SUBDIR keeps same-named files from different
                 // folders apart without prefixing the pasted filename.
                 let dir = root.join(format!("{index:04}"));
                 std::fs::create_dir_all(&dir)
                     .map_err(|error| anyhow::anyhow!("stage relay file dir: {error}"))?;
                 let path = dir.join(&safe);
-                std::fs::write(&path, &bytes)
+                std::fs::write(&path, bytes)
                     .map_err(|error| anyhow::anyhow!("write relay file: {error}"))?;
                 paths.push(path);
             }
@@ -9326,7 +9344,7 @@ fn scan_lan_devices_full() -> Vec<(String, String, String, kvm_core::Mode, bool)
         .map(|(address, peer)| {
             (
                 format!(
-                    "{} · {} · {address}",
+                    "{} — {} — {address}",
                     peer.node_name,
                     kvm_protocol::discovery::role_label(peer.mode)
                 ),

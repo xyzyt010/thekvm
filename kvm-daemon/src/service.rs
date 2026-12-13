@@ -5087,13 +5087,15 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                 session.remote_clipboard_revision = revision;
                                 tracing::info!(files = staged.len(), "peer file clipboard ready");
                                 match apply_inbound_clipboard_files(&clipboard, &mut latest_files, revision, &staged) {
-                                    Ok(()) => {
+                                    Ok(true) => {
                                         // Headless daemons hold no session
                                         // clipboard agent, so the bytes must
                                         // also reach the UI relay (text and
                                         // image already do; files were dropped
                                         // here, making file paste work only on
-                                        // the serve path).
+                                        // the serve path). Stale revisions
+                                        // (applied=false) never stash: the
+                                        // slot still holds the previous list.
                                         if let Some(files) = latest_files.as_ref() {
                                             if !files.is_empty() {
                                                 let json = relay_files_json(files);
@@ -5107,6 +5109,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                             }
                                         }
                                     }
+                                    Ok(false) => {}
                                     Err(error) => {
                                         tracing::warn!(%error, "cannot apply peer file clipboard");
                                     }
@@ -7014,10 +7017,13 @@ fn handoff_is_single_fling(event: InputEvent) -> bool {
 /// 120ms until truth catches up.
 const FLING_TRUTH_SLACK_PX: i64 = 3;
 
-/// Truth slack for a sustained push: zero, i.e. the visible pointer must
-/// sit on the last pixel before a crossing commits. Any positive gap is
-/// vetoed so edge-adjacent buttons stay clickable.
-const SUSTAINED_TRUTH_SLACK_PX: i64 = 0;
+/// Truth slack for a sustained push: the visible pointer must sit on
+/// the last pixel (or within rounding distance of it) before a
+/// crossing commits. Was 0 — but at 125% DPI the logical/physical
+/// disagreement alone is 1-2 px, so crossings veto→re-pin→push-again
+/// cycled at edges (visible sticking/wobble). 2 px covers the rounding
+/// disagreement while edge-adjacent buttons stay clickable.
+const SUSTAINED_TRUTH_SLACK_PX: i64 = 2;
 
 /// Pixel distance between the visible OS pointer and `edge` of a
 /// `width`x`height` screen. 0 means the pointer's visible tip is on the
@@ -10342,6 +10348,31 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
     {
+        // Windows: arboard's Clipboard::new() always succeeds, so a
+        // LocalSystem (Session 0) service got a forever-present but
+        // session-blind agent — it polled the empty session-0 clipboard
+        // and "applied" peer pastes invisibly there. Only run the agent
+        // when this process actually lives in the active console
+        // session; otherwise the UI relay (logged-in session) is the
+        // sole clipboard owner, which is the correct election.
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+            use windows::Win32::System::Threading::GetCurrentProcessId;
+            let own_session = unsafe {
+                let mut sid = 0u32;
+                ProcessIdToSessionId(GetCurrentProcessId(), &mut sid).ok().map(|_| sid)
+            };
+            let console_session = crate::windows_helper::active_console_session_id().ok();
+            if own_session.is_some() && own_session != console_session {
+                tracing::debug!(
+                    ?own_session,
+                    ?console_session,
+                    "clipboard agent disabled: not in the active console session (UI relay owns the clipboard)"
+                );
+                return None;
+            }
+        }
         let (change_tx, changes) = tokio::sync::mpsc::unbounded_channel();
         let (command_tx, command_rx) = std::sync::mpsc::channel::<ClipboardChanged>();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -10461,7 +10492,27 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     match clipboard.poll_user_text(notice) {
                         Ok(Some(text)) => {
                             if !text.is_empty() {
-                                let _ = change_tx.send(ClipboardChanged::Text(text));
+                                // Linux file managers answer UTF8_STRING
+                                // reads with the URI list for a file copy,
+                                // so text-before-files used to ship the
+                                // peer the URI string as a text paste
+                                // first — and when the files leg then
+                                // failed or lagged, URI text was the final
+                                // clipboard state ("paste gives a path").
+                                // If this text decodes to existing files,
+                                // suppress it: the files poll below emits
+                                // the real file list for this same copy.
+                                let uri_paths = kvm_platform::clipboard::uri_list_paths(&text);
+                                let is_file_list = !uri_paths.is_empty()
+                                    && uri_paths.iter().all(|path| path.is_file());
+                                if is_file_list {
+                                    tracing::debug!(
+                                        files = uri_paths.len(),
+                                        "clipboard text is a file URI list; suppressing text leg, files leg follows"
+                                    );
+                                } else {
+                                    let _ = change_tx.send(ClipboardChanged::Text(text));
+                                }
                             }
                         }
                         Ok(None) => {}
@@ -10926,9 +10977,12 @@ fn apply_inbound_clipboard_files(
     latest_files: &mut Option<Vec<(String, Vec<u8>)>>,
     revision: u64,
     staged: &[std::path::PathBuf],
-) -> Result<()> {
+) -> Result<bool> {
     if !clipboard_revision_advance(revision) {
-        return Ok(());
+        // Stale: applied=false so callers must NOT stash `latest_files`
+        // (still holding the previous list) under this revision —
+        // doing so re-applied old files over newer content.
+        return Ok(false);
     }
     let mut files = Vec::with_capacity(staged.len());
     for path in staged {
@@ -10946,7 +11000,7 @@ fn apply_inbound_clipboard_files(
         agent.apply_files(staged.to_vec())?;
     }
     let _ = revision;
-    Ok(())
+    Ok(true)
 }
 
 /// Split base64 into wire-sized chunks. Base64 is ASCII, so any split
@@ -11634,10 +11688,15 @@ fn cleanup_staged_dir(staged: &[std::path::PathBuf]) {
 /// because an over-long name is rejected by validation and would tear down
 /// the whole transfer.
 fn sanitize_file_name(name: &str) -> String {
+    // Windows-safe on every host OS: a Linux name like `a:b.pdf` or
+    // `con.txt` passed the wire validator and then failed `fs::write`
+    // on the Windows receiver, dropping the WHOLE list. Strip the
+    // Windows-reserved set here too, and prefix reserved device names.
     let cleaned: String = name
         .chars()
         .map(|c| {
-            if c.is_control() || c == '/' || c == '\\' {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            {
                 '_'
             } else {
                 c
@@ -11645,6 +11704,26 @@ fn sanitize_file_name(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim_matches('.').trim().to_owned();
+    let cleaned = {
+        let stem = cleaned
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        let upper = stem.to_ascii_uppercase();
+        const RESERVED: [&str; 13] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9",
+        ];
+        const RESERVED_LPT: [&str; 9] = [
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&upper.as_str()) || RESERVED_LPT.contains(&upper.as_str()) {
+            format!("_{cleaned}")
+        } else {
+            cleaned
+        }
+    };
     let mut cleaned = if cleaned.is_empty() {
         "file".to_owned()
     } else {
@@ -14668,15 +14747,18 @@ async fn handle_connection(
                                 sync_state(&state)?;
                                 injector.sync_state(&state)?;
                             }
-                            WireMessage::TextInput { text, paste } => {
+                            WireMessage::TextInput { text, paste, seq } => {
                                 // Controller-only client (Android typing bar).
-                                // Never type into the local user's session
-                                // after a handoff/park.
-                                if remote_idle {
-                                    continue;
-                                }
-                                // Single-driver gate (see the Input arm):
-                                // typed text is injection like any other.
+                                // Typing is drive activity like any other
+                                // input: it claims the permit and revives a
+                                // parked association (the old remote_idle
+                                // drop made type-first-after-park text vanish
+                                // silently — the phone cleared its field and
+                                // the desktop never saw a character). Every
+                                // outcome is acked when the sender sequenced
+                                // the frame, so the phone keeps the text on
+                                // failure instead of losing it.
+                                let mut text_ok = false;
                                 if input_permit.is_none() {
                                     match input_session_slot.clone().try_acquire_owned() {
                                         Ok(permit) => {
@@ -14690,23 +14772,69 @@ async fn handle_connection(
                                             dropped_busy += 1;
                                             tracing::warn!(
                                                 dropped_busy,
-                                                "dropping text input: another input session already controls this node"
+                                                chars = text.chars().count(),
+                                                "text input not delivered: another input session already controls this node"
                                             );
-                                            continue;
                                         }
                                     }
                                 }
-                                // A failed injection must NOT end the session:
-                                // the phone would drop back to its device list
-                                // and every later gesture would look dead.
-                                match injector.send_text(&text, paste, recv_display.as_deref()) {
-                                    Ok(()) => key_count += text.chars().count() as u64,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "text injection failed; session stays up");
+                                if input_permit.is_some() {
+                                    // The system-service text path used to
+                                    // run with no display and no seeded
+                                    // cookie for the whole episode (the
+                                    // sidecar is per-boot truth — recompute
+                                    // per text) and never seeded XAUTHORITY
+                                    // at all: Android sends no handoff, so
+                                    // seeding never ran and XTest typing
+                                    // deterministically failed as a service.
+                                    seed_android_anchor(
+                                        &mut injector,
+                                        &mut remote_screen,
+                                        &mut remote_cursor,
+                                        &mut hop_edge,
+                                        &mut hop_accum,
+                                        &mut hop_floor,
+                                        &config.layout,
+                                        peer_is_android,
+                                        recv_display.as_deref(),
+                                    );
+                                    #[cfg(target_os = "linux")]
+                                    seed_session_xauthority();
+                                    let mut text_display =
+                                        receiver_display().or_else(|| recv_display.clone());
+                                    #[cfg(target_os = "linux")]
+                                    if text_display.is_none() {
+                                        text_display = Some(":0".to_string());
+                                    }
+                                    // A failed injection must NOT end the session:
+                                    // the phone would drop back to its device list
+                                    // and every later gesture would look dead.
+                                    match injector.send_text(
+                                        &text,
+                                        paste,
+                                        text_display.as_deref(),
+                                    ) {
+                                        Ok(()) => {
+                                            key_count += text.chars().count() as u64;
+                                            text_ok = true;
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                        }
+                                    }
+                                    remote_idle = false;
+                                    note_inbound_activity(&link_input_events, &link_last_input);
+                                }
+                                if seq > 0 {
+                                    if let Err(error) = write_frame(
+                                        &mut send,
+                                        &WireMessage::TextResult { seq, ok: text_ok },
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(%error, "text result ack failed; session stays up");
                                     }
                                 }
-                                remote_idle = false;
-                                note_inbound_activity(&link_input_events, &link_last_input);
                             }
                             WireMessage::Input(packet) => {
                                 // Single-driver gate (same lazy claim as the
@@ -14725,6 +14853,22 @@ async fn handle_connection(
                                             link_driving.store(
                                                 true,
                                                 std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            // Android absolute anchoring:
+                                            // seed tracked placement at the
+                                            // visible cursor so phone motion
+                                            // bypasses receiver ballistics
+                                            // (see android_anchor_seed).
+                                            seed_android_anchor(
+                                                &mut injector,
+                                                &mut remote_screen,
+                                                &mut remote_cursor,
+                                                &mut hop_edge,
+                                                &mut hop_accum,
+                                                &mut hop_floor,
+                                                &config.layout,
+                                                peer_is_android,
+                                                recv_display.as_deref(),
                                             );
                                         }
                                         Err(_) => {
@@ -14815,6 +14959,7 @@ async fn handle_connection(
                                     &mut hop_edge,
                                     &mut hop_accum,
                                     hop_floor,
+                                    peer_is_android,
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
@@ -15253,20 +15398,25 @@ async fn handle_connection(
                                         // association's data dir); the agent
                                         // applies them, the relay stashes the
                                         // bytes for the UI when no agent can.
-                                        apply_inbound_clipboard_files(
+                                        let applied = apply_inbound_clipboard_files(
                                             &clipboard_agent,
                                             &mut latest_files_association,
                                             revision,
                                             &staged,
                                         )?;
-                                        let json = relay_files_json(&latest_files_association.clone().unwrap_or_default());
-                                        stash_inbound_clipboard(
-                                            revision,
-                                            kvm_protocol::control::ClipboardKind::Files,
-                                            &json,
-                                            0,
-                                            0,
-                                        );
+                                        // Stale revisions keep the previous
+                                        // list in the slot — never stash it
+                                        // under the new revision.
+                                        if applied {
+                                            let json = relay_files_json(&latest_files_association.clone().unwrap_or_default());
+                                            stash_inbound_clipboard(
+                                                revision,
+                                                kvm_protocol::control::ClipboardKind::Files,
+                                                &json,
+                                                0,
+                                                0,
+                                            );
+                                        }
                                     }
                                     FilesFeed::Dropped => {
                                         tracing::warn!(revision, "peer file list failed validation; dropped");
@@ -15361,6 +15511,7 @@ async fn handle_connection(
                             &mut hop_edge,
                             &mut hop_accum,
                                     hop_floor,
+                                    peer_is_android,
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
@@ -15446,6 +15597,7 @@ async fn handle_connection(
                             &mut hop_edge,
                             &mut hop_accum,
                                     hop_floor,
+                                    peer_is_android,
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
@@ -15633,11 +15785,11 @@ async fn handle_connection(
                                 // so Quinn transmits the STREAM header
                                 // immediately on open: absorbed quietly.
                             }
-                            WireMessage::TextInput { text, paste } => {
-                                if remote_idle {
-                                    continue;
-                                }
-                                // Single-driver gate (see the stream arms).
+                            WireMessage::TextInput { text, paste, seq } => {
+                                // Same contract as the episode-stream arm:
+                                // typing claims/revives, never silently
+                                // drops, and acks by sequence.
+                                let mut text_ok = false;
                                 if input_permit.is_none() {
                                     match input_session_slot.clone().try_acquire_owned() {
                                         Ok(permit) => {
@@ -15651,20 +15803,58 @@ async fn handle_connection(
                                             dropped_busy += 1;
                                             tracing::warn!(
                                                 dropped_busy,
-                                                "dropping lane text input: another input session already controls this node"
+                                                chars = text.chars().count(),
+                                                "lane text input not delivered: another input session already controls this node"
                                             );
-                                            continue;
                                         }
                                     }
                                 }
-                                match injector.send_text(&text, paste, recv_display.as_deref()) {
-                                    Ok(()) => key_count += text.chars().count() as u64,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "text injection failed; session stays up");
+                                if input_permit.is_some() {
+                                    seed_android_anchor(
+                                        &mut injector,
+                                        &mut remote_screen,
+                                        &mut remote_cursor,
+                                        &mut hop_edge,
+                                        &mut hop_accum,
+                                        &mut hop_floor,
+                                        &config.layout,
+                                        peer_is_android,
+                                        recv_display.as_deref(),
+                                    );
+                                    #[cfg(target_os = "linux")]
+                                    seed_session_xauthority();
+                                    let mut text_display =
+                                        receiver_display().or_else(|| recv_display.clone());
+                                    #[cfg(target_os = "linux")]
+                                    if text_display.is_none() {
+                                        text_display = Some(":0".to_string());
+                                    }
+                                    match injector.send_text(
+                                        &text,
+                                        paste,
+                                        text_display.as_deref(),
+                                    ) {
+                                        Ok(()) => {
+                                            key_count += text.chars().count() as u64;
+                                            text_ok = true;
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                        }
+                                    }
+                                    remote_idle = false;
+                                    note_inbound_activity(&link_input_events, &link_last_input);
+                                }
+                                if seq > 0 {
+                                    if let Err(error) = write_frame(
+                                        &mut send,
+                                        &WireMessage::TextResult { seq, ok: text_ok },
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(%error, "text result ack failed; session stays up");
                                     }
                                 }
-                                remote_idle = false;
-                                note_inbound_activity(&link_input_events, &link_last_input);
                             }
                             WireMessage::Input(packet) => {
                                 // Byte-identical handling to the episode
@@ -15690,6 +15880,22 @@ async fn handle_connection(
                                             link_driving.store(
                                                 true,
                                                 std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            // Android absolute anchoring:
+                                            // seed tracked placement at the
+                                            // visible cursor so phone motion
+                                            // bypasses receiver ballistics
+                                            // (see android_anchor_seed).
+                                            seed_android_anchor(
+                                                &mut injector,
+                                                &mut remote_screen,
+                                                &mut remote_cursor,
+                                                &mut hop_edge,
+                                                &mut hop_accum,
+                                                &mut hop_floor,
+                                                &config.layout,
+                                                peer_is_android,
+                                                recv_display.as_deref(),
                                             );
                                         }
                                         Err(_) => {
@@ -15768,6 +15974,7 @@ async fn handle_connection(
                                     &mut hop_edge,
                                     &mut hop_accum,
                                     hop_floor,
+                                    peer_is_android,
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
@@ -16362,6 +16569,10 @@ async fn process_remote_input(
     hop_edge: &mut Option<kvm_core::Edge>,
     hop_accum: &mut i64,
     hop_floor: i64,
+    // Android episodes: tracked-absolute placement stays ON (seeded at
+    // claim) but hop-back is suppressed — the phone has no screen to
+    // hop to, and a HandoffRequest would end its drive at the edge.
+    suppress_hop: bool,
     dropped_duplicate: &mut u64,
     dropped_stale: &mut u64,
     applied: &mut AppliedMotion,
@@ -16457,7 +16668,7 @@ async fn process_remote_input(
                 }
             }
         }
-        if hop_ready {
+        if hop_ready && !suppress_hop {
             *hop_edge = None;
             *hop_accum = hop_floor;
             if let Some(handoff) = config.layout.handoff_for_motion(
@@ -18206,6 +18417,111 @@ fn truthful_local_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> 
     )
 }
 
+/// Seed point for Android absolute anchoring: our truthful screen plus
+/// the CURRENT visible cursor, but only when this process can credibly
+/// read that cursor. Android sends no PointerHandoff, so without this
+/// every phone MouseMove replays through the receiver OS's pointer
+/// ballistics (Windows Enhance-precision / libinput accel) on top of
+/// the phone's own calibrated map — the same flick travelled
+/// differently on every desktop. Seeding remote_screen/remote_cursor
+/// at the visible cursor switches process_remote_input to tracked
+/// absolute placement (hop-back suppressed for Android: the phone has
+/// nowhere to hop to). Processes that cannot see the real cursor
+/// (Session-0 Windows service, Wayland) return None and keep today's
+/// relative behaviour rather than anchoring to a fantasy point.
+fn android_anchor_seed(
+    layout: &kvm_core::Layout,
+    recv_display: Option<&str>,
+) -> Option<(ScreenGeometry, (u32, u32))> {
+    let geom = truthful_local_geometry(layout)?;
+    if geom.width == 0 || geom.height == 0 {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    let pos = {
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        let own_session = unsafe {
+            let mut sid = 0u32;
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut sid)
+                .ok()
+                .map(|_| sid)
+        };
+        let console_session = crate::windows_helper::active_console_session_id().ok();
+        if own_session.is_none() || own_session != console_session {
+            None
+        } else {
+            kvm_platform::capture::current_cursor_position()
+                .ok()
+                .flatten()
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let pos = {
+        seed_session_xauthority();
+        let display = receiver_display().or_else(|| recv_display.map(str::to_owned));
+        kvm_platform::capture::current_cursor_position_on(display.as_deref())
+            .ok()
+            .flatten()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let pos = kvm_platform::capture::current_cursor_position_on(None)
+        .ok()
+        .flatten();
+    let (x, y) = pos?;
+    Some((
+        geom.clone(),
+        (
+            x.min(geom.width.saturating_sub(1)),
+            y.min(geom.height.saturating_sub(1)),
+        ),
+    ))
+}
+
+/// Seed tracked-absolute state for an Android episode at permit claim
+/// (see android_anchor_seed). No-op for desktop peers (their handoffs
+/// seed at PointerHandoff) and when no credible cursor read exists.
+#[allow(clippy::too_many_arguments)]
+fn seed_android_anchor(
+    injector: &mut ReceiverInjector,
+    remote_screen: &mut Option<kvm_core::ScreenId>,
+    remote_cursor: &mut Option<(u32, u32)>,
+    hop_edge: &mut Option<kvm_core::Edge>,
+    hop_accum: &mut i64,
+    hop_floor: &mut i64,
+    layout: &kvm_core::Layout,
+    peer_is_android: bool,
+    recv_display: Option<&str>,
+) {
+    if !peer_is_android || remote_screen.is_some() {
+        return;
+    }
+    let Some((geom, (sx, sy))) = android_anchor_seed(layout, recv_display) else {
+        return;
+    };
+    *remote_screen = Some(kvm_core::ScreenId(geom.screen_id));
+    *remote_cursor = Some((sx, sy));
+    *hop_edge = None;
+    *hop_accum = 0;
+    *hop_floor = 0;
+    #[cfg(target_os = "windows")]
+    injector.set_target_size(geom.width, geom.height);
+    #[cfg(target_os = "linux")]
+    kvm_platform::capture::note_screen_size(geom.width, geom.height);
+    // Seed the injector's absolute accumulator at the visible cursor
+    // (a visual no-op: it is already there) so helper-side absolute
+    // integration starts from truth, not (0,0).
+    let placed = injector.place_motion(sx, sy, geom.width, geom.height);
+    tracing::info!(
+        width = geom.width,
+        height = geom.height,
+        seed_x = sx,
+        seed_y = sy,
+        placed,
+        "android absolute anchor seeded at visible cursor"
+    );
+}
+
 /// Publish session-measured geometry for the headless daemon to
 /// advertise (see truthful_local_geometry). Best effort: an unwritable
 /// daemon dir just keeps fallback advertisements, today's behavior.
@@ -18812,9 +19128,11 @@ mod tests {
         assert_eq!(edge_truth_gap(Edge::Top, w, h, 400, 1), 1);
         assert_eq!(edge_truth_gap(Edge::Bottom, w, h, 400, h - 1), 0);
         assert_eq!(edge_truth_gap(Edge::Bottom, w, h, 400, h - 2), 1);
-        // Sustained push: only gap 0 commits, every pixel short is refused.
+        // Sustained push: the last pixel plus the 2px DPI-rounding
+        // allowance commits; anything visibly short is refused.
         assert!(truth_gap_allows(0, false));
-        assert!(!truth_gap_allows(1, false));
+        assert!(truth_gap_allows(2, false));
+        assert!(!truth_gap_allows(3, false));
         assert!(!truth_gap_allows(144, false));
         // Fling: 3px settle allowance, still refusing a visibly short
         // pointer (the live 144px phantom is far outside it).
@@ -19741,7 +20059,7 @@ mod tests {
         // Small final overshoots accumulated over many events: a
         // sustained deliberate push, never vetoed.
         assert!(!handoff_is_single_fling(InputEvent::MouseMove {
-            dx: 5,
+            dx: 3,
             dy: 0
         }));
         assert!(!handoff_is_single_fling(InputEvent::MouseMove {

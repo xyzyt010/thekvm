@@ -2052,14 +2052,14 @@ impl EdgeRouter {
 /// hold a crossing — each micro-correction re-warped the cursor to the
 /// edge, which reads as "pinned". A firm deliberate roam exceeds 48px in
 /// one gesture; resting trackpad noise never reaches it.
-const SETTLE_PX: u32 = 40;
+const SETTLE_PX: u32 = 16;
 
 /// How far back inside from a suppressed edge the cursor must travel to
 /// lift the post-return refractory (see the field): a pull-back-then-push
 /// recrosses at once, while the held shove that just came home keeps
 /// clamping. Past the 32px entry inset with margin, so a return landing
 /// (near the edge by construction) always engages it first.
-const POST_RETURN_CLEAR_PX: u32 = 64;
+const POST_RETURN_CLEAR_PX: u32 = 24;
 
 /// Return landing inset (px inside the returned-through edge): mirrors
 /// the service-side park step, so the warped OS cursor and the router
@@ -2077,7 +2077,7 @@ const RETURN_INSET_PX: u32 = 8;
 /// first. A short window keeps deliberate re-crossing sub-second (drag
 /// out, wait a beat, drag again) instead of demanding a full pull-back
 /// to the middle of the screen first.
-const POST_RETURN_HOLD_MS: u64 = 250;
+const POST_RETURN_HOLD_MS: u64 = 90;
 
 /// Sustained outward pressure (px of accumulated edge overflow) required
 /// to OPEN a crossing. Deskflow's half of this is the jump zone (the
@@ -2090,14 +2090,14 @@ const POST_RETURN_HOLD_MS: u64 = 250;
 /// single stray deltas and fling tails pin at the border.
 /// The streak resets the moment motion comes back inside or changes
 /// edge, so drift can never save up for a phantom crossing.
-pub const EDGE_PUSH_PX: i64 = 8;
+pub const EDGE_PUSH_PX: i64 = 4;
 /// How close (px from the exit edge) a crossing run must start for full
 /// single-event credit (see route()): pushes that begin at the border
 /// cross in one event, while a run starting further inside credits at
 /// most EDGE_PUSH_PX-1 per event — so a burst-folded fling from
 /// mid-screen pins at the border first and crosses on the next
 /// sustained push instead of phantom-exiting on one giant delta.
-pub const PHANTOM_START_GUARD_PX: u32 = 64;
+pub const PHANTOM_START_GUARD_PX: u32 = 24;
 /// Legacy handoff landing inset (px inside the peer edge) AND the cap
 /// for overshoot-derived landings (see overshoot_entry_inset). The old
 /// fixed-96 landing existed to stop ping-pong (peer instantly hopping
@@ -2148,7 +2148,7 @@ pub fn overshoot_entry_inset(overflow: i64) -> u32 {
 /// the threshold in a few events. Armed returns use the shallower
 /// RETURN_EDGE_PX streak instead; this only adds the escape hatch the
 /// disarmed state was missing.
-pub const RETURN_PUSH_PX: i64 = 64;
+pub const RETURN_PUSH_PX: i64 = 32;
 
 /// Armed-return brush guard (px of same-edge overflow streak): an ARMED
 /// drive returns only once outward pressure on the home-facing edge
@@ -2166,13 +2166,13 @@ pub const RETURN_PUSH_PX: i64 = 64;
 /// little short of the edge. A deliberate home shove is hundreds of px
 /// and trips 20px in the first events, so genuine returns feel
 /// identical — only phantom drift stops coming home.
-const RETURN_EDGE_PX: i64 = 20;
+const RETURN_EDGE_PX: i64 = 10;
 
 /// A truth re-pin that moves the cursor further than this keeps the
 /// position but restarts the push run (the old position was phantom);
 /// anything smaller is rounding noise on an agreeing cursor and keeps
 /// the run accumulating.
-const RESYNC_DIVERGE_PX: u32 = 2;
+const RESYNC_DIVERGE_PX: u32 = 4;
 
 /// Overflow of one motion step past a screen edge (the Deskflow
 /// jump-zone primitive both crossing paths share): None while the step
@@ -2620,18 +2620,18 @@ mod tests {
         router.set_edge_mode(EdgeMode::Double);
         router.set_double_style(DoubleEdgeStyle::Mirror);
         router.place_local_cursor(0, 540).unwrap();
-        // Push 5px into Left edge (< EDGE_PUSH_PX=8), then slide
-        // vertically along x=0 (dx=0, dy=4), then push 5px more: must
+        // Push 2px into Left edge (< EDGE_PUSH_PX=4), then slide
+        // vertically along x=0 (dx=0, dy=4), then push 2px more: must
         // cross instead of wiping the run on the vertical slide.
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: -5, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: -2, dy: 0 }),
             RoutedEvent::Local(_)
         ));
         assert!(matches!(
             router.route(InputEvent::MouseMove { dx: 0, dy: 4 }),
             RoutedEvent::Local(_)
         ));
-        let crossed = router.route(InputEvent::MouseMove { dx: -5, dy: 0 });
+        let crossed = router.route(InputEvent::MouseMove { dx: -2, dy: 0 });
         assert!(
             matches!(
                 crossed,
@@ -2734,10 +2734,10 @@ mod tests {
             wrap_edges: true,
         };
         let mut router = EdgeRouter::new(layout).unwrap();
-        router.place_local_cursor(1915, 540).unwrap();
-        // A 10px push toward the facing edge saves 6px of the 8px budget
+        router.place_local_cursor(1918, 540).unwrap();
+        // A 3px push toward the facing edge saves 2px of the 4px budget
         // and clamps at the border (no crossing yet).
-        let first = router.route(InputEvent::MouseMove { dx: 10, dy: 0 });
+        let first = router.route(InputEvent::MouseMove { dx: 3, dy: 0 });
         assert!(matches!(first, RoutedEvent::Local(_)));
         // Pointer truth disagrees by 3px, so the routine near-edge resync
         // pulls the tracked cursor back inside. The run owes back those
@@ -2949,11 +2949,11 @@ mod tests {
             RoutedEvent::Local(_)
         ));
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: 5, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: 2, dy: 0 }),
             RoutedEvent::Local(_)
         ));
         assert_eq!(router.active_remote(), None);
-        // Back inside wipes the 5px run ...
+        // Back inside wipes the 2px run ...
         assert!(matches!(
             router.route(InputEvent::MouseMove { dx: -100, dy: 0 }),
             RoutedEvent::Local(_)
@@ -2983,9 +2983,9 @@ mod tests {
             router.route(InputEvent::MouseMove { dx: 959, dy: 0 }),
             RoutedEvent::Local(_)
         ));
-        // 5px run toward the right edge ...
+        // 2px run toward the right edge ...
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: 5, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: 2, dy: 0 }),
             RoutedEvent::Local(_)
         ));
         // ... then all the way to the left edge: the left run starts
@@ -3162,17 +3162,17 @@ mod tests {
             RoutedEvent::Local(_)
         ));
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: 5, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: 2, dy: 0 }),
             RoutedEvent::Local(_)
         ));
-        // Jump far away: cursor adopts truth, stale 5px run is gone.
+        // Jump far away: cursor adopts truth, stale 2px run is gone.
         router.resync_if_local(100, 200);
         assert_eq!(router.cursor_position(), (100, 200));
-        // Back at the edge on fresh truth: one more 5px overflow is a
-        // fresh 5px run, not 10 — stays local.
+        // Back at the edge on fresh truth: one more 2px overflow is a
+        // fresh 2px run, not 4 — stays local.
         router.resync_if_local(1919, 540);
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: 5, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: 2, dy: 0 }),
             RoutedEvent::Local(_)
         ));
         assert_eq!(router.active_remote(), None);
@@ -3625,7 +3625,7 @@ mod tests {
         // Pull back inside past the clear distance, come at the edge
         // again: a deliberate re-cross opens at once (re-approach via
         // an explicit pin, then push — the refractory is behind us).
-        router.place_local_cursor(1855, 540).unwrap();
+        router.place_local_cursor(1895, 540).unwrap();
         let again = router.route(InputEvent::MouseMove { dx: 5000, dy: 0 });
         assert!(
             matches!(
@@ -3940,16 +3940,16 @@ mod tests {
         // (≥3px) never ends the drive: the accumulator stays below 20.
         for _ in 0..3 {
             assert!(matches!(
-                router.route(InputEvent::MouseMove { dx: -10, dy: 0 }),
+                router.route(InputEvent::MouseMove { dx: -5, dy: 0 }),
                 RoutedEvent::Forward { .. }
             ));
             assert!(matches!(
-                router.route(InputEvent::MouseMove { dx: 10, dy: 0 }),
+                router.route(InputEvent::MouseMove { dx: 5, dy: 0 }),
                 RoutedEvent::Forward { .. }
             ));
         }
         // A sustained shove out of the same edge comes home.
-        let _ = router.route(InputEvent::MouseMove { dx: -10, dy: 0 });
+        let _ = router.route(InputEvent::MouseMove { dx: -5, dy: 0 });
         let home = router.route(InputEvent::MouseMove { dx: -30, dy: 0 });
         assert!(
             matches!(
@@ -4589,7 +4589,7 @@ mod tests {
         // Walk to the border first (crossing runs start there), then the
         // saved home is the border position the handoff leaves from.
         assert!(matches!(
-            router.route(InputEvent::MouseMove { dx: 700, dy: 0 }),
+            router.route(InputEvent::MouseMove { dx: 759, dy: 0 }),
             RoutedEvent::Local(InputEvent::MouseMove { .. })
         ));
         let saved = router.cursor_position();

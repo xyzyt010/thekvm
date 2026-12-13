@@ -24,12 +24,15 @@ public final class AppState {
     public final boolean naturalScroll;
     public final int rotation;
     public final boolean pasteMode;
+    /** Typed-text ack: seq changes once per desktop verdict. */
+    public final long textResultSeq;
+    public final boolean textOk;
 
     private AppState(String phase, String status, String connectedName, boolean reconnecting,
                      String activeFingerprint, List<Device> devices, List<Device> remembered,
                      List<Device> connected,
                      float pointerSpeed, float scrollSpeed, boolean naturalScroll, int rotation,
-                     boolean pasteMode) {
+                     boolean pasteMode, long textResultSeq, boolean textOk) {
         this.phase = phase;
         this.status = status;
         this.connectedName = connectedName;
@@ -43,12 +46,14 @@ public final class AppState {
         this.naturalScroll = naturalScroll;
         this.rotation = rotation;
         this.pasteMode = pasteMode;
+        this.textResultSeq = textResultSeq;
+        this.textOk = textOk;
     }
 
     public static AppState empty() {
         return new AppState("devices", "Starting…", "", false, "",
                 Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
-                1.4f, 1.0f, true, 0, false);
+                1.4f, 1.0f, true, 0, false, 0L, false);
     }
 
     public static AppState fromJson(String json) {
@@ -83,7 +88,9 @@ public final class AppState {
                     scroll,
                     natural,
                     rotation,
-                    paste);
+                    paste,
+                    root.optLong("text_result_seq", 0L),
+                    root.optBoolean("text_ok", false));
         } catch (Exception error) {
             return empty();
         }

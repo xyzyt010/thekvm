@@ -17,6 +17,7 @@
     <string name="prev_computer">Previous computer</string>
     <string name="next_computer">Next computer</string>
     <string name="not_connected_keep_text">Not connected — text kept, connect a computer first.</string>
+    <string name="text_not_delivered">Text didn\'t arrive on the computer — kept here, tap Send to retry.</string>
 
     <string name="devices_title">Computers</string>
     <string name="devices_subtitle">Control a Windows or Linux computer running TheKVM</string>

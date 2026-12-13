@@ -24,17 +24,25 @@ final class Native {
 
     static native void nativeForget(String fingerprint);
 
-    /** kind: 0 = down, 1 = up, 2 = move, 3 = cancel. */
-    static native void nativeTrackpad(int kind, float x, float y, int finger);
+    /** kind: 0 = down, 1 = up, 2 = move, 3 = cancel. timeMs is the
+     *  panel's own event timestamp (MotionEvent.getEventTime /
+     *  getHistoricalEventTime) so batched samples get true velocity. */
+    static native void nativeTrackpad(int kind, float x, float y, int finger, long timeMs);
 
     static native void nativeGestureStart(float x, float y);
 
-    static native void nativeGestureUpdate(float x, float y, float scale);
+    static native void nativeGestureUpdate(float x, float y, float scale, long timeMs);
 
     static native void nativeGestureEnd();
 
     /** button: 0 = left, 1 = right. */
     static native void nativeClick(int button);
+
+    /** Panel density scan for auto-sensitivity normalization. */
+    static native void nativeSetDensity(float density);
+
+    /** Live pad size in dp: the other half of per-desktop auto-calibration. */
+    static native void nativeSetPadSize(float widthDp, float heightDp);
 
     static native void nativeSetPointerSpeed(float value);
 

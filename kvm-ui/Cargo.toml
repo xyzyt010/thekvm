@@ -35,6 +35,9 @@ tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = "0.22"
+# Tray icon: decode the one canonical logo PNG (packaging tray-256.png)
+# so tray, taskbar, installer and APK launcher all show the same mark.
+png = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # glibc malloc strands freed arena pages on Linux (VmRSS >> live set,

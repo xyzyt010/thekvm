@@ -6,8 +6,10 @@ use std::path::PathBuf;
 pub const MAX_DEVICE_NAME_BYTES: usize = 128;
 
 /// Default clipboard update limit (MiB) when the config predates the
-/// field. Matches the in-app default shown in Settings.
-pub const DEFAULT_CLIPBOARD_MAX_MB: u32 = 2;
+/// field. Matches the in-app default shown in Settings. 8 MiB covers
+/// ordinary photos/PDFs; the old 2 MiB default silently refused most
+/// real file copies. The wire hard ceiling remains 16 MiB.
+pub const DEFAULT_CLIPBOARD_MAX_MB: u32 = 8;
 /// Absolute clipboard update limit (MiB): the wire protocol hard-caps
 /// here regardless of configuration (see MAX_CLIPBOARD_TEXT_BYTES).
 pub const MAX_CLIPBOARD_MAX_MB: u32 = 16;
@@ -701,7 +703,7 @@ mod tests {
 
     #[test]
     fn clipboard_limit_defaults_and_rejects_out_of_range() {
-        assert_eq!(Config::default().clipboard_max_mb, 2);
+        assert_eq!(Config::default().clipboard_max_mb, 8);
         let zero = Config {
             clipboard_max_mb: 0,
             ..Config::default()

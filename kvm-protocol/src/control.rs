@@ -897,7 +897,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.edge_mode, EdgeMode::Double);
-        assert_eq!(status.clipboard_max_mb, 2);
+        assert_eq!(status.clipboard_max_mb, 8);
         assert!(status.auto_discover);
         assert_eq!(status.double_edge_style, DoubleEdgeStyle::Mirror);
     }

@@ -1411,7 +1411,7 @@ impl Controller {
         };
         // Through the session's single writer like every other frame:
         // no second lock holder can ever stall typing or touch.
-        session.queue(WireMessage::TextInput { text, paste });
+        session.queue(WireMessage::TextInput { text, paste, seq: 0 });
     }
 }
 

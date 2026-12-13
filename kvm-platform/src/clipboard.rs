@@ -20,8 +20,12 @@ pub struct SystemClipboard {
     /// A later real copy, even of the same bytes, still emits.
     ignore_owner_events: u8,
     // Text/image live next to this handle; the file list (CB-04) is the
-    // separate fingerprint below. The last observed file list (echo guard).
-    last_files_fingerprint: Option<Vec<(String, u64)>>,
+    // separate fingerprint below. The last observed file list (echo guard):
+    // (basename, size, content hash) — content-based, NOT path-based, so a
+    // paste applied by the daemon agent (clipboard-files/<rev>/…) and the
+    // same paste re-applied by the UI relay (clipboard-relay/<batch>/…)
+    // fingerprint identically and never echo back to the peer.
+    last_files_fingerprint: Option<Vec<(String, u64, u64)>>,
     /// CB-01: false until the first successful observation of either
     /// flavor. The first sighting is a baseline only, never emitted.
     observed_any: bool,
@@ -397,6 +401,24 @@ impl SystemClipboard {
         !paths.is_empty() && self.last_files_fingerprint.as_ref() == Some(&files_fingerprint(paths))
     }
 
+    /// True when this handle already applied exactly these decoded
+    /// files (the UI relay's equality check for peer Files pastes —
+    /// without it the relay re-staged and re-offered every paste the
+    /// daemon agent had already applied, ping-ponging file lists).
+    pub fn same_files_content(&self, files: &[(String, Vec<u8>)]) -> bool {
+        !files.is_empty()
+            && self.last_files_fingerprint.as_ref() == Some(&content_fingerprint(files))
+    }
+
+    /// Mark decoded files as already applied (by another process) so
+    /// later polls of the staged paths fingerprint-match and stay silent.
+    pub fn note_files_seen_content(&mut self, files: &[(String, Vec<u8>)]) {
+        if !files.is_empty() {
+            self.last_files_fingerprint = Some(content_fingerprint(files));
+            self.observed_any = true;
+        }
+    }
+
     /// Mark a file list as already acted on without publishing it. Called
     /// after the URI-text fallback offers a list, so the separate file poll
     /// does not offer the same copy a second time.
@@ -408,15 +430,55 @@ impl SystemClipboard {
     }
 }
 
-/// Order-sensitive fingerprint of one sighting: file paths with sizes,
-/// so replacing a file in place still counts as a new copy.
-fn files_fingerprint(paths: &[std::path::PathBuf]) -> Vec<(String, u64)> {
+/// Hash ceiling for content fingerprints: lists are cap-bounded at the
+/// wire (16 MiB decoded), so hashing costs one bounded read per poll.
+const FINGERPRINT_HASH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Order-sensitive fingerprint of one sighting: (basename, size, content
+/// hash). Content-based so the same paste staged under different roots
+/// by the agent vs the UI relay dedupes; replacing a file in place
+/// still counts as a new copy via size/hash.
+fn files_fingerprint(paths: &[std::path::PathBuf]) -> Vec<(String, u64, u64)> {
     paths
         .iter()
         .map(|path| {
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let hash = if size <= FINGERPRINT_HASH_MAX_BYTES {
+                std::fs::read(path).map(|bytes| content_hash(&bytes)).unwrap_or(0)
+            } else {
+                0
+            };
             (
-                path.to_string_lossy().into_owned(),
-                std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                size,
+                hash,
+            )
+        })
+        .collect()
+}
+
+/// The same fingerprint computed from decoded (name, bytes) entries —
+/// the shape a relay paste arrives in before staging.
+pub fn content_fingerprint(files: &[(String, Vec<u8>)]) -> Vec<(String, u64, u64)> {
+    files
+        .iter()
+        .map(|(name, bytes)| {
+            (
+                std::path::Path::new(name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone()),
+                bytes.len() as u64,
+                content_hash(bytes),
             )
         })
         .collect()
@@ -440,11 +502,29 @@ fn file_uri_encode(path: &std::path::Path) -> String {
     out
 }
 
-/// Decode one file:// URI back into a path (percent-decode the UTF-8
-/// path bytes; malformed escapes fail closed to None).
-#[cfg(any(target_os = "linux", test))]
-fn file_uri_decode(uri: &str) -> Option<std::path::PathBuf> {
-    let bytes = uri.as_bytes();
+/// Decode the part after `file://` back into a local path. Handles the
+/// `localhost` host form (`file://localhost/home/…`, which naive prefix
+/// stripping turned into a bogus relative path), refuses foreign hosts,
+/// and preserves non-UTF-8 filenames on Unix by building the path from
+/// raw bytes. Malformed escapes fail closed to None.
+fn decode_file_uri_rest(rest: &str) -> Option<std::path::PathBuf> {
+    let path_part: &str = if let Some(stripped) = rest.strip_prefix("localhost/") {
+        // `file://localhost/home/x` — the leading slash belongs to the path.
+        // Boxed to get a `&str` with the right lifetime via leak-free re-slice:
+        // return through the percent-decode below using an owned prefix.
+        let _ = stripped;
+        return decode_percent_path(&format!("/{stripped}"));
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        // Foreign host (file://otherhost/share) — not a local file.
+        return None;
+    };
+    decode_percent_path(path_part)
+}
+
+fn decode_percent_path(text: &str) -> Option<std::path::PathBuf> {
+    let bytes = text.as_bytes();
     let mut raw = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -461,8 +541,43 @@ fn file_uri_decode(uri: &str) -> Option<std::path::PathBuf> {
             index += 1;
         }
     }
-    let text = String::from_utf8(raw).ok()?;
-    Some(std::path::PathBuf::from(text))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(raw).ok()?;
+        Some(std::path::PathBuf::from(text))
+    }
+}
+
+/// Decode one file:// URI back into a path (see `decode_file_uri_rest`).
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn file_uri_decode(uri: &str) -> Option<std::path::PathBuf> {
+    decode_file_uri_rest(uri)
+}
+
+/// Parse clipboard text that is (only) a `text/uri-list` into paths.
+/// Comment/blank lines are skipped; non-file lines end the parse for
+/// that line. Headless owners that serve ONLY `text/uri-list` (no
+/// UTF8_STRING) surface here even when plain-text reads fail.
+pub fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("file://") {
+            if let Some(path) = decode_file_uri_rest(rest) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
 }
 
 #[cfg(target_os = "windows")]
@@ -523,6 +638,11 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    // GlobalFree is not surfaced by this windows-crate version's
+    // enabled features; declare the kernel32 entry directly.
+    extern "system" {
+        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
     // CF_HDROP (see the reader above).
     const CF_HDROP: u32 = 15;
 
@@ -552,6 +672,7 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         })?;
         let ptr = GlobalLock(memory);
         if ptr.is_null() {
+            let _ = GlobalFree(memory.0);
             return Err(PlatformError::Clipboard("lock file clipboard".into()));
         }
         let drop = DropFiles {
@@ -568,7 +689,21 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         );
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.add(header) as *mut u16, wide.len());
         let _ = GlobalUnlock(memory);
-        if OpenClipboard(HWND(std::ptr::null_mut())).is_err() {
+        // The clipboard is globally serialised: a single failed open
+        // used to lose the whole paste (and the UI take loop had
+        // already advanced past this revision, so it never retried).
+        // Mirror the read path's retry; free the block on any failure
+        // (ownership only transfers on a successful SetClipboardData).
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(HWND(std::ptr::null_mut())).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
+            let _ = GlobalFree(memory.0);
             return Err(PlatformError::Clipboard(
                 "open clipboard for file paste".into(),
             ));
@@ -577,6 +712,7 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         let offered = SetClipboardData(CF_HDROP, windows::Win32::Foundation::HANDLE(memory.0));
         let _ = CloseClipboard();
         if offered.is_err() {
+            let _ = GlobalFree(memory.0);
             return Err(PlatformError::Clipboard(
                 "offer files to OS clipboard".into(),
             ));
@@ -677,18 +813,7 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
             continue;
         }
         let text = String::from_utf8_lossy(&reply.value);
-        let mut paths = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("file://") {
-                if let Some(path) = file_uri_decode(rest) {
-                    paths.push(path);
-                }
-            }
-        }
+        let paths = uri_list_paths(&text);
         if !paths.is_empty() {
             resolved = Some(paths);
             break;
@@ -726,7 +851,11 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
     std::thread::Builder::new()
         .name("thekvm-clipboard-file-owner".into())
         .spawn(move || {
-            let _ = serve_file_selection(paths, generation);
+            if let Err(error) = serve_file_selection(paths, generation) {
+                // A dead owner silently drops the selection ("clipboard
+                // is empty" in the file manager) — say so in the log.
+                tracing::warn!(%error, "clipboard file owner thread exited; file paste unavailable until next copy");
+            }
         })
         .map_err(|error| {
             PlatformError::Clipboard(format!("spawn file clipboard owner: {error}"))
@@ -757,6 +886,12 @@ fn serve_file_selection(
     let uri_list = intern(b"text/uri-list")?;
     let gnome_copied = intern(b"x-special/gnome-copied-files")?;
     let utf8_string = intern(b"UTF8_STRING")?;
+    // STRING (latin-1) and text/plain: our payload is percent-encoded
+    // ASCII, so it is valid in both; xclip defaults, Electron and some
+    // JetBrains builds ask for these first and refused the paste when
+    // only uri-list/UTF8_STRING were offered.
+    let string_atom = intern(b"STRING")?;
+    let plain_atom = intern(b"text/plain")?;
     let targets = intern(b"TARGETS")?;
     let timestamp_atom = intern(b"TIMESTAMP")?;
     let root = connection
@@ -854,9 +989,19 @@ fn serve_file_selection(
                 use x11rb::protocol::xproto::{EventMask, PropMode, SelectionNotifyEvent};
                 let ok = event.target == uri_list
                     || event.target == utf8_string
-                    || event.target == gnome_copied;
+                    || event.target == gnome_copied
+                    || event.target == string_atom
+                    || event.target == plain_atom;
                 if event.target == targets {
-                    let list = [targets, uri_list, gnome_copied, utf8_string, timestamp_atom];
+                    let list = [
+                        targets,
+                        uri_list,
+                        gnome_copied,
+                        utf8_string,
+                        string_atom,
+                        plain_atom,
+                        timestamp_atom,
+                    ];
                     let bytes: Vec<u8> = list.iter().flat_map(|atom| atom.to_le_bytes()).collect();
                     let _ = connection.change_property(
                         PropMode::REPLACE,

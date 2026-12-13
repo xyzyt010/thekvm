@@ -19,6 +19,20 @@ pub fn raise_priority() {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
+    // 1 ms multimedia timer for the process lifetime: without it every
+    // Sleep/timeout in the input path (warp settle, veto poll, capture
+    // glue) quantizes to the default ~15.6 ms tick, adding up to a
+    // frame of jitter per sleep — the "smooth on an idle machine, rigid
+    // under load" signature. Never paired with timeEndPeriod: the
+    // setting is process-wide and dies with the process.
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period_ms: u32) -> u32;
+    }
+    // SAFETY: a plain registration call with a value argument.
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
 }
 
 /// Raise the current thread (the input hook / capture hot path).

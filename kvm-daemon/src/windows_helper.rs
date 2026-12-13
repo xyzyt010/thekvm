@@ -668,7 +668,7 @@ fn fan_out(
     Ok(streams.len())
 }
 
-fn active_console_session_id() -> Result<u32> {
+pub(crate) fn active_console_session_id() -> Result<u32> {
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };

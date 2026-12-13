@@ -3467,6 +3467,7 @@ dependencies = [
  "kvm-protocol",
  "libc",
  "mimalloc",
+ "png 0.17.16",
  "qrcode",
  "quinn",
  "rustls-pki-types",
