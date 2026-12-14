@@ -123,6 +123,29 @@ Release assets refreshed under `v0.9.99` (see `SHA256SUMS.txt`).
 - UI hashes after addendum: Windows `4DCEFF9F…`, Mint `a3c3f5cb…`
   (daemons unchanged). APK refreshed again (`c68d6dd2…`).
 
+## Addendum 2: separators, symmetry anatomy, three Nearby layouts
+
+- Separators are en dashes (`name – address`) in all user-facing
+  strings (dropdowns, lists, statuses, Android); parsers updated in
+  lockstep. (Hyphen-minus read too weak; em dash too long.)
+- One control anatomy everywhere: 36px height, 8px radius, 15px/600
+  labels, 12px side insets, 25px chevron slot; Device/Connect labels
+  now truly vertically centered (missing height was the visible
+  top-riding defect); Connect width floored stable; permanent
+  spinner cell; Scan 36px.
+- Status line moved under the Nearby header with a proper `→`
+  arrow, 13px, shortened strings ("N found – pick one, press
+  Connect"); the duplicated caption added earlier is removed.
+- Connected Computers underline tightened to sit directly under the
+  text (1px gap).
+- Nearby card is selectable in Settings > General: Stacked (default)
+  / Command bar / Grid - all three implemented, persisted UI-locally
+  (`nearby-layout.txt`). Mocks used for the choice:
+  `dist/mock-a.png` (Stacked), `mock-b.png` (Command bar),
+  `mock-c.png` (Grid).
+- UI hashes after addendum 2: Windows `ED893951…`, Mint
+  `e58b250e…` (daemons unchanged). APK refreshed (`2a0ed877…`).
+
 ## Physical verification still yours
 
 - Win↔Mint slow-motion feel + edge crossing touch (new budgets).

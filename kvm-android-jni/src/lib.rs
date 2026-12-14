@@ -488,7 +488,7 @@ impl Controller {
             connecting: Mutex::new(std::collections::HashSet::new()),
             next_sequence: AtomicU64::new(1),
             phase: Mutex::new("devices".into()),
-            status: Mutex::new("Discovered - scanning for computers...".into()),
+            status: Mutex::new("Discovered – scanning for computers...".into()),
             connected_name: Mutex::new(String::new()),
             reconnecting: AtomicBool::new(false),
             auto_disconnected: AtomicBool::new(false),
@@ -718,10 +718,10 @@ impl Controller {
         self.pinch_agreed.store(pinch, Ordering::Relaxed);
         *self.active.lock().unwrap() = Some(fingerprint.to_owned());
         self.reconnecting.store(false, Ordering::Relaxed);
-        *self.connected_name.lock().unwrap() = format!("{} - {}", name, short_fp(fingerprint));
+        *self.connected_name.lock().unwrap() = format!("{} – {}", name, short_fp(fingerprint));
         *self.phase.lock().unwrap() = "control".into();
         *self.status.lock().unwrap() = format!(
-            "Live - Controlling {} - {} connected",
+            "Live – Controlling {} – {} connected",
             name,
             self.connected_count()
         );
@@ -761,7 +761,7 @@ impl Controller {
             .map(|device| device.name.clone())
             .unwrap_or_default();
         self.set_status(format!(
-            "Live - Controlling {name} - {} connected - two-finger swipe sideways crosses to the next computer",
+            "Live – Controlling {name} – {} connected – two-finger swipe sideways crosses to the next computer",
             order.len()
         ));
     }
@@ -1292,7 +1292,7 @@ impl Controller {
         }
         if self.connected_count() >= MAX_DEVICES {
             self.set_status(format!(
-                "Error - Already connected to the maximum of {MAX_DEVICES} computers"
+                "Error – Already connected to the maximum of {MAX_DEVICES} computers"
             ));
             return;
         }
@@ -1364,7 +1364,7 @@ impl Controller {
                     bail!("the computer's identity changed during pairing");
                 }
                 self.set_status(format!(
-                    "Connecting - Allow access on {peer_name} to continue..."
+                    "Connecting – Allow access on {peer_name} to continue..."
                 ));
                 write_frame(
                     &mut pair_send,
@@ -1623,21 +1623,21 @@ impl Controller {
                 self.reconnecting.store(false, Ordering::Relaxed);
                 if should_activate {
                     *self.connected_name.lock().unwrap() =
-                        format!("{} - {}", name, short_fp(&fingerprint));
+                        format!("{} – {}", name, short_fp(&fingerprint));
                     *self.phase.lock().unwrap() = "control".into();
                     *self.status.lock().unwrap() = format!(
-                        "Live - Controlling {name} - {} connected",
+                        "Live – Controlling {name} – {} connected",
                         self.connected_count()
                     );
                 } else {
                     *self.status.lock().unwrap() = format!(
-                        "Live - {name} connected in background - {} connected",
+                        "Live – {name} connected in background – {} connected",
                         self.connected_count()
                     );
                 }
                 self.emit();
             }
-            Err(error) => self.set_status(format!("Error - {error:#}")),
+            Err(error) => self.set_status(format!("Error – {error:#}")),
         }
     }
 
@@ -1710,7 +1710,7 @@ impl Controller {
             *self.connected_name.lock().unwrap() = String::new();
             *self.phase.lock().unwrap() = "devices".into();
             *self.status.lock().unwrap() =
-                "Idle - auto-connect resumes after restart or Connect".into();
+                "Idle – auto-connect resumes after restart or Connect".into();
             self.emit();
         }
     }
@@ -1759,7 +1759,7 @@ impl Controller {
             self.activate(&next);
         } else {
             self.reconnecting.store(true, Ordering::Relaxed);
-            self.set_status("Reconnecting - connection dropped - retrying...".into());
+            self.set_status("Reconnecting – connection dropped – retrying...".into());
         }
     }
 
@@ -1778,7 +1778,7 @@ impl Controller {
             self.stop(fingerprint.clone());
         }
         self.set_status(format!(
-            "Idle - pairing deleted - {} will not auto-connect",
+            "Idle – pairing deleted – {} will not auto-connect",
             short_fp(&fingerprint)
         ));
     }
@@ -1928,11 +1928,11 @@ fn discovery_loop(controller: Arc<Controller>) {
         controller.set_devices(rows);
         if controller.current_phase() != "control" {
             let status = if count == 0 {
-                "No computers found - make sure TheKVM is running on a Windows or Linux computer"
+                "No computers found – make sure TheKVM is running on a Windows or Linux computer"
                     .into()
             } else {
                 format!(
-                    "{count} computer(s) found - {} connected - remembered devices connect automatically",
+                    "{count} computer(s) found – {} connected – remembered devices connect automatically",
                     controller.connected_count()
                 )
             };
