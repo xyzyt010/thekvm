@@ -1104,8 +1104,8 @@ component WelcomePanel inherits VerticalLayout {
     }
     Text {
         text: scanning ? "Scanning your network…"
-            : found > 0 ? "Found on your network — pick it on the Connect page and press Connect."
-            : "No computers found yet — install TheKVM on the other computer and it appears here by itself.";
+            : found > 0 ? "Found on your network | pick it on the Connect page and press Connect."
+            : "No computers found yet | install TheKVM on the other computer and it appears here by itself.";
         color: Theme.accent-text;
         font-size: 15px;
         font-weight: 600;
@@ -1114,9 +1114,9 @@ component WelcomePanel inherits VerticalLayout {
     StepRow {
         number-text: "1";
         title: "Install TheKVM on the other computer";
-        Text { text: "Windows — run the setup from github.com/xyzyt010/thekvm/releases/latest."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
-        Text { text: "Linux — curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash"; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
-        Text { text: "Android — sideload the Material3 APK from the same releases page."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Windows | run the setup from github.com/xyzyt010/thekvm/releases/latest."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Linux | curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash"; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Android | sideload the Material3 APK from the same releases page."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
     }
     StepRow {
         number-text: "2";
@@ -1126,7 +1126,7 @@ component WelcomePanel inherits VerticalLayout {
     StepRow {
         number-text: "3";
         title: "Connect, then compare the code";
-        Text { text: "Pick it and press Connect, then compare the six-digit code on BOTH screens — approve only if they match. Push the pointer through the shared edge to cross; push it back the same way to return."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Pick it and press Connect, then compare the six-digit code on BOTH screens | approve only if they match. Push the pointer through the shared edge to cross; push it back the same way to return."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
     }
 }
 
@@ -1521,7 +1521,7 @@ export component AppWindow inherits Window {
                                         Dropdown {
                                             model: device-labels;
                                             current-index <=> selected-device;
-                                            placeholder: "No devices found — press Scan";
+                                            placeholder: "No devices found | press Scan";
                                             enabled: device-labels.length > 0;
                                         }
                                         HorizontalLayout {
@@ -1553,7 +1553,7 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                             model: device-labels;
                                             current-index <=> selected-device;
-                                            placeholder: "No devices found — press Scan";
+                                            placeholder: "No devices found | press Scan";
                                             enabled: device-labels.length > 0;
                                         }
                                         Dropdown {
@@ -1583,7 +1583,7 @@ export component AppWindow inherits Window {
                                             Dropdown {
                                                 model: device-labels;
                                                 current-index <=> selected-device;
-                                                placeholder: "No devices found — press Scan";
+                                                placeholder: "No devices found | press Scan";
                                                 enabled: device-labels.length > 0;
                                             }
                                             Dropdown {
@@ -1608,9 +1608,9 @@ export component AppWindow inherits Window {
 
                                     // What the current role allows (plain sentence).
                                     Text {
-                                        text: mode-index == 0 ? "Both ways — each computer can drive the other; push the pointer past the shared edge to cross."
-                                            : mode-index == 1 ? "Server — only this computer drives the other; the other cannot take control here."
-                                            : "Client — only the other computer drives this one; this computer never drives out.";
+                                        text: mode-index == 0 ? "Both ways | each computer can drive the other; push the pointer past the shared edge to cross."
+                                            : mode-index == 1 ? "Server | only this computer drives the other; the other cannot take control here."
+                                            : "Client | only the other computer drives this one; this computer never drives out.";
                                         color: Theme.muted;
                                         font-size: 13px;
                                         wrap: word-wrap;
@@ -1665,7 +1665,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if !manual-enabled : Text {
-                                        text: "Manual connect is off. Turn on Manual control in Settings > General to type an address or pairing code — everyday connecting never needs it.";
+                                        text: "Manual connect is off. Turn on Manual control in Settings > General to type an address or pairing code | everyday connecting never needs it.";
                                         color: Theme.faint;
                                         font-size: 13px;
                                         wrap: word-wrap;
@@ -1683,7 +1683,7 @@ export component AppWindow inherits Window {
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: "This computer is always 1. Connected computers join as 2, 3, … — Ctrl+Shift+<number> jumps between them.";
+                                    text: "This computer is always 1. Connected computers join as 2, 3, … | Ctrl+Shift+<number> jumps between them.";
                                     color: Theme.muted;
                                     font-size: 13px;
                                     wrap: word-wrap;
@@ -1794,7 +1794,7 @@ export component AppWindow inherits Window {
                                                 x: 16px;
                                                 width: parent.width - 32px;
                                                 height: parent.height;
-                                                text: "No computers connected yet — pick a nearby device above and press Connect.";
+                                                text: "No computers connected yet | pick a nearby device above and press Connect.";
                                                 color: Theme.muted;
                                                 font-size: 14px;
                                                 vertical-alignment: center;
@@ -2002,7 +2002,7 @@ export component AppWindow inherits Window {
                                             y: parent.height / 2 - 12px;
                                             width: parent.width;
                                             height: 24px;
-                                            text: "No linked screens yet — pair a computer first.";
+                                            text: "No linked screens yet | pair a computer first.";
                                             color: Theme.muted;
                                             font-size: 15px;
                                             horizontal-alignment: center;
@@ -2029,7 +2029,7 @@ export component AppWindow inherits Window {
                                     spacing: 14px;
                                     SettingRow {
                                         label: "Crossing edges";
-                                        description: edge-mode-index == 0 ? "Single — only the facing edges connect, like sliding between monitors on one desk." : "Mirror — both horizontal edges of this computer cross to the other (wraparound desk).";
+                                        description: edge-mode-index == 0 ? "Single | only the facing edges connect, like sliding between monitors on one desk." : "Mirror | both horizontal edges of this computer cross to the other (wraparound desk).";
                                         SegmentedControl {
                                             width: 212px;
                                             labels: ["Single", "Mirror"];
@@ -2040,7 +2040,7 @@ export component AppWindow inherits Window {
                                     Rectangle { height: 1px; background: Theme.border; }
                                     SettingRow {
                                         label: "Multi-node grid";
-                                        description: multi-node ? "Up to 15 computers on a 5 × 3 grid — place every screen where it really is." : "Two-device mode: one keyboard and mouse shared between two computers.";
+                                        description: multi-node ? "Up to 15 computers on a 5 × 3 grid | place every screen where it really is." : "Two-device mode: one keyboard and mouse shared between two computers.";
                                         ToggleSwitch {
                                             checked <=> multi-node;
                                             toggled => { notice(self.checked ? "Multi-node grid on" : "Multi-node grid off"); }
@@ -2263,7 +2263,7 @@ export component AppWindow inherits Window {
                                         spacing: 14px;
                                         SettingRow {
                                             label: "Find nearby computers";
-                                            description: "Automatically list TheKVM computers on your network. Listing only — never connects by itself.";
+                                            description: "Automatically list TheKVM computers on your network. Listing only | never connects by itself.";
                                             ToggleSwitch {
                                                 checked <=> auto-discover;
                                                 toggled => { notice("Auto-discovery " + (self.checked ? "on" : "off")); }
@@ -2440,7 +2440,7 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     horizontal-alignment: center;
-                                    text: "TheKVM Variant A · version " + app-version;
+                                    text: "TheKVM Variant A | version " + app-version;
                                     color: Theme.faint;
                                     font-size: 13px;
                                 }
@@ -2530,7 +2530,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: "Tap a device to connect it — approval still happens on both screens.";
+                                            text: "Tap a device to connect it | approval still happens on both screens.";
                                             color: Theme.muted;
                                             font-size: 13px;
                                         }
@@ -2735,20 +2735,20 @@ export component AppWindow inherits Window {
                                                         padding: 12px;
                                                         spacing: 5px;
                                                         Text {
-                                                            text: "Address  ·  " + (peer.address == "" ? "unknown" : peer.address);
+                                                            text: "Address  |  " + (peer.address == "" ? "unknown" : peer.address);
                                                             color: Theme.text-2;
                                                             font-size: 14px;
                                                             wrap: word-wrap;
                                                         }
                                                         Text {
-                                                            text: "Fingerprint  ·  " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                                            text: "Fingerprint  |  " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
                                                             color: Theme.muted;
                                                             font-size: 12px;
                                                             font-family: "Cascadia Mono, Consolas, monospace";
                                                             wrap: word-wrap;
                                                         }
                                                         Text {
-                                                            text: "Kind  ·  " + (peer.is-android ? "Android controller" : "Computer") + "      Trust  ·  Allowed";
+                                                            text: "Kind  |  " + (peer.is-android ? "Android controller" : "Computer") + "      Trust  |  Allowed";
                                                             color: Theme.muted;
                                                             font-size: 13px;
                                                             wrap: word-wrap;
@@ -2982,7 +2982,7 @@ export component AppWindow inherits Window {
                                             spacing: 10px;
                                             Text {
                                                 height: 36px;
-                                                text: "TheKVM Variant A · version " + app-version;
+                                                text: "TheKVM Variant A | version " + app-version;
                                                 color: Theme.muted;
                                                 font-size: 14px;
                                                 vertical-alignment: center;
@@ -3096,13 +3096,13 @@ export component AppWindow inherits Window {
                                     }
                                     StepRow {
                                         number-text: "2";
-                                        Text { text: "Pick the computer and press Connect. Compare the six-digit code on both screens — approve only if they match."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                                        Text { text: "Pick the computer and press Connect. Compare the six-digit code on both screens | approve only if they match."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                                     }
                                     StepRow {
                                         number-text: "3";
                                         Text { text: "Arrange the screens on the Devices page if needed, then push the pointer through the shared edge. Push it back through the same edge to return."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                                     }
-                                    Text { text: "Typed IP addresses and pairing codes live behind Manual control in Settings > General — everyday connecting never needs them."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                    Text { text: "Typed IP addresses and pairing codes live behind Manual control in Settings > General | everyday connecting never needs them."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
                                 }
 
                                 // Page 3 — roles.
@@ -3130,8 +3130,8 @@ export component AppWindow inherits Window {
                                             Text {
                                                 horizontal-stretch: 1;
                                                 text: i == 0 ? "Each computer can drive the other. Push the pointer past the shared edge in either direction and control crosses. This is the everyday choice for two desk computers."
-                                                    : i == 1 ? "Only THIS computer drives the other. The other stays a screen you reach into — it can never take your pointer. Use this on the computer whose keyboard and mouse you sit at."
-                                                    : "Only the OTHER computer drives this one. This computer never hands control out — it simply receives the pointer at its edge. Use this on a spare or headless machine.";
+                                                    : i == 1 ? "Only THIS computer drives the other. The other stays a screen you reach into | it can never take your pointer. Use this on the computer whose keyboard and mouse you sit at."
+                                                    : "Only the OTHER computer drives this one. This computer never hands control out | it simply receives the pointer at its edge. Use this on a spare or headless machine.";
                                                 color: Theme.muted;
                                                 font-size: 14px;
                                                 wrap: word-wrap;
@@ -3144,7 +3144,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    Text { text: "Tip: read the sentence under the role dropdown on the Connect page — it always says what the current role allows."; color: Theme.accent-text; font-size: 14px; wrap: word-wrap; }
+                                    Text { text: "Tip: read the sentence under the role dropdown on the Connect page | it always says what the current role allows."; color: Theme.accent-text; font-size: 14px; wrap: word-wrap; }
                                 }
 
                                 // Page 4 — Single vs Mirror edge.
@@ -3152,7 +3152,7 @@ export component AppWindow inherits Window {
                                     spacing: 14px;
                                     alignment: start;
                                     Text { text: "Single edge or Mirror edge"; color: Theme.text; font-size: 28px; font-weight: 700; }
-                                    Text { text: "Single edge — only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 26px;
@@ -3163,7 +3163,7 @@ export component AppWindow inherits Window {
                                         }
                                         MonitorCard { width: 168px; height: 132px; name: "Right screen"; sub: "Linked computer"; number-text: "2"; edge-left: true; }
                                     }
-                                    Text { text: "Mirror (double) edge — BOTH horizontal edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Mirror (double) edge | BOTH horizontal edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 26px;
@@ -3182,7 +3182,7 @@ export component AppWindow inherits Window {
                                     spacing: 14px;
                                     alignment: start;
                                     Text { text: "Spatial mode: several computers in a grid"; color: Theme.text; font-size: 28px; font-weight: 700; }
-                                    Text { text: "Turn on Multi-node on the Devices page and place every computer where it really is — left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 × 2 grid; three in an L-shape works the same way."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Turn on Multi-node on the Devices page and place every computer where it really is | left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 × 2 grid; three in an L-shape works the same way."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 10px;
@@ -3193,11 +3193,11 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 10px;
-                                        MonitorCard { width: 160px; height: 124px; name: "Your computer"; sub: "This PC · bottom-left"; number-text: "3"; is-self: true; active: cursor-on-local; edge-top: true; edge-right: true; }
+                                        MonitorCard { width: 160px; height: 124px; name: "Your computer"; sub: "This PC | bottom-left"; number-text: "3"; is-self: true; active: cursor-on-local; edge-top: true; edge-right: true; }
                                         Rectangle { width: 36px; height: 124px; }
                                         MonitorCard { width: 160px; height: 124px; name: "Computer 4"; sub: "Bottom-right"; number-text: "4"; edge-left: true; edge-top: true; }
                                     }
-                                    Text { text: "From this computer: push UP to cross to computer 1, RIGHT to computer 4. The same works in reverse — every lit edge crosses both ways."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                    Text { text: "From this computer: push UP to cross to computer 1, RIGHT to computer 4. The same works in reverse | every lit edge crosses both ways."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
                                     SettingRow {
                                         label: "Horizontal edges (left / right)";
                                         ToggleSwitch { checked: true; enabled: false; }
@@ -3221,10 +3221,10 @@ export component AppWindow inherits Window {
                                     alignment: start;
                                     Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 28px; font-weight: 700; wrap: word-wrap; }
                                     Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General > Clipboard."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                    Text { text: "Lock & login screens: the “Control login, lock and startup screens” switch (Settings > General) lets a linked computer reach this one even at the login screen — off by default."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Lock & login screens: the “Control login, lock and startup screens” switch (Settings > General) lets a linked computer reach this one even at the login screen | off by default."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
-                                    Text { text: "That is everything. Press Start — the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                                    Text { text: "That is everything. Press Start | the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; }
@@ -3383,7 +3383,7 @@ export component AppWindow inherits Window {
                         ? "Compare the six digits with the other screen. Press Codes match only if both screens show the same code."
                         : dialog-kind == "incoming-pairing"
                             ? "The other computer started pairing. Allow only if you expected this, and only if the codes match on both screens."
-                            : "A paired computer is asking to take control of this one. Allow once for this link — Deny blocks this attempt.";
+                            : "A paired computer is asking to take control of this one. Allow once for this link | Deny blocks this attempt.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
@@ -3416,7 +3416,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         horizontal-alignment: center;
-                        text: dialog-peer-name + (dialog-peer-address == "" ? "" : "  ·  " + dialog-peer-address);
+                        text: dialog-peer-name + (dialog-peer-address == "" ? "" : "  |  " + dialog-peer-address);
                         color: Theme.muted;
                         font-size: 13px;
                         overflow: elide;
@@ -3498,7 +3498,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         height: 36px;
-                        text: "5 × 3 grid · right edge wraps to the left";
+                        text: "5 × 3 grid | right edge wraps to the left";
                         color: Theme.muted;
                         font-size: 13px;
                         vertical-alignment: center;
@@ -3516,7 +3516,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: grid-pick-fp == ""
                         ? "Pick a screen, then click an empty cell to place it there. Adjacent cells cross into each other."
-                        : "Placing “" + grid-pick-name + "” — click a cell to move it there, or click the screen again to cancel.";
+                        : "Placing “" + grid-pick-name + "” | click a cell to move it there, or click the screen again to cancel.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;

@@ -1,0 +1,333 @@
+#include "ui_connect.h"
+#include "ui_pairing.h"
+#include "ui_app.h"
+#include "ui_widgets.h"
+#include "theme_c.h"
+#include "backend_stub.h"
+#include <stdio.h>
+#include <string.h>
+
+/* Connect page (embedded in the app shell's page host).
+ * backend_stub seam: scan/connect/role below are mock-state flips.
+ * Real wiring: discover-lan / connect-discovered(i) / set-role(i) /
+ * disconnect() from the Slint app map 1:1 onto these callbacks. */
+
+typedef struct {
+    lv_obj_t *device_dd;
+    lv_obj_t *role_dd;
+    lv_obj_t *role_note_lbl;
+    lv_obj_t *scan_status_lbl;
+    lv_obj_t *session_lbl;
+    lv_obj_t *connect_btn;
+    lv_obj_t *connect_btn_lbl;
+    lv_obj_t *self_lbl;
+    lv_obj_t *self_dot;
+    lv_obj_t *list_box;          /* Connected Computers rows */
+    lv_obj_t *row_by_peer[8];    /* row object per nearby index, or NULL */
+    int peer_connected[8];
+    int pending_connect;         /* nearby index awaiting pairing answer */
+    int connect_seq;             /* next Ctrl+Shift number for new rows */
+} connect_state_t;
+
+static connect_state_t st;
+
+static const backend_peer_t *nearby_at(int idx, int *count)
+{
+    int n = 0;
+    const backend_peer_t *arr = backend_stub_nearby(&n);
+    if(count) *count = n;
+    if(idx < 0 || idx >= n) return NULL;
+    return &arr[idx];
+}
+
+static void set_connect_button(int is_disconnect)
+{
+    lv_label_set_text(st.connect_btn_lbl, is_disconnect ? "Disconnect" : "Connect");
+    th_apply_button(st.connect_btn, is_disconnect ? TH_BTN_SECONDARY : TH_BTN_PRIMARY);
+}
+
+static void refresh_session_label(const char *extra)
+{
+    int idx = (int)lv_dropdown_get_selected(st.device_dd);
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    char buf[192];
+    if(st.peer_connected[idx]) {
+        snprintf(buf, sizeof(buf), "Connected to %s | %s (mock link) %s",
+                 p ? p->name : "?", p ? p->address : "", extra ? extra : "");
+    } else {
+        snprintf(buf, sizeof(buf), "Not connected | selected: %s %s",
+                 p ? p->name : "?", extra ? extra : "");
+    }
+    lv_label_set_text(st.session_lbl, buf);
+}
+
+static void add_connected_row(int idx)
+{
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    if(!p || st.row_by_peer[idx]) return;
+    st.row_by_peer[idx] = ui_widgets_peer_row(st.list_box, st.connect_seq++,
+                                              p->name, p->address, 1);
+}
+
+static void remove_connected_row(int idx)
+{
+    if(idx >= 0 && idx < 8 && st.row_by_peer[idx]) {
+        lv_obj_del(st.row_by_peer[idx]);
+        st.row_by_peer[idx] = NULL;
+    }
+}
+
+/* --- events ------------------------------------------------------------ */
+
+static void scan_clicked(lv_event_t *e)
+{
+    (void)e;
+    int n = 0;
+    backend_stub_nearby(&n);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "-> %s", backend_stub_scan_text(n));
+    lv_label_set_text(st.scan_status_lbl, buf);
+    ui_app_set_status("Scan complete (mock): nearby computers refreshed");
+}
+
+static void device_changed(lv_event_t *e)
+{
+    (void)e;
+    int idx = (int)lv_dropdown_get_selected(st.device_dd);
+    set_connect_button(st.peer_connected[idx] ? 1 : 0);
+    refresh_session_label("");
+    /* Self dot goes grey while we drive the selected peer. */
+    lv_obj_set_style_bg_color(st.self_dot, th_color(st.peer_connected[idx] ? TH_HEX_DOT_IDLE : TH_HEX_GREEN), 0);
+}
+
+static void role_changed(lv_event_t *e)
+{
+    (void)e;
+    int idx = (int)lv_dropdown_get_selected(st.role_dd);
+    lv_label_set_text(st.role_note_lbl, backend_stub_role_explainer(idx));
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Role: %s (mock, daemon would apply it now)", backend_stub_role_text(idx));
+    ui_app_set_status(buf);
+}
+
+static void connect_clicked(lv_event_t *e)
+{
+    (void)e;
+    int idx = (int)lv_dropdown_get_selected(st.device_dd);
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    if(!p) return;
+
+    if(st.peer_connected[idx]) {
+        /* Disconnect (mock): drop the row, restore button/session. */
+        st.peer_connected[idx] = 0;
+        remove_connected_row(idx);
+        set_connect_button(0);
+        lv_obj_set_style_bg_color(st.self_dot, th_color(TH_HEX_GREEN), 0);
+        refresh_session_label("(disconnected)");
+        ui_app_set_status("Disconnected from mock peer");
+        return;
+    }
+    /* Connect goes through the pairing ceremony first, like the real app. */
+    st.pending_connect = idx;
+    ui_pairing_show(p->name, p->address, 0);
+}
+
+static void demo_pairing_clicked(lv_event_t *e)
+{
+    (void)e;
+    int idx = (int)lv_dropdown_get_selected(st.device_dd);
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    st.pending_connect = idx;
+    ui_pairing_show(p ? p->name : "Studio-PC", p ? p->address : "", 1);
+}
+
+/* --- pairing outcomes (from ui_pairing) -------------------------------- */
+
+void ui_connect_on_pairing_allowed(void)
+{
+    int idx = st.pending_connect;
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    if(!p) return;
+    st.peer_connected[idx] = 1;
+    add_connected_row(idx);
+    set_connect_button(1);
+    lv_obj_set_style_bg_color(st.self_dot, th_color(TH_HEX_DOT_IDLE), 0);
+    refresh_session_label("");
+}
+
+void ui_connect_on_pairing_denied(void)
+{
+    int idx = st.pending_connect;
+    const backend_peer_t *p = nearby_at(idx, NULL);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Pairing denied | %s did not approve (mock)", p ? p->name : "?");
+    lv_label_set_text(st.session_lbl, buf);
+}
+
+void ui_connect_set_self_name(const char *name)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "This computer | %s | %s", name, backend_stub_self_address());
+    lv_label_set_text(st.self_lbl, buf);
+}
+
+/* --- build ------------------------------------------------------------- */
+
+lv_obj_t *ui_connect_create(lv_obj_t *parent)
+{
+    memset(&st, 0, sizeof(st));
+    st.pending_connect = -1;
+    st.connect_seq = 2; /* "1." is This computer; book order follows */
+
+    lv_obj_t *page = lv_obj_create(parent);
+    lv_obj_set_style_bg_opa(page, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(page, 0, 0);
+    lv_obj_set_size(page, lv_pct(100), lv_pct(100));
+    lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_row(page, 10, 0);
+    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
+
+    /* ---- Nearby devices card ---------------------------------------- */
+    lv_obj_t *card = th_card(page);
+    lv_obj_set_width(card, lv_pct(100));
+    /* Explicit height: LVGL flex auto-height under-measures cards whose
+     * children wrap (labels at pct width), which clipped the dropdowns.
+     * Children also get explicit heights for the same reason (the header
+     * row otherwise measures ~90px tall and pushes everything down). */
+    lv_obj_set_height(card, 322);
+
+    lv_obj_t *head = th_flat(card);
+    lv_obj_set_width(head, lv_pct(100));
+    lv_obj_set_height(head, 40);
+    th_label(head, "Nearby devices", &lv_font_montserrat_20, TH_HEX_TEXT);
+    th_spacer(head);
+    lv_obj_t *scan = th_button(head, "Scan", TH_BTN_SECONDARY, 104, 40);
+    lv_obj_add_event_cb(scan, scan_clicked, LV_EVENT_CLICKED, NULL);
+
+    st.scan_status_lbl = th_label(card, "-> 2 computers found | pick one, then Connect",
+                                  &lv_font_montserrat_14, TH_HEX_FAINT);
+    lv_obj_set_width(st.scan_status_lbl, lv_pct(100));
+    lv_obj_set_height(st.scan_status_lbl, 20);
+    lv_label_set_long_mode(st.scan_status_lbl, LV_LABEL_LONG_WRAP);
+
+    /* Device dropdown (mock nearby list) */
+    int n = 0;
+    const backend_peer_t *nearby = backend_stub_nearby(&n);
+    char opts[512];
+    size_t used = 0;
+    opts[0] = '\0';
+    for(int i = 0; i < n; i++) {
+        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s | %s",
+                         i ? "\n" : "", nearby[i].name, nearby[i].address);
+        if(w > 0) used += (size_t)w;
+        st.peer_connected[i] = nearby[i].connected;
+    }
+    st.device_dd = lv_dropdown_create(card);
+    lv_dropdown_set_options(st.device_dd, opts);
+    lv_dropdown_set_selected(st.device_dd, 0);
+    lv_obj_set_width(st.device_dd, lv_pct(100));
+    lv_obj_set_height(st.device_dd, 44);
+    th_apply_dropdown(st.device_dd);
+    lv_obj_add_event_cb(st.device_dd, device_changed, LV_EVENT_VALUE_CHANGED, NULL);
+
+    /* Role dropdown + Connect/Disconnect on one row */
+    lv_obj_t *row = th_flat(card);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_style_pad_column(row, 12, 0);
+
+    st.role_dd = lv_dropdown_create(row);
+    lv_dropdown_set_options(st.role_dd, "Both ways\nServer\nClient");
+    lv_dropdown_set_selected(st.role_dd, 0);
+    lv_obj_set_size(st.role_dd, 230, 44);
+    th_apply_dropdown(st.role_dd);
+    lv_obj_add_event_cb(st.role_dd, role_changed, LV_EVENT_VALUE_CHANGED, NULL);
+
+    th_spacer(row);
+    st.connect_btn = th_button(row, "Connect", TH_BTN_PRIMARY, 160, 44);
+    st.connect_btn_lbl = lv_obj_get_child(st.connect_btn, 0);
+    lv_obj_add_event_cb(st.connect_btn, connect_clicked, LV_EVENT_CLICKED, NULL);
+
+    st.role_note_lbl = th_label(card, backend_stub_role_explainer(0),
+                                &lv_font_montserrat_14, TH_HEX_FAINT);
+    lv_obj_set_width(st.role_note_lbl, lv_pct(100));
+    lv_obj_set_height(st.role_note_lbl, 40);
+    lv_label_set_long_mode(st.role_note_lbl, LV_LABEL_LONG_WRAP);
+
+    /* Demo entry to the incoming-pairing dialog (mock affordance). */
+    lv_obj_t *demo_row = th_flat(card);
+    lv_obj_set_width(demo_row, lv_pct(100));
+    lv_obj_set_height(demo_row, 38);
+    lv_obj_t *demo = th_button(demo_row, "Simulate incoming pairing request",
+                               TH_BTN_SECONDARY, 300, 38);
+    lv_obj_add_event_cb(demo, demo_pairing_clicked, LV_EVENT_CLICKED, NULL);
+    th_spacer(demo_row);
+
+    /* ---- This computer ---------------------------------------------- */
+    lv_obj_t *self_row = th_flat(page);
+    lv_obj_set_width(self_row, lv_pct(100));
+    lv_obj_set_height(self_row, 40);
+    lv_obj_set_style_pad_column(self_row, 8, 0);
+    lv_obj_set_style_align(self_row, LV_ALIGN_CENTER, 0);
+
+    st.self_dot = ui_widgets_dot(self_row, TH_HEX_GREEN, 12);
+    lv_obj_t *one = th_label(self_row, "1.", &lv_font_montserrat_18, TH_HEX_MUTED);
+    lv_obj_set_width(one, 30);
+    char selfbuf[160];
+    snprintf(selfbuf, sizeof(selfbuf), "This computer | %s | %s",
+             backend_stub_self_name(), backend_stub_self_address());
+    st.self_lbl = th_label(self_row, selfbuf, &lv_font_montserrat_16, TH_HEX_TEXT_2);
+
+    /* ---- Connected Computers ---------------------------------------- */
+    lv_obj_t *head_box = lv_obj_create(page);
+    th_apply_flat(head_box);
+    lv_obj_set_width(head_box, lv_pct(100));
+    lv_obj_set_height(head_box, 42);
+    lv_obj_set_flex_flow(head_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(head_box, 6, 0);
+    lv_obj_clear_flag(head_box, LV_OBJ_FLAG_SCROLLABLE);
+    th_label(head_box, "Connected Computers", &lv_font_montserrat_20, TH_HEX_TEXT);
+    lv_obj_t *uline = lv_obj_create(head_box);
+    th_apply_flat(uline);
+    lv_obj_set_style_bg_color(uline, th_color(TH_HEX_GREEN), 0);
+    lv_obj_set_style_bg_opa(uline, LV_OPA_COVER, 0);
+    lv_obj_set_size(uline, 190, 2);
+    lv_obj_clear_flag(uline, LV_OBJ_FLAG_SCROLLABLE);
+
+    st.list_box = lv_obj_create(page);
+    th_apply_flat(st.list_box);
+    lv_obj_set_flex_flow(st.list_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(st.list_box, lv_pct(100));
+    lv_obj_set_height(st.list_box, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_row(st.list_box, 2, 0);
+    lv_obj_clear_flag(st.list_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Seed rows for peers linked at startup (Office-PC in the mock). */
+    int cn = 0;
+    const backend_peer_t *conn = backend_stub_connected(&cn);
+    for(int i = 0; i < cn; i++) {
+        for(int j = 0; j < n; j++) {
+            if(strcmp(conn[i].name, nearby[j].name) == 0) {
+                st.row_by_peer[j] = ui_widgets_peer_row(st.list_box, st.connect_seq++,
+                                                        conn[i].name, conn[i].address, 0);
+            }
+        }
+    }
+    if(cn == 0) {
+        /* Keep the list from collapsing while empty, as in the real app. */
+        th_label(st.list_box, "No computers connected yet", &lv_font_montserrat_14, TH_HEX_FAINT);
+    }
+
+    /* Session line + this computer's (mock) pairing code */
+    st.session_lbl = th_label(page, "Not connected | selected: Studio-PC",
+                              &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    lv_obj_set_width(st.session_lbl, lv_pct(100));
+    lv_label_set_long_mode(st.session_lbl, LV_LABEL_LONG_WRAP);
+
+    /* The six-digit code itself lives in the pairing dialog (and behind
+     * Manual control in the real app), matching the Slint app's default
+     * Connect page, which does not show a standing code line. */
+
+    return page;
+}

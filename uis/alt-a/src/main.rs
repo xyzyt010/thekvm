@@ -105,7 +105,7 @@ fn apply_models(ui: &AppWindow, state: &State) {
     let labels: Vec<SharedString> = state
         .devices
         .iter()
-        .map(|d| s(format!("{} — {}", d.name, d.address)))
+        .map(|d| s(format!("{} | {}", d.name, d.address)))
         .collect();
     ui.set_nearby_devices(ModelRc::new(VecModel::from(nearby)));
     ui.set_device_labels(ModelRc::new(VecModel::from(labels)));
@@ -117,7 +117,7 @@ fn apply_models(ui: &AppWindow, state: &State) {
         .iter()
         .map(|p| {
             format!(
-                "{} · {} · {}…",
+                "{} | {} | {}…",
                 p.name,
                 p.address,
                 p.fingerprint.chars().take(16).collect::<String>()
@@ -217,7 +217,7 @@ fn mark_connected(ui: &AppWindow, state: &mut State, name: &str, address: &str, 
     ui.set_connected(true);
     ui.set_cursor_on_local(false);
     ui.set_session_text(s(format!(
-        "Connected — {} · {}",
+        "Connected | {} | {}",
         name,
         role_display(ui.get_mode_index())
     )));
@@ -273,9 +273,9 @@ fn remove_trusted(ui: &AppWindow, state: &mut State, fp: &str) {
 fn mock_logs(level: i32) -> String {
     const LINES: [(&str, &str); 11] = [
         ("INFO", "thekvm-ui-alt-a started (Variant A, screens prototype)"),
-        ("INFO", "config loaded · discovery listing ready (mock)"),
-        ("DEBUG", "mock scan complete · nearby devices listed"),
-        ("INFO", "peer book loaded · trusted computers listed"),
+        ("INFO", "config loaded | discovery listing ready (mock)"),
+        ("DEBUG", "mock scan complete | nearby devices listed"),
+        ("INFO", "peer book loaded | trusted computers listed"),
         ("WARN", "manual control available on the Connect page"),
         ("INFO", "link epoch minted (mock)"),
         ("ERROR", "simulated: peer timed out during (mock) handshake"),
@@ -532,7 +532,7 @@ fn main() {
             let mut guard = state.lock().unwrap();
             let index = ui.get_selected_device().max(0) as usize;
             let Some(device) = guard.devices.get(index).cloned() else {
-                set_notice(&ui, "No device selected — press Scan first");
+                set_notice(&ui, "No device selected | press Scan first");
                 return;
             };
             open_dialog(&ui, &mut guard, "outgoing", &device.name, &device.address, &device.fingerprint);
@@ -570,7 +570,7 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_role_picked(move |index: i32| {
             let Some(ui) = weak.upgrade() else { return };
-            set_notice(&ui, &format!("Role: {} (applies to new links — mock)", role_display(index)));
+            set_notice(&ui, &format!("Role: {} (applies to new links | mock)", role_display(index)));
         });
     }
     {

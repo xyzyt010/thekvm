@@ -1,0 +1,227 @@
+#include "ui_guide.h"
+#include "ui_app.h"
+#include "ui_widgets.h"
+#include "theme_c.h"
+#include "backend_stub.h"
+#include <stdio.h>
+
+/* Guide / onboarding: radar page + 5 explainer pages (the Slint guide's
+ * six pages, condensed to one body label per page). Screens-only mock:
+ * the radar is drawn with plain LVGL shapes (concentric rings, crosshair,
+ * blips, a static sweep arm) - no animation loop needed for a mock, and
+ * the real daemon sweep can rotate the arm later. */
+
+#define GUIDE_PAGES 6
+
+static const char *guide_titles[GUIDE_PAGES] = {
+    "Welcome to TheKVM",
+    "Connect in 30 seconds",
+    "Both ways, Server or Client",
+    "Single edge or Double edge",
+    "Spatial mode: several computers in a grid",
+    "Clipboard, lock screens & everyday tips",
+};
+
+static const char *guide_bodies[GUIDE_PAGES] = {
+    /* 0 welcome (radar above) */
+    "One keyboard and mouse for every computer. This computer is scanning your network right now (radar above).\n\n"
+    "1. Install TheKVM on the other computer (Windows setup.exe, Linux curl installer, or the Android APK).\n"
+    "2. Open TheKVM on both computers. The other computer appears on the radar and under Nearby devices by itself.\n"
+    "3. Pick it and press Connect, then compare the six-digit code on BOTH screens | approve only if they match.",
+    /* 1 connect */
+    "1. Press Scan on the Connect page. Nearby computers appear in the device list.\n\n"
+    "2. Pick the computer and press Connect. On the other computer, press Allow when it asks | that approval is the pairing.\n\n"
+    "3. Arrange the screens on the Devices page if needed, then push the pointer through the shared edge. Push it back the same way to return.\n\n"
+    "Typed IP addresses and pairing codes live behind Manual control in Settings | everyday connecting never needs them.",
+    /* 2 roles */
+    "The role dropdown (top of the Connect page) decides who may drive whom. Each computer sets its own role:\n\n"
+    "Both ways | each computer can drive the other. Push past the shared edge in either direction and control crosses. The everyday choice for two desk computers.\n\n"
+    "Server | only THIS computer drives the other. The other stays a screen you reach into; it can never take your pointer.\n\n"
+    "Client | only the OTHER computer drives this one. This computer never hands control out; use it on a spare or headless machine.",
+    /* 3 edges */
+    "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk.\n\n"
+    "Double edge (Mirror) | BOTH edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side.\n\n"
+    "On the Devices page, the lit green/teal bars on each screen show exactly which edges cross.",
+    /* 4 spatial */
+    "Turn on Multi-node grid (Devices page) and place every computer where it really is | left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 x 2 grid; three in an L-shape works the same way.\n\n"
+    "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4... jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1).\n\n"
+    "An Android phone can also drive a computer: connect it like any other device and use its trackpad.",
+    /* 5 tips */
+    "Clipboard | text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings.\n\n"
+    "Lock & login screens | the \"Control login, lock and startup screens\" switch in Settings lets a linked computer reach this one even at the login screen. Off by default.\n\n"
+    "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > Advanced > Logs.\n\n"
+    "That is everything. Press Start | the screens are already connected the moment both apps are open.",
+};
+
+static lv_obj_t *title_lbl;
+static lv_obj_t *body_lbl;
+static lv_obj_t *indicator_lbl;
+static lv_obj_t *radar_box;
+static lv_obj_t *next_btn;
+static lv_obj_t *next_btn_lbl;
+static int page_index;
+
+static void ring(lv_obj_t *parent, int32_t size, uint32_t border_hex, int32_t border_opa)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    th_apply_flat(o);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(o, th_color(border_hex), 0);
+    lv_obj_set_style_border_opa(o, (lv_opa_t)border_opa, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_radius(o, size / 2, 0);
+    lv_obj_set_size(o, size, size);
+    lv_obj_align(o, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void crosshair(lv_obj_t *parent, int horizontal)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    th_apply_flat(o);
+    lv_obj_set_style_bg_color(o, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_bg_opa(o, 140, 0);
+    if(horizontal) lv_obj_set_size(o, 760, 1);
+    else           lv_obj_set_size(o, 1, 190);
+    lv_obj_align(o, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void build_radar(lv_obj_t *parent)
+{
+    /* Plain (non-flex) canvas: rings/blips are absolutely aligned to the
+     * centre; a flex container would override those alignments. */
+    radar_box = lv_obj_create(parent);
+    th_apply_card(radar_box);
+    lv_obj_set_width(radar_box, lv_pct(100));
+    lv_obj_set_height(radar_box, 150);
+    lv_obj_set_style_pad_all(radar_box, 0, 0);
+    lv_obj_clear_flag(radar_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    crosshair(radar_box, 1);
+    crosshair(radar_box, 0);
+
+    ring(radar_box, 146, TH_HEX_GREEN, 90);
+    ring(radar_box, 102, TH_HEX_GREEN, 120);
+    ring(radar_box, 60, TH_HEX_GREEN, 160);
+
+    /* Static sweep arm (35 degrees off horizontal), drawn as a thin
+     * rotated rectangle through the centre. Rotation unit in LVGL 9
+     * style properties is 1/10 degree, pivot centred. */
+    lv_obj_t *arm = lv_obj_create(radar_box);
+    th_apply_flat(arm);
+    lv_obj_set_style_bg_color(arm, th_color(TH_HEX_GREEN), 0);
+    lv_obj_set_style_bg_opa(arm, LV_OPA_COVER, 0);
+    lv_obj_set_size(arm, 138, 2);
+    lv_obj_align(arm, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_transform_rotation(arm, 350, 0);
+    lv_obj_clear_flag(arm, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Center dot + labels */
+    lv_obj_t *dot = ui_widgets_dot(radar_box, TH_HEX_GREEN, 12);
+    lv_obj_align(dot, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_t *self = th_label(radar_box, backend_stub_self_name(), &lv_font_montserrat_14, TH_HEX_TEXT_2);
+    lv_obj_align(self, LV_ALIGN_CENTER, 0, 22);
+
+    /* Blips for the mock nearby computers */
+    lv_obj_t *b1 = ui_widgets_dot(radar_box, TH_HEX_GREEN, 10);
+    lv_obj_align(b1, LV_ALIGN_CENTER, 104, -36);
+    lv_obj_t *l1 = th_label(radar_box, "Studio-PC", &lv_font_montserrat_14, TH_HEX_GREEN);
+    lv_obj_align(l1, LV_ALIGN_CENTER, 104, -56);
+
+    lv_obj_t *b2 = ui_widgets_dot(radar_box, TH_HEX_BLUE, 10);
+    lv_obj_align(b2, LV_ALIGN_CENTER, -86, 32);
+    lv_obj_t *l2 = th_label(radar_box, "Living-room-PC", &lv_font_montserrat_14, TH_HEX_BLUE);
+    lv_obj_align(l2, LV_ALIGN_CENTER, -86, 52);
+}
+
+static void show_guide_page(int idx)
+{
+    if(idx < 0) idx = 0;
+    if(idx >= GUIDE_PAGES) idx = GUIDE_PAGES - 1;
+    page_index = idx;
+    lv_label_set_text(title_lbl, guide_titles[idx]);
+    lv_label_set_text(body_lbl, guide_bodies[idx]);
+    char ind[32];
+    snprintf(ind, sizeof(ind), "%d / %d", idx + 1, GUIDE_PAGES);
+    lv_label_set_text(indicator_lbl, ind);
+    lv_label_set_text(next_btn_lbl, idx == GUIDE_PAGES - 1 ? "Start using TheKVM" : "Next");
+    if(idx == 0) lv_obj_clear_flag(radar_box, LV_OBJ_FLAG_HIDDEN);
+    else         lv_obj_add_flag(radar_box, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void back_clicked(lv_event_t *e)
+{
+    (void)e;
+    if(page_index > 0) show_guide_page(page_index - 1);
+    else ui_app_set_status("Guide: already on the first page");
+}
+
+static void skip_clicked(lv_event_t *e)
+{
+    (void)e;
+    ui_app_show_page(UI_PAGE_CONNECT);
+    ui_app_set_status("Guide skipped (mock) | back on Connect");
+}
+
+static void next_clicked(lv_event_t *e)
+{
+    (void)e;
+    if(page_index >= GUIDE_PAGES - 1) {
+        ui_app_show_page(UI_PAGE_CONNECT);
+        ui_app_set_status("Guide finished (mock) | back on Connect");
+    } else {
+        show_guide_page(page_index + 1);
+    }
+}
+
+lv_obj_t *ui_guide_create(lv_obj_t *parent)
+{
+    lv_obj_t *page = lv_obj_create(parent);
+    lv_obj_set_style_bg_opa(page, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(page, 0, 0);
+    lv_obj_set_size(page, lv_pct(100), lv_pct(100));
+    lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_row(page, 10, 0);
+    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
+
+    lv_obj_t *head = th_flat(page);
+    lv_obj_set_width(head, lv_pct(100));
+    lv_obj_set_style_pad_column(head, 12, 0);
+    th_label(head, "Guide", &lv_font_montserrat_24, TH_HEX_TEXT);
+    th_spacer(head);
+    indicator_lbl = th_label(head, "1 / 6", &lv_font_montserrat_16, TH_HEX_MUTED);
+
+    build_radar(page);
+
+    title_lbl = th_label(page, guide_titles[0], &lv_font_montserrat_24, TH_HEX_TEXT);
+    lv_obj_set_width(title_lbl, lv_pct(100));
+
+    body_lbl = th_label(page, guide_bodies[0], &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    lv_obj_set_width(body_lbl, lv_pct(100));
+    lv_label_set_long_mode(body_lbl, LV_LABEL_LONG_WRAP);
+
+    /* Nav row pinned after content (page scrolls if needed). Thin spacer:
+     * the stock 8px-minimum spacer pushed the nav below the fold. */
+    lv_obj_t *nav_spacer = lv_obj_create(page);
+    th_apply_flat(nav_spacer);
+    lv_obj_set_width(nav_spacer, lv_pct(100));
+    lv_obj_set_height(nav_spacer, 2);
+    lv_obj_set_flex_grow(nav_spacer, 1);
+    lv_obj_clear_flag(nav_spacer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *nav = th_flat(page);
+    lv_obj_set_width(nav, lv_pct(100));
+    lv_obj_set_style_pad_column(nav, 12, 0);
+    lv_obj_t *back = th_button(nav, "Back", TH_BTN_SECONDARY, 104, 44);
+    lv_obj_add_event_cb(back, back_clicked, LV_EVENT_CLICKED, NULL);
+    th_spacer(nav);
+    lv_obj_t *skip = th_button(nav, "Skip tour", TH_BTN_SECONDARY, 120, 44);
+    lv_obj_add_event_cb(skip, skip_clicked, LV_EVENT_CLICKED, NULL);
+    next_btn = th_button(nav, "Next", TH_BTN_PRIMARY, 150, 44);
+    next_btn_lbl = lv_obj_get_child(next_btn, 0);
+    lv_obj_add_event_cb(next_btn, next_clicked, LV_EVENT_CLICKED, NULL);
+
+    page_index = 0;
+    return page;
+}

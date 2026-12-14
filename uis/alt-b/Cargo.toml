@@ -1,0 +1,42 @@
+[package]
+name = "kvm-ui-alt-b"
+version = "0.9.99"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "TheKVM desktop UI variant B (command deck) — screens-only Slint prototype"
+homepage = "https://github.com/xyzyt010/thekvm"
+
+[[bin]]
+name = "kvm-ui-alt-b"
+path = "src/main.rs"
+
+# Standalone crate on purpose: this empty [workspace] table makes the
+# crate its own workspace root, so it is NOT a member of the repo-root
+# workspace and `cargo build` here never touches the other crates'
+# lockfile or target directory.
+[workspace]
+
+[dependencies]
+# Path deps only for the two shared crates a real wiring would use first
+# (link port / role vocabulary). The Slint mock state does not need them
+# at runtime yet; main.rs references them so the wiring seam is real.
+kvm-core = { path = "../../kvm-core" }
+kvm-protocol = { path = "../../kvm-protocol" }
+# Same Slint feature set as kvm-ui/Cargo.toml minus system-tray:
+# software renderer only, no GL/Mesa pull-in.
+slint = { version = "1.8", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+
+[build-dependencies]
+slint-build = "1.8"
+
+# Windows version resource (product identity + per-monitor DPI manifest),
+# same approach as kvm-ui/build.rs. Optional at runtime: a failed winres
+# compile only prints a warning (see build.rs).
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winres = "0.1"
