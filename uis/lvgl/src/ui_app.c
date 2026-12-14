@@ -5,7 +5,6 @@
 #include "ui_guide.h"
 #include "ui_pairing.h"
 #include "theme_c.h"
-#include "logo_image.h"
 
 /* App shell (DESIGN C): brand mark + top tab bar, page host, status bar.
  * Tab bar is the navigation everywhere - no side rail, no hamburger. */
@@ -53,22 +52,6 @@ void ui_app_set_status(const char *text)
     if(status_lbl && text) lv_label_set_text(status_lbl, text);
 }
 
-/* Brand mark: the exact canonical logo -- the Android APK launcher
- * icon raster (android-app mipmap-xxxhdpi/ic_launcher.png), embedded
- * as a generated LVGL image (src/logo_image.c, dist/gen-lvgl-logo.py).
- * No redrawn approximation: same pixels as every other icon. */
-static lv_obj_t *brand_mark(lv_obj_t *parent)
-{
-    lv_obj_t *img = lv_image_create(parent);
-    lv_image_set_src(img, &thekvm_logo);
-    lv_image_set_scale(img, 96); /* 96x96 raster -> 36x36 (256 = 100%) */
-    lv_obj_set_size(img, 36, 36);
-    lv_obj_set_style_radius(img, 7, 0);
-    lv_obj_set_style_clip_corner(img, true, 0);
-    lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
-    return img;
-}
-
 void ui_app_build(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -101,7 +84,6 @@ void ui_app_build(void)
     lv_obj_set_style_align(bar, LV_ALIGN_CENTER, 0);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    brand_mark(bar);
     th_label(bar, "TheKVM", &lv_font_montserrat_20, TH_HEX_TEXT);
 
     lv_obj_t *sp = lv_obj_create(bar);

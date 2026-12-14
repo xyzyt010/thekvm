@@ -15,10 +15,11 @@ later. Nothing outside this directory was modified.
   borders (`#e5e7eb`), generous whitespace (22px card padding, 20px page
   rhythm, content column capped at 980px).
 * **One green accent family** (`#22c55e` → `#16a34a` → `#15803d`, tints
-  `#f0fdf4` / `#bbf7d0`). The navy/blue of the canonical logo appears only
-  inside the logo mark itself, never as UI chrome. Semantic red/amber are
+  `#f0fdf4` / `#bbf7d0`). Screens carry no app icon at all (text
+  wordmark only); the canonical purple-arrow logo lives on the
+  window/taskbar/tray/installer surfaces. Semantic red/amber are
   reserved for danger/warning text and borders.
-* **Top app bar** with the canonical logo mark, product name, tabs
+* **Top app bar** with the product name, tabs
   (Connect · Devices · Settings · Guide) with a green underline for the
   active tab, a session pill, and a "First-run tour" button. No bottom or
   side navigation.
@@ -40,7 +41,7 @@ later. Nothing outside this directory was modified.
 | **Settings › Devices** | Settings › Devices (allowed connections) | Allowed-connections list: numbered rows with cursor dots, connected pill, `•••` overflow actions (Details / Rename / Copy address / Remove), expanded details (address, fingerprint, kind, trust), inline rename editor, inline remove confirmation, empty state. Scan + `+` open the discovery sheet (mini radar + tappable found devices). |
 | **Settings › Advanced** | Settings › General › Advanced | This computer's fingerprint, trusted-computers text, revoke-by-fingerprint, startup-address save, layout-file import, open-log-folder, version. |
 | **Guide** (tab) | Graphical guide (6 pages) | 1 Welcome + radar, 2 Connect in 30 seconds, 3 Both ways / Server / Client, 4 Single vs Mirror edge (MonitorCard diagrams), 5 Spatial mode (2 × 2 diagram + axis toggles), 6 Clipboard / lock screens / tips. Back / Skip tour / Next footer with page indicator. |
-| **First-run onboarding** (top-bar button) | First-run guide page 1 | Canonical logo hero card, animated radar (expanding rings via `Timer`, pulsing blips, center computer tile), the 3 install/connect steps, "Take the full tour" / "Get started". |
+| **First-run onboarding** (top-bar button) | First-run guide page 1 | Animated radar (expanding rings via `Timer`, pulsing blips, center computer tile), the 3 install/connect steps, "Take the full tour" / "Get started". |
 | **Pairing & link dialogs** (overlays) | Pairing ceremonies + approval popups | Outgoing pairing ("Does X show this code?" with six digit boxes), incoming pairing (Allow/Deny + auto-connect checkbox), incoming link request (Allow/Deny + checkbox). Clicking the dim scrim cancels. |
 
 ## Running
@@ -138,19 +139,11 @@ pairing / incoming-pairing / link dialogs at runtime.
 
 ## Assets
 
-* `assets/logo-mark.png` — the keyboard/mouse mark cropped from the
-  canonical `packaging/windows/assets/logo.png` (841×314), used at
-  aspect-matched sizes in the top bar (64×24) and the onboarding hero
-  card (320×119). Re-crop with:
-
-  ```sh
-  python -c "from PIL import Image; im=Image.open('../../packaging/windows/assets/logo.png').convert('RGB'); w,h=im.size; im.crop((int(w*0.165),int(h*0.295),int(w*0.835),int(h*0.545))).save('assets/logo-mark.png')"
-  ```
-
-* `assets/logo.png` — verbatim copy of the canonical lockup, kept as the
-  source asset for the crop above.
+* No in-app logo assets: screens are icon-free (text wordmarks only).
 * The exe icon is referenced in place from
-  `../../packaging/windows/assets/setup.ico` by `build.rs`.
+  `../../packaging/windows/assets/setup.ico` by `build.rs` — the
+  canonical purple-arrow artwork (regenerate all icons with
+  `python dist/gen-logo-icons.py` from the repo root).
 
 ## Layout
 
@@ -161,7 +154,7 @@ uis/alt-a/
   build.rs          slint-build + Windows winres (icon/DPI manifest)
   ui/app.slint      all screens + components (Theme, widgets, pages, dialogs)
   src/main.rs       mock backend: config seeding, State, callbacks
-  assets/           logo.png (canonical copy), logo-mark.png (crop used in UI)
+  assets/           (none — screens carry no app icon)
 ```
 
 ## Verification (this host, 2026-12-14)

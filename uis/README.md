@@ -40,17 +40,20 @@ compare six-digit code → allow), structured so the real daemon backend
 
 ## Shared rules (all variants)
 
-- **One canonical logo.** The Android APK launcher icon raster
-  (`android-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png`) is the
-  single source of truth for every icon in the project. A uses its
-  keyboard/mouse mark cropped from the canonical artwork
-  (`alt-a/assets/logo-mark.png`, `alt-a/assets/logo.png` is the verbatim
-  canonical copy and the exe icon comes from `packaging/windows/assets/setup.ico`,
-  itself regenerated from the APK raster). B embeds
-  `packaging/windows/assets/logo.png` on the Guide page. C embeds the
-  APK raster itself as a generated LVGL image (`lvgl/src/logo_image.c`,
-  regenerate with `python dist/gen-lvgl-logo.py`; byte-identical source
-  copy in `lvgl/assets/ic_launcher.png`).
+- **One canonical logo — the original.** The purple-arrow/teal-bar
+  vector (`android-app/app/src/main/res/drawable/ic_launcher_foreground.xml`,
+  restored from git history) is the single artwork for every icon in
+  the project; `python dist/gen-logo-icons.py` renders it to the master
+  `packaging/windows/assets/logo.png`, the exe/installer ICO, tray and
+  Linux icons, and the APK mipmap buckets. **Screens themselves carry
+  no app icon** in any variant (text wordmarks only) — the icon lives
+  on the window/taskbar, tray, installer, and desktop entries.
+- **Grids are computers only.** Android is a controller and never
+  occupies a grid cell in any variant. Computer tiles draw real
+  monitors (bezel/screen/stand) and move by drag (with smooth snap)
+  or double-click select + click-to-place.
+- **Both edges, always.** There is no Single/Double choice anywhere;
+  crossing is wraparound both-edges, explained only in the Guide.
 - **Vertical-bar separators.** User-facing `name | address` style
   everywhere (no horizontal-dash separators), matching production.
 - **Uniform control anatomy:** 36px controls, 15px labels, one accent

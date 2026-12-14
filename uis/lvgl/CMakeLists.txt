@@ -68,10 +68,12 @@ add_executable(thekvm-ui-lvgl
   src/ui_guide.c
   src/ui_pairing.c
   src/driver_offscreen.c
-  src/logo_image.c
 )
 target_include_directories(thekvm-ui-lvgl PRIVATE src)
 target_link_libraries(thekvm-ui-lvgl PRIVATE lvgl)
+if(WIN32)
+  target_sources(thekvm-ui-lvgl PRIVATE src/thekvm-lvgl.rc)
+endif()
 
 if(THEKVM_UI_HAVE_SDL2)
   target_sources(thekvm-ui-lvgl PRIVATE src/driver_sdl.c)

@@ -1404,297 +1404,6 @@ component ArrangementMesh inherits Rectangle {
 
 // Schematic crossing diagram for one discipline: green bars are exit
 // edges on this computer, teal bars are entry edges on the linked one.
-component EdgeModeDiagram inherits Rectangle {
-    in property <int> mode: 0;
-    in property <int> our-mode: 0;
-    in property <int> peer-mode: 0;
-    width: 142px;
-    height: 66px;
-    background: transparent;
-
-    // ---- What each COMPUTER allows ------------------------------
-    property <bool> we-may-drive: root.our-mode == 0 || root.our-mode == 1;
-    property <bool> we-may-be-driven: root.our-mode == 0 || root.our-mode == 2;
-    property <bool> peer-may-drive: root.peer-mode == 0 || root.peer-mode == 1;
-    property <bool> peer-may-be-driven: root.peer-mode == 0 || root.peer-mode == 2;
-    property <bool> forward-ok: root.we-may-drive && root.peer-may-be-driven;
-    property <bool> backward-ok: root.peer-may-drive && root.we-may-be-driven;
-    // The sharp head sits on the machine being DRIVEN (the client); the
-    // blunt side is the machine doing the driving (the server). "Both ways"
-    // puts a head on both ends of every arrow.
-    property <bool> head-at-peer: root.forward-ok;
-    property <bool> head-at-our: root.backward-ok;
-
-    // ---- Geometry ------------------------------------------------
-    // The tiles draw the CURRENT arrangement (the linked computer on the
-    // side the user arranged), not a baked-in mirrored scene: what must
-    // match reality is where the pinned entry edge is, so each discipline
-    // always visibly agrees with the arrangement shown above it.
-    in property <bool> peer-on-right: true;
-    property <length> mon-w: 36px;
-    property <length> our-x: root.peer-on-right ? 6px : 96px;
-    property <length> peer-x: root.peer-on-right ? 96px : 6px;
-    property <length> our-l: root.our-x;
-    property <length> our-r: root.our-x + root.mon-w;
-    property <length> peer-l: root.peer-x;
-    property <length> peer-r: root.peer-x + root.mon-w;
-
-    // ---- The two monitors ----------------------------------------
-    Rectangle { x: root.our-x; y: 6px; width: root.mon-w; height: 28px; background: #17171a; border-radius: 4px; border-width: 1px; border-color: #22c55e; }
-    Rectangle { x: root.our-x + 3px; y: 9px; width: root.mon-w - 6px; height: 22px; background: #0b1f14; border-radius: 2px; }
-    Rectangle { x: root.peer-x; y: 6px; width: root.mon-w; height: 28px; background: #17171a; border-radius: 4px; border-width: 1px; border-color: #57534e; }
-    Rectangle { x: root.peer-x + 3px; y: 9px; width: root.mon-w - 6px; height: 22px; background: #101010; border-radius: 2px; }
-
-    // ---- The connected edges, lit --------------------------------
-    // Exits on THIS computer: the facing edge always, the far edge too in
-    // every double discipline.
-    Rectangle { x: root.peer-on-right ? root.our-r - 1.5px : root.our-l - 1.5px; y: 12px; width: 3px; height: 16px; border-radius: 1.5px; background: #22c55e; }
-    if root.mode != 0 : Rectangle { x: root.peer-on-right ? root.our-l - 1.5px : root.our-r - 1.5px; y: 12px; width: 3px; height: 16px; border-radius: 1.5px; background: #22c55e; }
-    // Entries on the linked computer, exactly per discipline:
-    // Single: the facing edge. Mirror: both the facing and the far edge.
-    if root.mode == 0 || root.mode == 1 : Rectangle { x: root.peer-on-right ? root.peer-l - 1.5px : root.peer-r - 1.5px; y: 12px; width: 3px; height: 16px; border-radius: 1.5px; background: #5eead4; }
-    if root.mode == 1 : Rectangle { x: root.peer-on-right ? root.peer-r - 1.5px : root.peer-l - 1.5px; y: 12px; width: 3px; height: 16px; border-radius: 1.5px; background: #5eead4; }
-
-    // ---- The crossing arrows -------------------------------------
-    // Both arrows are dead straight and parallel.
-    //
-    // The SHORT one runs along the baseline of the screens and joins the two
-    // edges that face each other: this computer's right edge to the linked
-    // computer's left edge.
-    //
-    // The LONG one runs underneath both screens and joins this computer's
-    // LEFT edge to the linked computer's RIGHT edge - the full span of the
-    // pair, which is what makes it the longer of the two. Mirror's entry is
-    // the inverse of the exit, so that is the edge it lands on.
-    property <length> our-facing-x: root.peer-on-right ? root.our-r : root.our-l;
-    property <length> our-far-x: root.peer-on-right ? root.our-l : root.our-r;
-    property <length> peer-facing-x: root.peer-on-right ? root.peer-l : root.peer-r;
-    property <length> entry-x: root.peer-on-right ? root.peer-r : root.peer-l;
-    property <float> near-x1: root.our-facing-x / 1px;
-    property <float> near-x2: root.peer-facing-x / 1px;
-    property <float> far-x1: root.our-far-x / 1px;
-    property <float> far-x2: root.entry-x / 1px;
-    property <int> y-near: root.mode == 0 ? 20 : 14;
-    property <int> y-far: 26;
-    property <bool> near-right: root.near-x1 < root.near-x2;
-    property <bool> far-right: root.far-x1 < root.far-x2;
-
-    property <string> near-line: "M \{root.near-x1} \{root.y-near} L \{root.near-x2} \{root.y-near}";
-    // Head on THIS computer's end of the short arrow.
-    property <string> near-our-head: root.near-right
-        ? "M \{root.near-x1 + 5} \{root.y-near - 2.5} L \{root.near-x1} \{root.y-near} L \{root.near-x1 + 5} \{root.y-near + 2.5}"
-        : "M \{root.near-x1 - 5} \{root.y-near - 2.5} L \{root.near-x1} \{root.y-near} L \{root.near-x1 - 5} \{root.y-near + 2.5}";
-    // Head on the linked computer's end of the short arrow.
-    property <string> near-peer-head: root.near-right
-        ? "M \{root.near-x2 - 5} \{root.y-near - 2.5} L \{root.near-x2} \{root.y-near} L \{root.near-x2 - 5} \{root.y-near + 2.5}"
-        : "M \{root.near-x2 + 5} \{root.y-near - 2.5} L \{root.near-x2} \{root.y-near} L \{root.near-x2 + 5} \{root.y-near + 2.5}";
-
-    property <string> far-line: "M \{root.far-x1} \{root.y-far} L \{root.far-x2} \{root.y-far}";
-    // Head on THIS computer's left-edge end of the long arrow.
-    property <string> far-our-head: root.far-right
-        ? "M \{root.far-x1 + 5} \{root.y-far - 2.5} L \{root.far-x1} \{root.y-far} L \{root.far-x1 + 5} \{root.y-far + 2.5}"
-        : "M \{root.far-x1 - 5} \{root.y-far - 2.5} L \{root.far-x1} \{root.y-far} L \{root.far-x1 - 5} \{root.y-far + 2.5}";
-    // Head on the linked computer's end of the long arrow.
-    property <string> far-peer-head: root.far-right
-        ? "M \{root.far-x2 - 5} \{root.y-far - 2.5} L \{root.far-x2} \{root.y-far} L \{root.far-x2 - 5} \{root.y-far + 2.5}"
-        : "M \{root.far-x2 + 5} \{root.y-far - 2.5} L \{root.far-x2} \{root.y-far} L \{root.far-x2 + 5} \{root.y-far + 2.5}";
-
-    // The short arrow: the facing-edge crossing. Every discipline has one.
-    Path {
-        x: 0;
-        y: 0;
-        width: 142px;
-        height: 66px;
-        viewbox-width: 142;
-        viewbox-height: 66;
-        stroke: #22c55e;
-        stroke-width: 2px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: transparent;
-        commands: root.near-line
-            + (root.head-at-peer ? root.near-peer-head : "")
-            + (root.head-at-our ? root.near-our-head : "");
-    }
-    // The long arrow: the second crossing. Only a double discipline has
-    // one, and it is visibly the longer route of the two.
-    if root.mode != 0 : Path {
-        x: 0;
-        y: 0;
-        width: 142px;
-        height: 66px;
-        viewbox-width: 142;
-        viewbox-height: 66;
-        stroke: #5eead4;
-        stroke-width: 2px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: transparent;
-        commands: root.far-line
-            + (root.head-at-peer ? root.far-peer-head : "")
-            + (root.head-at-our ? root.far-our-head : "");
-    }
-}
-component EdgeModeTile inherits Rectangle {
-    in property <int> mode: 0;
-    in property <string> label: "";
-    in property <bool> selected: false;
-    in property <bool> applying: false;
-    in property <bool> enabled: true;
-    in property <int> tick: 0;
-    // Roles of this computer and the linked computer, plus the live
-    // arrangement: together they decide how many crossing arrows the
-    // illustration draws and where their heads sit.
-    in property <int> our-mode: 0;
-    in property <int> peer-mode: 0;
-    in property <bool> arranged-peer-on-right: true;
-    callback clicked();
-    // Swap which side the linked computer sits on (keeps Single mode,
-    // flips the arrangement) - edges adapt automatically.
-    callback flip();
-    // Slightly larger: the monitors inside are bigger, so the tile has to
-    // be too or the diagram would be squeezed.
-    width: 162px;
-    height: 124px;
-    border-radius: 10px;
-    // The tile in force wears a green highlight box - the same accent the
-    // live edges use - so the discipline actually applied to the link is
-    // unmistakable at a glance.
-    background: root.selected ? Theme.accent-bg : Theme.surface-2;
-    border-width: root.selected ? 2px : 1.5px;
-    border-color: root.selected ? #22c55e : (hit.has-hover && root.enabled ? Theme.faint : Theme.border);
-
-    opacity: root.enabled ? 1 : 0.4;
-
-    hit := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { if (root.enabled && !root.applying) { root.clicked(); } }
-    }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { if (root.enabled && !root.applying) { root.clicked(); } }
-    VerticalLayout {
-        padding: 7px;
-        spacing: 5px;
-        alignment: center;
-        EdgeModeDiagram {
-            mode: root.mode;
-            our-mode: root.our-mode;
-            peer-mode: root.peer-mode;
-            peer-on-right: root.arranged-peer-on-right;
-        }
-        // Single mode only: one more way to flip the arrangement (besides
-        // drag and the chevrons). Minimal glyph, centred in the tile.
-        if root.mode == 0 : Rectangle {
-            height: 16px;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 26px;
-                    height: 16px;
-                    border-radius: 8px;
-                    background: swap-hit.has-hover ? Theme.accent-panel : Theme.accent-bg;
-                    border-width: 1px;
-                    border-color: swap-hit.has-hover ? Theme.accent-border : Theme.accent-panel;
-                    swap-hit := TouchArea {
-                        mouse-cursor: pointer;
-                        accessible-role: button;
-                        accessible-label: "Flip sides: move the linked computer to the other side";
-                        accessible-action-default => { root.flip(); }
-                        clicked => { root.flip(); }
-                    }
-                    Path {
-                        x: 8px;
-                        y: 4px;
-                        width: 10px;
-                        height: 8px;
-                        viewbox-width: 10;
-                        viewbox-height: 8;
-                        stroke: swap-hit.has-hover ? #a7f3d0 : #86efac;
-                        stroke-width: 1.4px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                        fill: transparent;
-                        commands: "M 8.5 2 H 1.5 M 1.5 2 L 4 0.25 M 1.5 2 L 4 3.75 M 1.5 6 H 8.5 M 8.5 6 L 6 7.75 M 8.5 6 L 6 4.25";
-                    }
-                }
-            }
-        }
-        Text {
-            text: root.label;
-            color: root.selected ? Theme.accent-text : Theme.faint;
-            font-size: 15px;
-            font-weight: 700;
-            horizontal-alignment: center;
-        }
-    }
-
-    // Applying this discipline: the same donut as everywhere else.
-    if root.applying : Rectangle {
-        width: 100%;
-        height: 100%;
-        background: #0a0a0ad0;
-        border-radius: 10px;
-        SpinnerArc {
-            x: (root.width - 26px) / 2;
-            y: (root.height - 26px) / 2;
-            diameter: 26px;
-            tick: root.tick;
-        }
-    }
-}
-
-component EdgeModePicker inherits Rectangle {
-    in property <int> selected: 1;
-    in property <bool> applying: false;
-    in property <int> pending-index: -1;
-    in property <bool> enabled: false;
-    in property <int> tick: 0;
-    // Roles of this computer and the linked computer and the live
-    // arrangement, passed down to the illustrations so each crossing
-    // arrow set matches the pair.
-    in property <int> our-mode: 0;
-    in property <int> peer-mode: 0;
-    in property <bool> arranged-peer-on-right: true;
-    callback picked(int);
-    callback flip();
-    height: 124px;
-    background: transparent;
-    HorizontalLayout {
-        spacing: 6px;
-        alignment: center;
-        EdgeModeTile {
-            mode: 0;
-            label: "Single";
-            selected: root.selected == 0;
-            applying: root.applying && root.pending-index == 0;
-            enabled: root.enabled;
-            tick: root.tick;
-            our-mode: root.our-mode;
-            peer-mode: root.peer-mode;
-            arranged-peer-on-right: root.arranged-peer-on-right;
-            clicked => { root.picked(0); }
-            flip => { root.flip(); }
-        }
-        EdgeModeTile {
-            mode: 1;
-            label: "Mirror";
-            selected: root.selected == 1;
-            applying: root.applying && root.pending-index == 1;
-            enabled: root.enabled;
-            tick: root.tick;
-            our-mode: root.our-mode;
-            peer-mode: root.peer-mode;
-            arranged-peer-on-right: root.arranged-peer-on-right;
-            clicked => { root.picked(1); }
-        }
-
-    }
-}
-
-// One role option inside the dropdown popup: icon, the option name and a
-// one-line plain-English explanation of what it does. Every element is
-// vertically centred on the row; the row itself centres its children.
 component RoleRow inherits Rectangle {
     in property <string> label: "";
     in property <string> caption: "";
@@ -3973,13 +3682,6 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: root.edge-mode-index == 0 ? "Single" : "Mirror";
-                            color: #22c55e;
-                            font-size: 15px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     ArrangementMesh {
@@ -3992,7 +3694,8 @@ export component AppWindow inherits Window {
                         local-cursor-active: root.local-cursor-active;
                         peer-cursor-active: root.outbound-driving;
                         crossing-pulse: root.crossing-pulse;
-                        edge-mode: root.edge-mode-index;
+                        // Always both-edges (see Crossing edges above).
+                        edge-mode: 1;
                         our-mode: root.mode-index;
                         peer-mode: root.peer-mode;
                         to-left => { place-peer-left(); }
@@ -4021,38 +3724,17 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                             vertical-alignment: center;
                         }
-                        Text {
-                            text: root.edge-mode-index == 0 ? "Single" : "Mirror";
-                            color: #22c55e;
-                            font-size: 15px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    EdgeModePicker {
+                    // Switching is always both-edges (wraparound) — there
+                    // is no edge-mode choice anymore; the Guide page
+                    // explains how switching works.
+                    Text {
                         vertical-stretch: 0;
-                        selected: root.edge-mode-index;
-                        applying: root.edge-applying;
-                        pending-index: root.pending-edge-index;
-                        // Crossing discipline is global config: selectable
-                        // before the first pair too, not only while linked.
-                        enabled: true;
-                        tick: root.spinner-tick;
-                        our-mode: root.mode-index;
-                        peer-mode: root.peer-mode;
-                        arranged-peer-on-right: root.peer-on-right;
-                        picked(index) => {
-                            root.pending-edge-index = index;
-                            set-edge-mode(index);
-                        }
-                        flip => {
-                            if (root.peer-on-right) {
-                                place-peer-left();
-                            } else {
-                                place-peer-right();
-                            }
-                        }
+                        text: "Both horizontal edges cross to the linked computer | push past either edge and control wraps to the other screen. Push back the same way to return.";
+                        color: Theme.text-2;
+                        font-size: 15px;
+                        wrap: word-wrap;
                     }
 
                     // ---- Multi-node grid (opt-in; 2-device stays default) ----
@@ -5187,7 +4869,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         vertical-stretch: 0;
-                        text: "A one-minute graphical tour: Both ways / Server / Client, Single vs Double edge, and multiple computers.";
+                        text: "A one-minute graphical tour: Both ways / Server / Client, how switching works, and multiple computers.";
                         color: Theme.faint;
                         font-size: 13px;
                         wrap: word-wrap;
@@ -5458,19 +5140,8 @@ export component AppWindow inherits Window {
                         if root.guide-page + root.guide-offset == 3 : VerticalLayout {
                             spacing: 14px;
                             alignment: start;
-                            Text { text: "Single edge or Double edge"; color: Theme.text; font-size: 27px; font-weight: 800; }
-                            Text { text: "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
-                            HorizontalLayout {
-                                alignment: center;
-                                spacing: 26px;
-                                MonitorCard { title: "THIS PC"; name: "Left screen"; local: true; exit-right: true; }
-                                Rectangle {
-                                    width: 36px; height: 118px;
-                                    Path { x: 2px; y: 52px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
-                                }
-                                MonitorCard { title: "LINKED"; name: "Right screen"; enter-left: true; }
-                            }
-                            Text { text: "Double edge | BOTH edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "How switching works"; color: Theme.text; font-size: 27px; font-weight: 800; }
+                            Text { text: "Both edges cross | push the pointer past either horizontal edge of this computer and control crosses to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge, so the two screens behave like a desk that loops. It works the same whether the computers are side by side or not."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             HorizontalLayout {
                                 alignment: center;
                                 spacing: 26px;

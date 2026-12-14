@@ -3573,6 +3573,8 @@ async fn run_windows_service_controller(
     mode: Mode,
     screen_geometry: Option<ScreenGeometry>,
     reverse_scroll: bool,
+    layout: kvm_core::Layout,
+    double_style: kvm_core::DoubleEdgeStyle,
 ) -> Result<()> {
     // Suppression watchdog for this process (see TASK_HEARTBEAT_MS).
     spawn_suppression_watchdog();
@@ -3647,7 +3649,39 @@ async fn run_windows_service_controller(
                     note_peer_address(&data_dir(), &peer_fingerprint, &address);
                     let snapshot = state.snapshot();
                     send_state_sync(&mut send, snapshot.state).await?;
-                    capture.set_exclusive(true)?;
+                    // Edge-gated greeter driving (MWB parity at the lock
+                    // screen): capture starts NON-exclusive, so the
+                    // native greeter cursor moves freely on THIS desktop
+                    // and only an edge push (EdgeRouter handoff) parks/
+                    // hides it and streams to the peer. The old blanket
+                    // exclusive capture trapped the greeter cursor at the
+                    // centre from the moment of connect — the local
+                    // machine could only drive the peer, never its own
+                    // lock screen, until the link was torn down. Without
+                    // an arrangement (no router) the legacy exclusive
+                    // stream remains the only honest behaviour.
+                    let router = EdgeRouter::new(layout.clone()).ok().map(|mut router| {
+                        if let Some(geometry) = truthful_local_geometry(&layout)
+                            .or(screen_geometry)
+                        {
+                            router.adopt_local_screen_size(geometry.width, geometry.height);
+                        }
+                        // Double edge only (product rule): the wrap-around
+                        // desk discipline everywhere, greeter included.
+                        router.set_edge_mode(kvm_core::EdgeMode::Double);
+                        router.set_double_style(double_style);
+                        router.set_return_hold(Duration::from_millis(0));
+                        router.set_handoff_grace(Duration::from_millis(40));
+                        router
+                    });
+                    if router.is_some() {
+                        let _ = capture.set_exclusive(false);
+                    } else {
+                        tracing::warn!(
+                            "service controller has no screen arrangement; falling back to exclusive greeter capture"
+                        );
+                        capture.set_exclusive(true)?;
+                    }
                     let result = run_windows_service_capture_stream(
                         connection,
                         send,
@@ -3658,8 +3692,10 @@ async fn run_windows_service_controller(
                         peer_fingerprint,
                         capabilities.smooth_scroll,
                         capabilities.pinch_zoom,
+                        capabilities.screen_geometry,
                         reverse_scroll,
                         revoked_peers.clone(),
+                        router,
                     )
                     .await;
                     let _ = capture.set_exclusive(false);
@@ -3713,19 +3749,65 @@ async fn run_windows_service_capture_stream(
     peer_fingerprint: String,
     peer_smooth: bool,
     peer_pinch: bool,
+    peer_geometry: Option<ScreenGeometry>,
     reverse_scroll: bool,
     revoked_peers: tokio::sync::broadcast::Sender<String>,
+    mut router: Option<EdgeRouter>,
 ) -> Result<()> {
     SERVICE_CONTROLLER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let (remote_closed_tx, mut remote_closed_rx) = tokio::sync::oneshot::channel();
+    // Peer replies that change drive state: the receiver-hop
+    // HandoffRequest (Mint's visible cursor pushed back across its
+    // edge — authoritative for the RETURN, the sender-side router
+    // ReturnHome is the local mirror) and stream end. Everything else
+    // (clipboard is off on this controller link) is drained silently.
+    #[derive(Debug)]
+    enum PeerSignal {
+        HandoffRequest {
+            x: u32,
+            y: u32,
+            dx: i32,
+            dy: i32,
+            screen_geometry: Option<ScreenGeometry>,
+        },
+        Closed,
+    }
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel::<PeerSignal>();
     let response_drain = tokio::spawn(async move {
         let mut recv = recv;
-        while let Ok(Some(message)) = read_frame(&mut recv).await {
-            if matches!(message, WireMessage::Reject { .. }) {
-                break;
+        loop {
+            match read_frame(&mut recv).await {
+                Ok(Some(WireMessage::HandoffRequest {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    screen_geometry,
+                    ..
+                })) => {
+                    if peer_tx
+                        .send(PeerSignal::HandoffRequest {
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            screen_geometry,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(WireMessage::Reject { .. })) => {
+                    let _ = peer_tx.send(PeerSignal::Closed);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = peer_tx.send(PeerSignal::Closed);
+                    break;
+                }
             }
         }
-        let _ = remote_closed_tx.send(());
     });
 
     let mut sequence = 0u64;
@@ -3738,6 +3820,20 @@ async fn run_windows_service_capture_stream(
     // Legacy pinch-expansion hold for old peers (this stream has the
     // live capture state, so a physically held Ctrl is never stolen).
     let mut pinch_held = false;
+    // Edge-gated drive state (see run_windows_service_controller): with
+    // a router, capture starts LOCAL (native greeter cursor free) and
+    // only an EdgeRouter handoff parks it and streams here; without
+    // one the legacy always-exclusive stream drives from connect.
+    let mut drive_active = router.is_none();
+    let mut drive_target: Option<ScreenId> = None;
+    let mut seeded = false;
+    let mut truth: Option<(u32, u32)> = None;
+    let local_dims: Option<(u32, u32)> = router.as_ref().and_then(|r| {
+        r.layout()
+            .screen(r.local_screen())
+            .map(|s| (s.width, s.height))
+    });
+    let mut reclaim = NativeReclaim::default();
     let result: Result<()> = loop {
         tokio::select! {
             biased;
@@ -3745,10 +3841,202 @@ async fn run_windows_service_capture_stream(
                 Some(crate::windows_helper::ServiceCaptureEvent::Input(event)) => {
                     // Drive-task heartbeat (see TASK_HEARTBEAT_MS).
                     stamp_task_heartbeat();
+                    // ---- routing: local vs driving (EdgeRouter) ----
+                    let mut forward_events: Vec<InputEvent> = Vec::new();
+                    if let Some(router) = router.as_mut() {
+                        if !drive_active {
+                            // Native reclaim at the greeter: while the
+                            // peer drives THIS lock screen in, sustained
+                            // physical input under fresh echo growth ends
+                            // the inbound session softly (link survives;
+                            // the peer may re-drive on its next push).
+                            // The capture helpers stream EchoCount home
+                            // and the fold below keeps the platform
+                            // counter truthful for the predicate.
+                            let echo_now =
+                                kvm_platform::capture::inbound_while_driving_count();
+                            if reclaim.on_native_event(&event, echo_now, std::time::Instant::now())
+                                && drop_inbound_link(&peer_fingerprint)
+                            {
+                                tracing::info!(
+                                    peer = %peer_fingerprint,
+                                    "native input reclaim at lock screen (service controller); ended peer drive softly"
+                                );
+                            }
+                        }
+                        match router.route(event) {
+                            RoutedEvent::Local(local_event) => {
+                                if drive_active {
+                                    forward_events.push(local_event);
+                                }
+                                // Local: native input owns this desktop;
+                                // forward nothing, record nothing.
+                            }
+                            RoutedEvent::Forward { event: fwd, .. } => {
+                                if drive_active {
+                                    forward_events.push(fwd);
+                                }
+                            }
+                            RoutedEvent::Handoff {
+                                target,
+                                target_x,
+                                target_y,
+                                event: handoff_event,
+                                edge,
+                                ..
+                            } => {
+                                if drive_active || target == router.local_screen() {
+                                    // Unexpected mid-drive/second handoff:
+                                    // keep driving the current peer.
+                                } else {
+                                    let target_fp_ok = router
+                                        .screen(target)
+                                        .and_then(|s| s.peer_fingerprint.clone())
+                                        .is_some_and(|fp| {
+                                            fp.eq_ignore_ascii_case(&peer_fingerprint)
+                                        });
+                                    // Truth gate on helper-measured truth:
+                                    // the visible greeter cursor must
+                                    // actually sit at the exit border (the
+                                    // router integrates deltas; a stale
+                                    // seed must never open a drive from
+                                    // mid-screen). No truth yet = trust
+                                    // the router (its seed came from the
+                                    // same truth stream).
+                                    let truth_ok = truth.is_none_or(|(tx, ty)| {
+                                        let (w, h) = local_dims.unwrap_or((0, 0));
+                                        let slack = i64::from(kvm_core::EDGE_PUSH_PX) + 4;
+                                        match edge {
+                                            kvm_core::Edge::Right => {
+                                                i64::from(tx)
+                                                    >= i64::from(w.saturating_sub(1))
+                                                        .saturating_sub(slack)
+                                            }
+                                            kvm_core::Edge::Left => i64::from(tx) <= slack,
+                                            kvm_core::Edge::Bottom => {
+                                                i64::from(ty)
+                                                    >= i64::from(h.saturating_sub(1))
+                                                        .saturating_sub(slack)
+                                            }
+                                            kvm_core::Edge::Top => i64::from(ty) <= slack,
+                                        }
+                                    });
+                                    if !target_fp_ok || !truth_ok {
+                                        tracing::info!(
+                                            ?target,
+                                            ?edge,
+                                            target_fp_ok,
+                                            truth_ok,
+                                            "service controller crossing refused; staying local at greeter"
+                                        );
+                                        let _ = router.restore_local(target);
+                                        park_inside(router, edge);
+                                    } else {
+                                        match capture.set_exclusive(true) {
+                                            Ok(()) => {
+                                                let handed = handoff_wire_target(
+                                                    router,
+                                                    target,
+                                                    target_x,
+                                                    target_y,
+                                                    peer_geometry,
+                                                );
+                                                let begin: Result<()> = match handed {
+                                                    Ok((target_name, hx, hy, wire)) => {
+                                                        match write_frame(
+                                                            &mut send,
+                                                            &WireMessage::PointerHandoff {
+                                                                screen_id: target.0,
+                                                                target_name,
+                                                                x: hx,
+                                                                y: hy,
+                                                                screen_geometry: wire,
+                                                            },
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(()) => send_state_sync(
+                                                                &mut send,
+                                                                state.snapshot().state,
+                                                            )
+                                                            .await,
+                                                            Err(error) => Err(error.into()),
+                                                        }
+                                                    }
+                                                    Err(error) => Err(error),
+                                                };
+                                                match begin {
+                                                    Ok(()) => {
+                                                        tracing::info!(
+                                                            ?target,
+                                                            ?edge,
+                                                            target_x,
+                                                            target_y,
+                                                            "service controller edge crossing at greeter; driving peer"
+                                                        );
+                                                        drive_active = true;
+                                                        drive_target = Some(target);
+                                                        forward_events.push(handoff_event);
+                                                    }
+                                                    Err(error) => {
+                                                        tracing::warn!(
+                                                            %error,
+                                                            "service controller handoff send failed; staying local"
+                                                        );
+                                                        let _ = capture.set_exclusive(false);
+                                                        let _ = router.restore_local(target);
+                                                        park_inside(router, edge);
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    %error,
+                                                    "service controller exclusive capture failed; staying local"
+                                                );
+                                                let _ = router.restore_local(target);
+                                                park_inside(router, edge);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            RoutedEvent::ReturnHome { from, edge, .. } => {
+                                if drive_active {
+                                    tracing::info!(
+                                        ?from,
+                                        ?edge,
+                                        "service controller edge return at greeter; control is local"
+                                    );
+                                    // Release BEFORE the warp (same-stream
+                                    // order in the helper: suppression off,
+                                    // then the landing warp sticks).
+                                    let _ = capture.set_exclusive(false);
+                                    let (lx, ly) = router.cursor_position();
+                                    capture.warp_cursor(lx, ly);
+                                    let _ = write_frame_bounded(
+                                        &mut send,
+                                        &WireMessage::ReleaseAll,
+                                        Duration::from_millis(300),
+                                    )
+                                    .await;
+                                    drive_active = false;
+                                    drive_target = None;
+                                    *state = CapturedState::default();
+                                    pinch_held = false;
+                                }
+                            }
+                        }
+                    } else {
+                        forward_events.push(event);
+                    }
+                    // ---- send pipeline (unchanged tiers) ----
+                    let mut send_failed: Option<anyhow::Error> = None;
+                    'forward: for fwd in forward_events {
                     let physical_ctrl = state.keys.contains(&HID_LEFT_CTRL);
                     let keys_held = !state.keys.is_empty();
-                    let mut send_failed: Option<anyhow::Error> = None;
-                    let event = apply_reverse_scroll(event, reverse_scroll);
+                    let mut event_send_failed: Option<anyhow::Error> = None;
+                    let event = apply_reverse_scroll(fwd, reverse_scroll);
                     for out in pinch_for_send(event, peer_pinch, physical_ctrl, &mut pinch_held) {
                         state.record(out);
                         let Some(outgoing) =
@@ -3845,12 +4133,45 @@ async fn run_windows_service_capture_stream(
                             }
                         };
                         if let Err(error) = send_result {
-                            send_failed = Some(error);
+                            event_send_failed = Some(error);
                             break;
                         }
                     }
+                    if let Some(error) = event_send_failed {
+                        send_failed = Some(error);
+                        break 'forward;
+                    }
+                    }
                     if let Some(error) = send_failed {
                         break Err(error);
+                    }
+                }
+                Some(crate::windows_helper::ServiceCaptureEvent::CursorPos(x, y)) => {
+                    truth = Some((x, y));
+                    if let Some(router) = router.as_mut() {
+                        if !drive_active {
+                            if !seeded {
+                                if router.set_local_cursor_position(x, y).is_ok() {
+                                    seeded = true;
+                                    tracing::info!(
+                                        x,
+                                        y,
+                                        "service controller cursor seeded from greeter truth"
+                                    );
+                                }
+                            } else {
+                                // Re-seed when the visible cursor was
+                                // moved by someone else (peer drive-in
+                                // injection the capture hooks count as
+                                // echo, not native deltas): a >96px jump
+                                // from the router's tracked point is
+                                // never native integration drift.
+                                let (rx, ry) = router.local_cursor_position();
+                                if rx.abs_diff(x) > 96 || ry.abs_diff(y) > 96 {
+                                    let _ = router.set_local_cursor_position(x, y);
+                                }
+                            }
+                        }
                     }
                 }
                 Some(crate::windows_helper::ServiceCaptureEvent::EchoCount(count)) => {
@@ -3864,50 +4185,99 @@ async fn run_windows_service_capture_stream(
                     break Err(anyhow::anyhow!("capture helpers closed"));
                 }
             },
-            _ = keep_alive.tick() => {
-                // Drive-task heartbeat (see TASK_HEARTBEAT_MS).
-                stamp_task_heartbeat();
-                // Bounded (freeze-proofing): an unbounded Ping pends
-                // forever on a half-dead association and stalls this
-                // whole loop behind it.
-                match write_frame_bounded(
-                    &mut send,
-                    &WireMessage::Ping { nonce: sequence },
-                    Duration::from_secs(2),
-                )
-                .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => break Err(anyhow::anyhow!("keep-alive ping stalled")),
-                    Err(error) => break Err(error.into()),
+            peer_signal = peer_rx.recv() => match peer_signal {
+                    Some(PeerSignal::HandoffRequest {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        screen_geometry,
+                    }) => {
+                    if drive_active {
+                        tracing::info!(
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            "service controller receiver-hop return at greeter; control is local"
+                        );
+                        let _ = capture.set_exclusive(false);
+                        if let Some(router) = router.as_mut() {
+                            if let Some(from) = drive_target {
+                                let _ = router.restore_local(from);
+                            }
+                            if let Some((w, h)) = local_dims {
+                                let local_geometry = ScreenGeometry {
+                                    screen_id: router.local_screen().0,
+                                    width: w,
+                                    height: h,
+                                };
+                                let (mx, my) =
+                                    remap_position(x, y, screen_geometry, local_geometry);
+                                let lx = (i64::from(mx) + i64::from(dx))
+                                    .clamp(0, i64::from(w.saturating_sub(1).max(1))) as u32;
+                                let ly = (i64::from(my) + i64::from(dy))
+                                    .clamp(0, i64::from(h.saturating_sub(1).max(1))) as u32;
+                                let _ = router.place_local_cursor(lx, ly);
+                                capture.warp_cursor(lx, ly);
+                            }
+                        }
+                        let _ = write_frame_bounded(
+                            &mut send,
+                            &WireMessage::ReleaseAll,
+                            Duration::from_millis(300),
+                        )
+                        .await;
+                        drive_active = false;
+                        drive_target = None;
+                        *state = CapturedState::default();
+                        pinch_held = false;
+                    }
                 }
-            }
-            _ = session_check.tick() => {
-                if prelogin_must_yield() {
+                Some(PeerSignal::Closed) | None => {
+                        break Err(anyhow::anyhow!("peer closed the input session"));
+                    }
+                },
+                _ = keep_alive.tick() => {
+                    // Drive-task heartbeat (see TASK_HEARTBEAT_MS).
+                    stamp_task_heartbeat();
+                    // Bounded (freeze-proofing): an unbounded Ping pends
+                    // forever on a half-dead association and stalls this
+                    // whole loop behind it.
+                    match write_frame_bounded(
+                        &mut send,
+                        &WireMessage::Ping { nonce: sequence },
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => break Err(anyhow::anyhow!("keep-alive ping stalled")),
+                        Err(error) => break Err(error.into()),
+                    }
+                }
+                _ = session_check.tick() => {
+                    if prelogin_must_yield() {
+                        break Ok(());
+                    }
+                    if capture.session_changed() {
+                        break Err(anyhow::anyhow!("interactive Windows session changed"));
+                    }
+                }
+                revoked = revoked_rx.recv() => match revoked {
+                    Ok(fingerprint) if fingerprint == peer_fingerprint => {
+                        break Err(anyhow::anyhow!("privileged controller peer was revoked"));
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                },
+                _ = shutdown_notifier().notified() => {
                     break Ok(());
                 }
-                if capture.session_changed() {
-                    break Err(anyhow::anyhow!("interactive Windows session changed"));
-                }
             }
-            revoked = revoked_rx.recv() => match revoked {
-                Ok(fingerprint) if fingerprint == peer_fingerprint => {
-                    break Err(anyhow::anyhow!("privileged controller peer was revoked"));
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
-            },
-            _ = &mut remote_closed_rx => {
-                break Err(anyhow::anyhow!("peer closed the input session"));
-            }
-            _ = shutdown_notifier().notified() => {
-                break Ok(());
-            }
-        }
-    };
+        };
 
-    SERVICE_CONTROLLER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = write_frame(&mut send, &WireMessage::ReleaseAll).await;
     let _ = send.finish();
     response_drain.abort();
@@ -10499,12 +10869,15 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                 // first — and when the files leg then
                                 // failed or lagged, URI text was the final
                                 // clipboard state ("paste gives a path").
-                                // If this text decodes to existing files,
+                                // If this text decodes to existing paths,
                                 // suppress it: the files poll below emits
                                 // the real file list for this same copy.
+                                // Folders count too: they don't transfer
+                                // as files, but leaking their URI text to
+                                // the peer as a paste is strictly worse.
                                 let uri_paths = kvm_platform::clipboard::uri_list_paths(&text);
                                 let is_file_list = !uri_paths.is_empty()
-                                    && uri_paths.iter().all(|path| path.is_file());
+                                    && uri_paths.iter().all(|path| path.exists());
                                 if is_file_list {
                                     tracing::debug!(
                                         files = uri_paths.len(),
@@ -10523,6 +10896,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     // File lists are polled on notices (and on the timed
                     // fallback): the X11 conversion round-trip is
                     // per-notice, never per tick.
+                    let mut files_emitted = false;
                     if notice
                         || last_image_poll.is_none_or(|when: std::time::Instant| {
                             when.elapsed() >= Duration::from_millis(600)
@@ -10533,6 +10907,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                 let total =
                                     kvm_platform::clipboard::file_list_total_bytes(&paths);
                                 if total > clipboard_max_bytes {
+                                    files_emitted = true;
                                     // CB-05: never transfer, never replace
                                     // the peer clipboard; the drive loop
                                     // raises the not-too-big notification.
@@ -10552,6 +10927,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                             );
                                         }
                                         Ok(files) => {
+                                            files_emitted = true;
                                             let _ = change_tx.send(ClipboardChanged::Files(files));
                                         }
                                         Err(error) => {
@@ -10573,6 +10949,13 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                         .is_none_or(|when: std::time::Instant| when.elapsed() >= Duration::from_millis(800));
                     if notice || image_due {
                         last_image_poll = Some(std::time::Instant::now());
+                        // Flavour race: a file copy an image-capable source
+                        // (image file) can also read as pixels. The files
+                        // leg already won this tick — consume the image
+                        // sighting silently so the peer keeps the files.
+                        if files_emitted {
+                            let _ = clipboard.poll_user_image(notice);
+                        } else {
                         match clipboard.poll_user_image(notice) {
                             Ok(Some((width, height, rgba))) => {
                                 let encoded = kvm_platform::clipboard::encode_image_png(
@@ -10601,6 +10984,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                             Err(error) => {
                                 tracing::debug!(%error, "cannot poll system clipboard image");
                             }
+                        }
                         }
                     }
                 }
@@ -13338,6 +13722,8 @@ pub async fn run() -> Result<()> {
                         cfg.mode,
                         local_screen_geometry(&cfg.layout),
                         cfg.reverse_scroll,
+                        cfg.layout.clone(),
+                        cfg.double_edge_style,
                     )
                     .await
                     {
@@ -15638,6 +16024,14 @@ async fn handle_connection(
                                     count,
                                 )) => {
                                     kvm_platform::capture::note_inbound_echo(count);
+                                }
+                                Some(crate::windows_helper::ServiceCaptureEvent::CursorPos(
+                                    _,
+                                    _,
+                                )) => {
+                                    // Cursor truth for the controller's
+                                    // greeter router; this passive reclaim
+                                    // observer needs no position.
                                 }
                                 Some(crate::windows_helper::ServiceCaptureEvent::Input(event)) => {
                                     if (service_controller_active() || ui_present())

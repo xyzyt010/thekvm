@@ -154,6 +154,16 @@ enum HelperMessage {
         x: i32,
         y: i32,
     },
+    /// Helper-to-consumer relay: the visible cursor position in LOCAL
+    /// LOGICAL pixels, measured on this helper's own desktop just before
+    /// the Input frame it precedes. The pre-login service controller
+    /// seeds/truth-checks its edge router from it (Session-0 in-process
+    /// reads are fantasy; the helper's desktop is the truth). Emitted
+    /// only on change. Unknown to older consumers, which drop the frame.
+    CursorPos {
+        x: u32,
+        y: u32,
+    },
     /// Helper-to-consumer relay: backend channel census snapshot
     /// (hook keys/buttons/motion/wheel, raw motion/wheel, PTP scroll).
     /// Keeps the once-a-minute census journal truthful when capture runs
@@ -731,6 +741,9 @@ pub enum ServiceCaptureEvent {
     /// consumers in THIS process, whose own hooks never see the tagged
     /// arrivals the helpers count.
     EchoCount(u64),
+    /// Visible cursor truth (LOCAL logical px) from the owning helper,
+    /// ahead of the Input frame it describes (see HelperMessage::CursorPos).
+    CursorPos(u32, u32),
     HelpersClosed,
 }
 
@@ -815,6 +828,9 @@ impl ServiceCaptureProxy {
                                             Ok(HelperMessage::EchoCount(count)) => {
                                                 Some(ServiceCaptureEvent::EchoCount(count))
                                             }
+                                            Ok(HelperMessage::CursorPos { x, y }) => {
+                                                Some(ServiceCaptureEvent::CursorPos(x, y))
+                                            }
                                             _ => None,
                                         };
                                     let Some(mapped) = mapped else {
@@ -885,6 +901,20 @@ impl ServiceCaptureProxy {
             write_ipc_frame(stream, &message).context("set Windows capture exclusivity")?;
         }
         Ok(())
+    }
+
+    /// Warp the visible cursor on the helpers (LOCAL logical px).
+    /// Fire-and-forget: the capture helper's command thread applies
+    /// frames in stream order, so a SetExclusive(false) issued just
+    /// before lands first and the warp cannot be glued back to the
+    /// drive park. Best effort — a failed write only loses the landing,
+    /// never the drive state.
+    pub fn warp_cursor(&mut self, x: u32, y: u32) {
+        if let Ok(message) = serde_json::to_vec(&HelperMessage::WarpCursor { x, y }) {
+            for stream in &mut self.command_streams {
+                let _ = write_ipc_frame(stream, &message);
+            }
+        }
     }
 }
 
@@ -1630,6 +1660,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             | HelperMessage::ParkHint { .. }
             | HelperMessage::CaptureCensus { .. } => {}
             HelperMessage::SetExclusive(_) => {}
+            HelperMessage::CursorPos { .. } => {}
         }
     }
 }
@@ -1740,6 +1771,16 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                     {
                         // Landing warp done upstream: show AT the landing.
                         kvm_platform::capture::show_cursor();
+                    } else if let Ok(HelperMessage::WarpCursor { x, y }) =
+                        serde_json::from_slice::<HelperMessage>(&frame)
+                    {
+                        // Homecoming landing (service controller edge
+                        // return): same-thread order means a preceding
+                        // SetExclusive(false) has already lifted the park
+                        // glue in this process, so the warp sticks.
+                        if let Err(error) = warp_cursor(x, y) {
+                            tracing::debug!(%error, x, y, "capture helper landing warp failed");
+                        }
                     } else if let Ok(HelperMessage::SetExclusive(enabled)) =
                         serde_json::from_slice::<HelperMessage>(&frame)
                     {
@@ -1792,6 +1833,7 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     // A failed relay write loses nothing permanently except a park hint
     // (the resync then falls back to cursor truth, as it always could).
     let mut last_echo_sent: u64 = 0;
+    let mut last_cursor_pos_sent: Option<(u32, u32)> = None;
     let mut last_census_sent: Option<std::time::Instant> = None;
     // Secure-desktop takeover state (see secure_takeover_releases): the
     // input-owner at the moment suppression began, and the previous
@@ -1902,6 +1944,35 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             // between that read and here is caught next iteration.)
             if !owns_now {
                 continue;
+            }
+            // Cursor truth relay (see HelperMessage::CursorPos): measure
+            // on THIS desktop (physical GetCursorPos, scaled to the
+            // logical space the daemon's geometry uses) and stream it
+            // home ahead of the Input frame it describes, on change
+            // only. The service controller seeds its greeter edge
+            // router from the first report and re-seeds when the
+            // visible cursor was moved by someone else (peer drive-in).
+            if let Ok(Some((px, py))) = kvm_platform::capture::current_cursor_position() {
+                let dpi = kvm_platform::inject::display_dpi().max(1);
+                let logical = |v: u32| -> u32 {
+                    if dpi <= 96 {
+                        v
+                    } else {
+                        ((u64::from(v) * 96 + u64::from(dpi) / 2) / u64::from(dpi)) as u32
+                    }
+                };
+                let pos = (logical(px), logical(py));
+                if last_cursor_pos_sent != Some(pos) {
+                    last_cursor_pos_sent = Some(pos);
+                    if let Ok(frame) = serde_json::to_vec(&HelperMessage::CursorPos {
+                        x: pos.0,
+                        y: pos.1,
+                    }) {
+                        if let Ok(mut sink) = write_stream.lock() {
+                            let _ = write_ipc_frame(&mut sink, &frame);
+                        }
+                    }
+                }
             }
             let frame = serde_json::to_vec(&HelperMessage::Input(event))?;
             let write_result = match write_stream.lock() {

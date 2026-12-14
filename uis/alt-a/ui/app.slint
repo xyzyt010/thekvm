@@ -1236,6 +1236,13 @@ export component AppWindow inherits Window {
     in-out property <string> grid-pick-fp: "";
     in-out property <string> selected-peer-name: "";
     in-out property <string> grid-pick-name: "";
+    // Drag state for the grid editor tiles (canvas-relative px).
+    in-out property <bool> grid-drag-active: false;
+    in-out property <string> grid-drag-fp: "";
+    in-out property <string> grid-drag-name: "";
+    in-out property <length> grid-drag-x: 0px;
+    in-out property <length> grid-drag-y: 0px;
+    in-out property <bool> grid-suppress-click: false;
 
     // ---- Settings ------------------------------------------------------------
     in-out property <[TrustedPeer]> trusted-peers: [];
@@ -1315,17 +1322,6 @@ export component AppWindow inherits Window {
                 padding-left: 20px;
                 padding-right: 16px;
                 spacing: 8px;
-                // Canonical logo mark (cropped from packaging logo.png).
-                Rectangle {
-                    width: 64px;
-                    height: parent.height;
-                    Image {
-                        y: (parent.height - 24px) / 2;
-                        width: 64px;
-                        height: 24px;
-                        source: @image-url("../assets/logo-mark.png");
-                    }
-                }
                 Text {
                     height: parent.height;
                     text: "TheKVM";
@@ -2029,13 +2025,7 @@ export component AppWindow inherits Window {
                                     spacing: 14px;
                                     SettingRow {
                                         label: "Crossing edges";
-                                        description: edge-mode-index == 0 ? "Single | only the facing edges connect, like sliding between monitors on one desk." : "Mirror | both horizontal edges of this computer cross to the other (wraparound desk).";
-                                        SegmentedControl {
-                                            width: 212px;
-                                            labels: ["Single", "Mirror"];
-                                            current-index <=> edge-mode-index;
-                                            picked(i) => { notice(i == 0 ? "Single-edge crossings" : "Mirror-edge crossings"); }
-                                        }
+                                        description: "Both horizontal edges cross to the linked computer | push past either edge and control wraps to the other screen.";
                                     }
                                     Rectangle { height: 1px; background: Theme.border; }
                                     SettingRow {
@@ -2059,7 +2049,7 @@ export component AppWindow inherits Window {
                                     }
                                     if multi-node : SettingRow {
                                         label: "Configure grid";
-                                        description: "Open the 5 × 3 editor: pick a screen, then click a cell to place it there.";
+                                        description: "Open the 5 × 3 editor: drag screens to move them, or pick one and click a cell.";
                                         ActionButton {
                                             text: "Configure grid";
                                             primary: true;
@@ -2419,7 +2409,7 @@ export component AppWindow inherits Window {
                                                 font-weight: 500;
                                             }
                                             Text {
-                                                text: "A one-minute graphical tour: Both ways / Server / Client, Single vs Mirror edge, and several computers.";
+                                                text: "A one-minute graphical tour: Both ways / Server / Client, how switching works, and several computers.";
                                                 color: Theme.muted;
                                                 font-size: 13px;
                                                 wrap: word-wrap;
@@ -3151,19 +3141,8 @@ export component AppWindow inherits Window {
                                 if guide-page == 3 : VerticalLayout {
                                     spacing: 14px;
                                     alignment: start;
-                                    Text { text: "Single edge or Mirror edge"; color: Theme.text; font-size: 28px; font-weight: 700; }
-                                    Text { text: "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                    HorizontalLayout {
-                                        alignment: center;
-                                        spacing: 26px;
-                                        MonitorCard { width: 168px; height: 132px; name: "Left screen"; sub: "This computer"; number-text: "1"; is-self: true; active: cursor-on-local; edge-right: true; }
-                                        Rectangle {
-                                            width: 36px; height: 132px;
-                                            Path { x: 2px; y: 59px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent-strong; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
-                                        }
-                                        MonitorCard { width: 168px; height: 132px; name: "Right screen"; sub: "Linked computer"; number-text: "2"; edge-left: true; }
-                                    }
-                                    Text { text: "Mirror (double) edge | BOTH horizontal edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "How switching works"; color: Theme.text; font-size: 28px; font-weight: 700; }
+                                    Text { text: "Both edges cross | push the pointer past either horizontal edge of this computer and control crosses to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge, so the two screens behave like a desk that loops. It works the same whether the computers are side by side or not."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 26px;
@@ -3285,23 +3264,6 @@ export component AppWindow inherits Window {
                             padding-top: 24px;
                             padding-bottom: 24px;
                             alignment: start;
-                            // Canonical logo mark (cropped from packaging
-                            // logo.png; aspect-matched box so it never
-                            // stretches) on a white hero card.
-                            Rectangle {
-                                height: 138px;
-                                border-radius: 16px;
-                                background: Theme.surface;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                Image {
-                                    x: (parent.width - 320px) / 2;
-                                    y: (parent.height - 119px) / 2;
-                                    width: 320px;
-                                    height: 119px;
-                                    source: @image-url("../assets/logo-mark.png");
-                                }
-                            }
                             WelcomePanel {
                                 device-name: device-name;
                                 scanning: scanning;
@@ -3515,13 +3477,13 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: grid-pick-fp == ""
-                        ? "Pick a screen, then click an empty cell to place it there. Adjacent cells cross into each other."
+                        ? "Drag a screen to move it, double-click to pick it up, or click a cell to place the picked screen. Adjacent cells cross into each other."
                         : "Placing “" + grid-pick-name + "” | click a cell to move it there, or click the screen again to cancel.";
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                Rectangle {
+                grid-canvas := Rectangle {
                     height: 300px;
                     border-radius: 12px;
                     background: #fcfdfc;
@@ -3569,22 +3531,86 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    for peer[i] in grid-peers : MonitorCard {
+                    for peer[i] in grid-peers : Rectangle {
                         x: peer.col * (parent.width / 5) + 8px;
                         y: peer.row * (parent.height / 3) + 8px;
                         width: parent.width / 5 - 16px;
                         height: parent.height / 3 - 16px;
-                        name: peer.name;
-                        sub: peer.address;
-                        number-text: (i + 1) + "";
-                        is-self: peer.is-self;
-                        active: peer.active;
-                        selected: peer.fingerprint == grid-pick-fp;
-                        edge-left: peer.edge-left;
-                        edge-right: peer.edge-right;
-                        edge-top: peer.edge-top;
-                        edge-bottom: peer.edge-bottom;
-                        tapped => { pick-grid-peer(peer.fingerprint); }
+                        animate x { duration: 200ms; easing: ease-out; }
+                        animate y { duration: 200ms; easing: ease-out; }
+                        MonitorCard {
+                            width: parent.width;
+                            height: parent.height;
+                            name: peer.name;
+                            sub: peer.address;
+                            number-text: (i + 1) + "";
+                            is-self: peer.is-self;
+                            active: peer.active;
+                            selected: peer.fingerprint == grid-pick-fp;
+                            edge-left: peer.edge-left;
+                            edge-right: peer.edge-right;
+                            edge-top: peer.edge-top;
+                            edge-bottom: peer.edge-bottom;
+                            opacity: (grid-drag-active && grid-drag-fp == peer.fingerprint) ? 0.35 : 1.0;
+                        }
+                        TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: grab;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down) {
+                                    grid-drag-active = true;
+                                    grid-drag-fp = peer.fingerprint;
+                                    grid-drag-name = peer.name;
+                                    grid-drag-x = self.absolute-position.x + self.mouse-x - grid-canvas.absolute-position.x;
+                                    grid-drag-y = self.absolute-position.y + self.mouse-y - grid-canvas.absolute-position.y;
+                                    grid-suppress-click = false;
+                                } else if (event.kind == PointerEventKind.move && grid-drag-active && grid-drag-fp == peer.fingerprint) {
+                                    grid-drag-x = self.absolute-position.x + self.mouse-x - grid-canvas.absolute-position.x;
+                                    grid-drag-y = self.absolute-position.y + self.mouse-y - grid-canvas.absolute-position.y;
+                                } else if (event.kind == PointerEventKind.up && grid-drag-active && grid-drag-fp == peer.fingerprint) {
+                                    let rx = self.absolute-position.x + self.mouse-x - grid-canvas.absolute-position.x;
+                                    let ry = self.absolute-position.y + self.mouse-y - grid-canvas.absolute-position.y;
+                                    if (Math.abs(rx - grid-drag-x) + Math.abs(ry - grid-drag-y) > 8px) { grid-suppress-click = true; }
+                                    let raw-col: int = rx / (grid-canvas.width / 5);
+                                    let raw-row: int = ry / (grid-canvas.height / 3);
+                                    let col: int = raw-col < 0 ? 0 : (raw-col > 4 ? 4 : raw-col);
+                                    let row: int = raw-row < 0 ? 0 : (raw-row > 2 ? 2 : raw-row);
+                                    grid-drag-active = false;
+                                    move-grid-peer(peer.fingerprint, col, row);
+                                }
+                            }
+                            clicked => {
+                                if (grid-suppress-click) {
+                                    grid-suppress-click = false;
+                                } else {
+                                    pick-grid-peer(peer.fingerprint);
+                                }
+                            }
+                            double-clicked => { pick-grid-peer(peer.fingerprint); }
+                        }
+                    }
+                    if grid-drag-active : Rectangle {
+                        x: grid-drag-x - 70px;
+                        y: grid-drag-y - 42px;
+                        width: 140px;
+                        height: 84px;
+                        border-radius: 10px;
+                        border-width: 1.5px;
+                        border-color: Theme.accent-strong;
+                        background: Theme.surface;
+                        opacity: 0.94;
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: grid-drag-name;
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
                     }
                 }
                 HorizontalLayout {

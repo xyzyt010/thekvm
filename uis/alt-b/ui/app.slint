@@ -401,62 +401,6 @@ component PageScroll inherits Rectangle {
 // canonical packaging logo) for dark chrome.
 // ---------------------------------------------------------------------
 
-component LogoMark inherits Rectangle {
-    width: 46px;
-    height: 26px;
-    background: transparent;
-    Rectangle {
-        x: 0px;
-        y: 3px;
-        width: 19px;
-        height: 20px;
-        border-radius: 5px;
-        background: transparent;
-        border-width: 2px;
-        border-color: #93a5c4;
-    }
-    Rectangle {
-        x: 27px;
-        y: 3px;
-        width: 19px;
-        height: 20px;
-        border-radius: 5px;
-        background: transparent;
-        border-width: 2px;
-        border-color: Theme.accent;
-    }
-    // keyboard dots in the left (navy) square
-    Rectangle { x: 4px; y: 10px; width: 3px; height: 2.5px; background: #93a5c4; border-radius: 1px; }
-    Rectangle { x: 8px; y: 10px; width: 3px; height: 2.5px; background: #93a5c4; border-radius: 1px; }
-    Rectangle { x: 12px; y: 10px; width: 3px; height: 2.5px; background: #93a5c4; border-radius: 1px; }
-    Rectangle { x: 6px; y: 14.5px; width: 7px; height: 2.5px; background: #93a5c4; border-radius: 1px; }
-    // mouse oval in the right (blue) square
-    Rectangle {
-        x: 33px;
-        y: 7.5px;
-        width: 7px;
-        height: 11px;
-        border-radius: 3.5px;
-        background: transparent;
-        border-width: 1.5px;
-        border-color: #cdd6f4;
-    }
-    // the link X between the squares
-    Path {
-        x: 18px;
-        y: 8px;
-        width: 10px;
-        height: 12px;
-        viewbox-width: 10;
-        viewbox-height: 12;
-        stroke: #6f83b8;
-        stroke-width: 2px;
-        stroke-line-cap: round;
-        fill: transparent;
-        commands: "M 0 1 L 10 11 M 0 11 L 10 1";
-    }
-}
-
 // ---------------------------------------------------------------------
 // Sidebar navigation icons (drawn, 20x20 boxes)
 // ---------------------------------------------------------------------
@@ -906,86 +850,6 @@ component MonitorTile inherits Rectangle {
     }
 }
 
-// One crossing-edge choice card (Devices page).
-component EdgeModeCard inherits Rectangle {
-    in property <int> mode: 0;
-    in property <string> label: "";
-    in property <string> caption: "";
-    in property <bool> selected: false;
-    callback clicked();
-    width: 220px;
-    height: 118px;
-    border-radius: 8px;
-    background: root.selected ? Theme.accent-soft : Theme.panel-2;
-    border-width: root.selected ? 1.5px : 1px;
-    border-color: root.selected ? Theme.accent : Theme.border;
-    VerticalLayout {
-        width: parent.width;
-        height: parent.height;
-        padding: 12px;
-        spacing: 8px;
-        alignment: center;
-        HorizontalLayout {
-            alignment: center;
-            spacing: 10px;
-            // two mini screens; mode 1 (Mirror) lights both edges
-            Rectangle {
-                width: 58px;
-                height: 40px;
-                border-radius: 5px;
-                background: Theme.input;
-                border-width: 1px;
-                border-color: Theme.border-strong;
-                if root.mode == 1 : Rectangle { x: 0px; y: 7px; width: 3px; height: parent.height - 14px; background: Theme.accent; }
-                Rectangle { x: parent.width - 3px; y: 7px; width: 3px; height: parent.height - 14px; background: Theme.accent; }
-            }
-            Text {
-                text: "→";
-                color: Theme.accent;
-                font-size: 17px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-            Rectangle {
-                width: 58px;
-                height: 40px;
-                border-radius: 5px;
-                background: Theme.input;
-                border-width: 1px;
-                border-color: Theme.border-strong;
-                Rectangle { x: 0px; y: 7px; width: 3px; height: parent.height - 14px; background: Theme.accent; }
-                if root.mode == 1 : Rectangle { x: parent.width - 3px; y: 7px; width: 3px; height: parent.height - 14px; background: Theme.accent; }
-            }
-        }
-        Text {
-            text: root.label;
-            color: root.selected ? Theme.accent-text : Theme.text;
-            font-size: 15px;
-            font-weight: 700;
-            horizontal-alignment: center;
-        }
-        if root.caption != "" : Text {
-            text: root.caption;
-            color: Theme.faint;
-            font-size: 12px;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-    }
-    hit := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
-}
-
-// ---------------------------------------------------------------------
-// Radar (first-run onboarding + discovery sheet). Timer-driven
-// expanding rings, an orbiting sweep dot and discovered blips.
-// ---------------------------------------------------------------------
-
 component RadarCanvas inherits Rectangle {
     in property <string> this-name: "";
     in property <int> found-count: 0;
@@ -1346,6 +1210,10 @@ component GridCell inherits Rectangle {
     in property <int> cell-row: 0;
     in property <bool> is-self: false;
     callback clicked();
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(length, length);
+    callback double-clicked();
     height: 58px;
     border-radius: 6px;
     background: root.is-self ? Theme.accent-soft : (root.label == "" ? Theme.input : Theme.panel-2);
@@ -1368,23 +1236,58 @@ component GridCell inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    if root.label != "" : Text {
+    // Occupied cell = a little monitor (bezel, screen, stand): grid
+    // cells are computers, never phones/controllers.
+    if root.label != "" : Rectangle {
         x: 8px;
-        y: 16px;
+        y: 6px;
         width: parent.width - 16px;
-        height: parent.height - 20px;
-        text: root.label;
-        color: Theme.text;
-        font-size: 12px;
-        font-weight: root.is-self ? 700 : 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: word-wrap;
-        overflow: elide;
+        height: parent.height - 12px;
+        border-radius: 5px;
+        border-width: root.is-self ? 1.5px : 1px;
+        border-color: root.is-self ? Theme.accent : Theme.border-strong;
+        background: Theme.input;
+        Rectangle {
+            x: 5px;
+            y: 4px;
+            width: parent.width - 10px;
+            height: parent.height - 13px;
+            border-radius: 3px;
+            background: root.is-self ? Theme.accent-soft : Theme.panel;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.label;
+                color: Theme.text;
+                font-size: 11px;
+                font-weight: root.is-self ? 700 : 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            x: parent.width / 2 - 7px;
+            y: parent.height - 5px;
+            width: 14px;
+            height: 3px;
+            background: Theme.border-strong;
+        }
     }
     hit := TouchArea {
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.drag-start(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (event.kind == PointerEventKind.move) {
+                root.drag-move(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if (event.kind == PointerEventKind.up) {
+                root.drag-end(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
         clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
     }
     accessible-role: button;
     accessible-label: root.label == "" ? "Empty cell " + (root.cell-col + 1) + "," + (root.cell-row + 1) : root.label + " at " + (root.cell-col + 1) + "," + (root.cell-row + 1);
@@ -1465,9 +1368,68 @@ export component AppWindow inherits Window {
     in-out property <bool> multi-v-edges: true;
     in-out property <bool> wrap-edges: true;
     in-out property <[string]> grid-row-0: ["", "", "Laptop-14", "", ""];
-    in-out property <[string]> grid-row-1: ["", "Studio-PC", "DESKTOP-DECK01", "Pixel-9 | Android", ""];
+    in-out property <[string]> grid-row-1: ["", "Studio-PC", "DESKTOP-DECK01", "", ""];
     in-out property <[string]> grid-row-2: ["", "", "NAS-02", "", ""];
     in-out property <string> grid-selected-peer: "";
+    // Freely-dragged computer tile in the grid editor (absolute px in
+    // the editor box; the ghost follows the pointer, drop snaps to a
+    // cell). Android never appears here: phones are controllers only.
+    in-out property <bool> grid-drag-active: false;
+    in-out property <string> grid-drag-name: "";
+    in-out property <int> grid-drag-from-col: 0;
+    in-out property <int> grid-drag-from-row: 0;
+    in-out property <length> grid-drag-x: 0px;
+    in-out property <length> grid-drag-y: 0px;
+    in-out property <bool> grid-suppress-click: false;
+
+    function grid-set-cell(r: int, c: int, v: string) {
+        if (r == 0) { root.grid-row-0[c] = v; }
+        else if (r == 1) { root.grid-row-1[c] = v; }
+        else { root.grid-row-2[c] = v; }
+    }
+    function grid-clear-peer(name: string) {
+        // Unrolled: Slint code blocks have no loops.
+        if (root.grid-row-0[0] == name) { root.grid-row-0[0] = ""; }
+        if (root.grid-row-0[1] == name) { root.grid-row-0[1] = ""; }
+        if (root.grid-row-0[2] == name) { root.grid-row-0[2] = ""; }
+        if (root.grid-row-0[3] == name) { root.grid-row-0[3] = ""; }
+        if (root.grid-row-0[4] == name) { root.grid-row-0[4] = ""; }
+        if (root.grid-row-1[0] == name) { root.grid-row-1[0] = ""; }
+        if (root.grid-row-1[1] == name) { root.grid-row-1[1] = ""; }
+        if (root.grid-row-1[2] == name) { root.grid-row-1[2] = ""; }
+        if (root.grid-row-1[3] == name) { root.grid-row-1[3] = ""; }
+        if (root.grid-row-1[4] == name) { root.grid-row-1[4] = ""; }
+        if (root.grid-row-2[0] == name) { root.grid-row-2[0] = ""; }
+        if (root.grid-row-2[1] == name) { root.grid-row-2[1] = ""; }
+        if (root.grid-row-2[2] == name) { root.grid-row-2[2] = ""; }
+        if (root.grid-row-2[3] == name) { root.grid-row-2[3] = ""; }
+        if (root.grid-row-2[4] == name) { root.grid-row-2[4] = ""; }
+    }
+    function grid-drag-begin(rx: length, ry: length, name: string, col: int, row: int) {
+        if (name != "" && name != root.device-name) {
+            root.grid-drag-active = true;
+            root.grid-drag-name = name;
+            root.grid-drag-from-col = col;
+            root.grid-drag-from-row = row;
+            root.grid-drag-x = rx;
+            root.grid-drag-y = ry;
+            root.grid-suppress-click = false;
+        }
+    }
+    function grid-drag-to(rx: length, ry: length) {
+        if (root.grid-drag-active) {
+            root.grid-drag-x = rx;
+            root.grid-drag-y = ry;
+        }
+    }
+    function grid-drag-drop(col: int, row: int) {
+        if (!root.grid-drag-active) { return; }
+        let name = root.grid-drag-name;
+        root.grid-drag-active = false;
+        root.grid-note = "Moved " + name + " to column " + (col + 1) + ", row " + (row + 1) + " (mock)";
+        root.grid-set-cell(root.grid-drag-from-row, root.grid-drag-from-col, "");
+        root.grid-set-cell(row, col, name);
+    }
     in-out property <string> grid-note: "Select a computer below, then click a cell to place it.";
 
     // ---- trusted computers (Settings › Devices, mock rows) ----------
@@ -1599,7 +1561,6 @@ export component AppWindow inherits Window {
                 alignment: start;
                 HorizontalLayout {
                     spacing: 10px;
-                    LogoMark { y: 2px; }
                     VerticalLayout {
                         spacing: 1px;
                         HorizontalLayout {
@@ -2265,7 +2226,7 @@ export component AppWindow inherits Window {
                         Panel {
                             SectionHead {
                                 title: "ARRANGEMENT";
-                                meta: root.edge-mode-index == 0 ? "SINGLE EDGE" : "MIRROR | DOUBLE";
+                                meta: "BOTH EDGES";
                             }
                             HorizontalLayout {
                                 alignment: center;
@@ -2276,7 +2237,7 @@ export component AppWindow inherits Window {
                                     name: root.device-name;
                                     address: (root.local-address) + ":42110";
                                     is-self: true;
-                                    lit-left: root.edge-mode-index == 1;
+                                    lit-left: true;
                                     lit-right: true;
                                     cursor-live: root.link-live && root.local-driving;
                                 }
@@ -2293,7 +2254,7 @@ export component AppWindow inherits Window {
                                     name: root.linked-peer-name == "" ? "Studio-PC" : root.linked-peer-name;
                                     address: root.linked-peer-address;
                                     lit-left: true;
-                                    lit-right: root.edge-mode-index == 1;
+                                    lit-right: true;
                                     cursor-live: root.link-live && !root.local-driving;
                                 }
                                 if !root.peer-on-right : MonitorTile {
@@ -2302,7 +2263,7 @@ export component AppWindow inherits Window {
                                     name: root.linked-peer-name == "" ? "Studio-PC" : root.linked-peer-name;
                                     address: root.linked-peer-address;
                                     lit-right: true;
-                                    lit-left: root.edge-mode-index == 1;
+                                    lit-left: true;
                                     cursor-live: root.link-live && !root.local-driving;
                                 }
                                 if !root.peer-on-right : Text {
@@ -2319,7 +2280,7 @@ export component AppWindow inherits Window {
                                     address: (root.local-address) + ":42110";
                                     is-self: true;
                                     lit-left: true;
-                                    lit-right: root.edge-mode-index == 1;
+                                    lit-right: true;
                                     cursor-live: root.link-live && root.local-driving;
                                 }
                             }
@@ -2348,9 +2309,7 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: root.edge-mode-index == 0
-                                    ? "Single edge | only the facing edges connect, like sliding between monitors on one desk."
-                                    : "Mirror (double edge) | both edges of each screen cross; pushing off the far edge wraps around to the other screen.";
+                                text: "Both edges cross | push past either horizontal edge and control wraps to the other screen.";
                                 color: Theme.faint;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -2361,25 +2320,14 @@ export component AppWindow inherits Window {
                         Panel {
                             SectionHead {
                                 title: "CROSSING EDGES";
-                                meta: root.edge-mode-index == 0 ? "SINGLE" : "MIRROR";
+                                meta: "BOTH EDGES";
                             }
-                            HorizontalLayout {
-                                alignment: center;
-                                spacing: 12px;
-                                EdgeModeCard {
-                                    mode: 0;
-                                    label: "Single";
-                                    caption: "Only facing edges cross";
-                                    selected: root.edge-mode-index == 0;
-                                    clicked => { root.edge-mode-index = 0; root.status-notice = "Crossing edges: Single (mock)"; }
-                                }
-                                EdgeModeCard {
-                                    mode: 1;
-                                    label: "Mirror";
-                                    caption: "Double edge | both edges cross";
-                                    selected: root.edge-mode-index == 1;
-                                    clicked => { root.edge-mode-index = 1; root.status-notice = "Crossing edges: Mirror / double (mock)"; }
-                                }
+                            Text {
+                                text: "Both horizontal edges cross | push past either edge and control wraps to the other computer. Push back the same way to return.";
+                                color: Theme.faint;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
                             }
                         }
 
@@ -2437,12 +2385,18 @@ export component AppWindow inherits Window {
                                 meta: "5 × 3 | RIGHT EDGE WRAPS LEFT";
                             }
                             if root.multi-node : Text {
-                                text: "Arrange computers | adjacent cells cross into each other. Select a computer, then click a cell to place it (placement is mocked in this build).";
+                                text: "Arrange computers | adjacent cells cross into each other. Drag a computer tile to move it, double-click to select it, or select below and click a cell.";
                                 color: Theme.faint;
                                 font-size: 13px;
                                 wrap: word-wrap;
                             }
-                            if root.multi-node : VerticalLayout {
+                            if root.multi-node : Rectangle {
+                                height: 186px;
+                                grid-box := VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
                                 spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 6px;
@@ -2452,8 +2406,32 @@ export component AppWindow inherits Window {
                                         cell-row: 0;
                                         is-self: label == root.device-name;
                                         horizontal-stretch: 1;
+                                        drag-start(ax, ay) => { root.grid-drag-begin(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y, label, c, 0); }
+                                        drag-move(ax, ay) => { root.grid-drag-to(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y); }
+                                        drag-end(ax, ay) => {
+                                            if (root.grid-drag-active) {
+                                                let rx = ax - grid-box.absolute-position.x;
+                                                let ry = ay - grid-box.absolute-position.y;
+                                                if (Math.abs(rx - root.grid-drag-x) + Math.abs(ry - root.grid-drag-y) > 8px) { root.grid-suppress-click = true; }
+                                                let raw-col: int = rx / (grid-box.width / 5);
+                                                let raw-row: int = ry / (grid-box.height / 3);
+                                                let col: int = raw-col < 0 ? 0 : (raw-col > 4 ? 4 : raw-col);
+                                                let row: int = raw-row < 0 ? 0 : (raw-row > 2 ? 2 : raw-row);
+                                                root.grid-drag-drop(col, row);
+                                            }
+                                        }
+                                        double-clicked => {
+                                            if (label != "" && label != root.device-name) {
+                                                root.grid-selected-peer = label;
+                                                root.grid-note = "Selected " + label + " | drag it to a cell, or click a cell to place it.";
+                                            }
+                                        }
                                         clicked => {
-                                            if (root.grid-selected-peer != "") {
+                                            if (root.grid-suppress-click) {
+                                                root.grid-suppress-click = false;
+                                            } else if (root.grid-selected-peer != "") {
+                                                root.grid-clear-peer(root.grid-selected-peer);
+                                                root.grid-set-cell(0, c, root.grid-selected-peer);
                                                 root.grid-note = "Placed " + root.grid-selected-peer + " at column " + (c + 1) + ", row 1 (mock)";
                                                 root.grid-selected-peer = "";
                                             } else if (label != "") {
@@ -2472,8 +2450,32 @@ export component AppWindow inherits Window {
                                         cell-row: 1;
                                         is-self: label == root.device-name;
                                         horizontal-stretch: 1;
+                                        drag-start(ax, ay) => { root.grid-drag-begin(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y, label, c, 1); }
+                                        drag-move(ax, ay) => { root.grid-drag-to(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y); }
+                                        drag-end(ax, ay) => {
+                                            if (root.grid-drag-active) {
+                                                let rx = ax - grid-box.absolute-position.x;
+                                                let ry = ay - grid-box.absolute-position.y;
+                                                if (Math.abs(rx - root.grid-drag-x) + Math.abs(ry - root.grid-drag-y) > 8px) { root.grid-suppress-click = true; }
+                                                let raw-col: int = rx / (grid-box.width / 5);
+                                                let raw-row: int = ry / (grid-box.height / 3);
+                                                let col: int = raw-col < 0 ? 0 : (raw-col > 4 ? 4 : raw-col);
+                                                let row: int = raw-row < 0 ? 0 : (raw-row > 2 ? 2 : raw-row);
+                                                root.grid-drag-drop(col, row);
+                                            }
+                                        }
+                                        double-clicked => {
+                                            if (label != "" && label != root.device-name) {
+                                                root.grid-selected-peer = label;
+                                                root.grid-note = "Selected " + label + " | drag it to a cell, or click a cell to place it.";
+                                            }
+                                        }
                                         clicked => {
-                                            if (root.grid-selected-peer != "") {
+                                            if (root.grid-suppress-click) {
+                                                root.grid-suppress-click = false;
+                                            } else if (root.grid-selected-peer != "") {
+                                                root.grid-clear-peer(root.grid-selected-peer);
+                                                root.grid-set-cell(1, c, root.grid-selected-peer);
                                                 root.grid-note = "Placed " + root.grid-selected-peer + " at column " + (c + 1) + ", row 2 (mock)";
                                                 root.grid-selected-peer = "";
                                             } else if (label != "") {
@@ -2492,8 +2494,32 @@ export component AppWindow inherits Window {
                                         cell-row: 2;
                                         is-self: label == root.device-name;
                                         horizontal-stretch: 1;
+                                        drag-start(ax, ay) => { root.grid-drag-begin(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y, label, c, 2); }
+                                        drag-move(ax, ay) => { root.grid-drag-to(ax - grid-box.absolute-position.x, ay - grid-box.absolute-position.y); }
+                                        drag-end(ax, ay) => {
+                                            if (root.grid-drag-active) {
+                                                let rx = ax - grid-box.absolute-position.x;
+                                                let ry = ay - grid-box.absolute-position.y;
+                                                if (Math.abs(rx - root.grid-drag-x) + Math.abs(ry - root.grid-drag-y) > 8px) { root.grid-suppress-click = true; }
+                                                let raw-col: int = rx / (grid-box.width / 5);
+                                                let raw-row: int = ry / (grid-box.height / 3);
+                                                let col: int = raw-col < 0 ? 0 : (raw-col > 4 ? 4 : raw-col);
+                                                let row: int = raw-row < 0 ? 0 : (raw-row > 2 ? 2 : raw-row);
+                                                root.grid-drag-drop(col, row);
+                                            }
+                                        }
+                                        double-clicked => {
+                                            if (label != "" && label != root.device-name) {
+                                                root.grid-selected-peer = label;
+                                                root.grid-note = "Selected " + label + " | drag it to a cell, or click a cell to place it.";
+                                            }
+                                        }
                                         clicked => {
-                                            if (root.grid-selected-peer != "") {
+                                            if (root.grid-suppress-click) {
+                                                root.grid-suppress-click = false;
+                                            } else if (root.grid-selected-peer != "") {
+                                                root.grid-clear-peer(root.grid-selected-peer);
+                                                root.grid-set-cell(2, c, root.grid-selected-peer);
                                                 root.grid-note = "Placed " + root.grid-selected-peer + " at column " + (c + 1) + ", row 3 (mock)";
                                                 root.grid-selected-peer = "";
                                             } else if (label != "") {
@@ -2502,6 +2528,28 @@ export component AppWindow inherits Window {
                                                 root.grid-note = "Empty cell, column " + (c + 1) + ", row 3 | select a computer first.";
                                             }
                                         }
+                                    }
+                                }
+                                }
+                                if root.grid-drag-active : Rectangle {
+                                    x: root.grid-drag-x - 70px;
+                                    y: root.grid-drag-y - 29px;
+                                    width: 140px;
+                                    height: 58px;
+                                    border-radius: 6px;
+                                    border-width: 1.5px;
+                                    border-color: Theme.accent;
+                                    background: Theme.panel-2;
+                                    opacity: 0.92;
+                                    Text {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: root.grid-drag-name;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
                                     }
                                 }
                             }
@@ -2522,13 +2570,6 @@ export component AppWindow inherits Window {
                                     clicked => { root.grid-selected-peer = root.grid-selected-peer == "Laptop-14" ? "" : "Laptop-14"; root.grid-note = root.grid-selected-peer == "" ? "Select a computer below, then click a cell to place it." : "Selected Laptop-14 | click a cell to place it."; }
                                 }
                                 DeckButton {
-                                    text: "Pixel-9";
-                                    primary: root.grid-selected-peer == "Pixel-9";
-                                    ghost: root.grid-selected-peer != "Pixel-9";
-                                    btn-width: 120px;
-                                    clicked => { root.grid-selected-peer = root.grid-selected-peer == "Pixel-9" ? "" : "Pixel-9"; root.grid-note = root.grid-selected-peer == "" ? "Select a computer below, then click a cell to place it." : "Selected Pixel-9 | click a cell to place it."; }
-                                }
-                                DeckButton {
                                     text: "NAS-02";
                                     primary: root.grid-selected-peer == "NAS-02";
                                     ghost: root.grid-selected-peer != "NAS-02";
@@ -2542,6 +2583,7 @@ export component AppWindow inherits Window {
                                     btn-width: 104px;
                                     enabled: root.grid-selected-peer != "";
                                     clicked => {
+                                        root.grid-clear-peer(root.grid-selected-peer);
                                         root.grid-note = "Unplaced " + root.grid-selected-peer + " (mock)";
                                         root.grid-selected-peer = "";
                                     }
@@ -3386,7 +3428,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "A one-minute graphical tour: Both ways / Server / Client, Single vs Double edge, and multiple computers.";
+                                text: "A one-minute graphical tour: Both ways / Server / Client, how switching works, and multiple computers.";
                                 color: Theme.faint;
                                 font-size: 13px;
                                 wrap: word-wrap;
@@ -3447,29 +3489,6 @@ export component AppWindow inherits Window {
                                     color: Theme.text-2;
                                     font-size: 15px;
                                     wrap: word-wrap;
-                                }
-                                Rectangle {
-                                    height: 150px;
-                                    border-radius: 10px;
-                                    background: #ffffff;
-                                    border-width: 1px;
-                                    border-color: Theme.border-strong;
-                                    Image {
-                                        x: 20px;
-                                        y: 10px;
-                                        width: parent.width - 40px;
-                                        height: parent.height - 20px;
-                                        source: @image-url("../../../packaging/windows/assets/logo.png");
-                                        image-fit: contain;
-                                    }
-                                }
-                                Text {
-                                    text: "CANONICAL LOGO | packaging/windows/assets/logo.png";
-                                    color: Theme.faint;
-                                    font-size: 10px;
-                                    letter-spacing: 1.2px;
-                                    font-family: "Consolas, monospace";
-                                    horizontal-alignment: center;
                                 }
                                 RadarCanvas {
                                     this-name: root.device-name;
@@ -3593,16 +3612,8 @@ export component AppWindow inherits Window {
                             if root.guide-abs() == 3 : VerticalLayout {
                                 spacing: 14px;
                                 alignment: start;
-                                Text { text: "Single edge or Double edge"; color: Theme.text; font-size: 26px; font-weight: 800; wrap: word-wrap; }
-                                Text { text: "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                HorizontalLayout {
-                                    alignment: center;
-                                    spacing: 16px;
-                                    MonitorTile { width: 180px; title: "THIS PC"; name: "Left screen"; is-self: true; lit-right: true; }
-                                    Text { text: "→"; color: Theme.accent; font-size: 20px; font-weight: 700; vertical-alignment: center; }
-                                    MonitorTile { width: 180px; title: "LINKED"; name: "Right screen"; lit-left: true; }
-                                }
-                                Text { text: "Double edge | BOTH edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                Text { text: "How switching works"; color: Theme.text; font-size: 26px; font-weight: 800; wrap: word-wrap; }
+                                Text { text: "Both edges cross | push the pointer past either horizontal edge of this computer and control crosses to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge, so the two screens behave like a desk that loops. It works the same whether the computers are side by side or not."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                 HorizontalLayout {
                                     alignment: center;
                                     spacing: 16px;

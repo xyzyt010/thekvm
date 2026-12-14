@@ -4,6 +4,7 @@
 #include "theme_c.h"
 #include "backend_stub.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Devices page: spatial arrangement grid + crossing edges + multi-node.
@@ -11,39 +12,108 @@
  * live link state (powered/LED/driving) and grid placement from the
  * daemon. Clicking a tile or picker only previews the selection. */
 
-static lv_obj_t *edge_value_lbl;
-static lv_obj_t *edge_single_card;
-static lv_obj_t *edge_mirror_card;
-static int edge_mode; /* 0 single, 1 mirror */
+/* Grid slots (2 rows x 2): computers only — Android is a controller
+ * and never occupies a grid cell. Tiles drag sideways to swap with
+ * their row neighbour; double-click swaps too; single click selects. */
+typedef struct {
+    lv_obj_t *tile;
+    lv_obj_t *label;
+    char name[48];
+} grid_slot_t;
 
-static void tile_clicked(lv_event_t *e)
+static grid_slot_t slots[4];
+static int drag_slot = -1;
+static int drag_start_x, drag_start_y, drag_dx, drag_dy, drag_moved;
+
+static lv_obj_t *find_label_by_text(lv_obj_t *obj, const char *text)
 {
-    lv_obj_t *tile = (lv_obj_t *)lv_event_get_target(e);
-    const char *name = (const char *)lv_event_get_user_data(e);
-    /* Highlight the clicked tile with the green accent border. */
-    lv_obj_t *bezel = lv_obj_get_child(tile, 0);
-    if(bezel) lv_obj_set_style_border_color(bezel, th_color(TH_HEX_GREEN), 0);
-    char buf[128];
-    snprintf(buf, sizeof(buf), "Selected %s (mock layout; drag wiring comes with the daemon)", name);
+    if(lv_obj_check_type(obj, &lv_label_class)) {
+        const char *t = lv_label_get_text(obj);
+        if(t && strcmp(t, text) == 0) return obj;
+    }
+    uint32_t n = lv_obj_get_child_count(obj);
+    for(uint32_t i = 0; i < n; i++) {
+        lv_obj_t *hit = find_label_by_text(lv_obj_get_child(obj, i), text);
+        if(hit) return hit;
+    }
+    return NULL;
+}
+
+static void slot_apply_label(int idx)
+{
+    if(slots[idx].label)
+        lv_label_set_text(slots[idx].label, slots[idx].name[0] ? slots[idx].name : "empty");
+}
+
+static void slot_swap(int a, int b)
+{
+    char tmp[48];
+    snprintf(tmp, sizeof(tmp), "%s", slots[a].name);
+    snprintf(slots[a].name, sizeof(slots[a].name), "%s", slots[b].name);
+    snprintf(slots[b].name, sizeof(slots[b].name), "%s", tmp);
+    slot_apply_label(a);
+    slot_apply_label(b);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Moved %s (mock)", slots[a].name[0] ? slots[a].name : slots[b].name);
     ui_app_set_status(buf);
 }
 
-static void tile_add(lv_obj_t *parent, const char *name, const ui_monitor_opts_t *opts)
+static void slot_events(lv_event_t *e)
 {
-    lv_obj_t *tile = ui_widgets_monitor_tile(parent, name, opts);
-    lv_obj_add_event_cb(tile, tile_clicked, LV_EVENT_CLICKED, (void *)name);
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_obj_t *tile = (lv_obj_t *)lv_event_get_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_point_t pt;
+    bool have_pt = false;
+    lv_indev_t *indev = lv_indev_get_next(NULL);
+    if(indev) { lv_indev_get_point(indev, &pt); have_pt = true; }
+
+    if(code == LV_EVENT_PRESSED && have_pt) {
+        drag_slot = idx;
+        drag_start_x = pt.x; drag_start_y = pt.y;
+        drag_dx = drag_dy = 0; drag_moved = 0;
+    } else if(code == LV_EVENT_PRESSING && have_pt && drag_slot == idx) {
+        drag_dx = pt.x - drag_start_x;
+        drag_dy = pt.y - drag_start_y;
+        if(abs(drag_dx) + abs(drag_dy) > 6) drag_moved = 1;
+        lv_obj_set_style_translate_x(tile, drag_dx, 0);
+        lv_obj_set_style_translate_y(tile, drag_dy, 0);
+    } else if(code == LV_EVENT_RELEASED) {
+        lv_obj_set_style_translate_x(tile, 0, 0);
+        lv_obj_set_style_translate_y(tile, 0, 0);
+        if(drag_slot == idx && drag_moved && abs(drag_dx) > 48) {
+            slot_swap(idx, idx ^ 1);
+        }
+        drag_slot = -1;
+    } else if(code == LV_EVENT_DOUBLE_CLICKED) {
+        slot_swap(idx, idx ^ 1);
+    } else if(code == LV_EVENT_CLICKED) {
+        if(drag_moved) { drag_moved = 0; return; } /* the drag already moved it */
+        lv_obj_t *bezel = lv_obj_get_child(tile, 0);
+        if(bezel) lv_obj_set_style_border_color(bezel, th_color(TH_HEX_GREEN), 0);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Selected %s | drag sideways to move it, double-click to swap",
+                 slots[idx].name[0] ? slots[idx].name : "(empty)");
+        ui_app_set_status(buf);
+    }
 }
 
-static void edge_pick(lv_event_t *e)
+static void tile_register(int idx, lv_obj_t *tile, const char *name)
 {
-    edge_mode = (int)(intptr_t)lv_event_get_user_data(e);
-    lv_label_set_text(edge_value_lbl, edge_mode ? "Mirror" : "Single");
-    lv_obj_set_style_border_color(edge_single_card,
-        th_color(edge_mode == 0 ? TH_HEX_GREEN : TH_HEX_BORDER), 0);
-    lv_obj_set_style_border_color(edge_mirror_card,
-        th_color(edge_mode == 1 ? TH_HEX_GREEN : TH_HEX_BORDER), 0);
-    ui_app_set_status(edge_mode ? "Crossing edges: Mirror (mock)"
-                                : "Crossing edges: Single (mock)");
+    slots[idx].tile = tile;
+    snprintf(slots[idx].name, sizeof(slots[idx].name), "%s", name);
+    slots[idx].label = find_label_by_text(tile, name);
+    lv_obj_add_event_cb(tile, slot_events, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    lv_obj_add_event_cb(tile, slot_events, LV_EVENT_PRESSED, (void *)(intptr_t)idx);
+    lv_obj_add_event_cb(tile, slot_events, LV_EVENT_PRESSING, (void *)(intptr_t)idx);
+    lv_obj_add_event_cb(tile, slot_events, LV_EVENT_RELEASED, (void *)(intptr_t)idx);
+    lv_obj_add_event_cb(tile, slot_events, LV_EVENT_DOUBLE_CLICKED, (void *)(intptr_t)idx);
+}
+
+static void tile_add(lv_obj_t *parent, int idx, const char *name, const ui_monitor_opts_t *opts)
+{
+    lv_obj_t *tile = ui_widgets_monitor_tile(parent, name, opts);
+    tile_register(idx, tile, name);
 }
 
 static void multi_toggle(void *user_data, const char *label, int checked)
@@ -54,26 +124,8 @@ static void multi_toggle(void *user_data, const char *label, int checked)
     ui_app_set_status(buf);
 }
 
-static void edge_card(lv_obj_t *parent, const char *title, const char *sub,
-                      int mode, lv_obj_t **out)
-{
-    lv_obj_t *card = th_card(parent);
-    lv_obj_set_size(card, 252, 78);
-    lv_obj_set_style_pad_all(card, 14, 0);
-    lv_obj_set_style_pad_row(card, 6, 0);
-    lv_obj_set_style_border_color(card, th_color(mode == edge_mode ? TH_HEX_GREEN : TH_HEX_BORDER), 0);
-    th_label(card, title, &lv_font_montserrat_18, TH_HEX_TEXT);
-    lv_obj_t *s = th_label(card, sub, &lv_font_montserrat_14, TH_HEX_FAINT);
-    lv_obj_set_width(s, 224);
-    lv_label_set_long_mode(s, LV_LABEL_LONG_WRAP);
-    lv_obj_add_event_cb(card, edge_pick, LV_EVENT_CLICKED, (void *)(intptr_t)mode);
-    *out = card;
-}
-
 lv_obj_t *ui_devices_create(lv_obj_t *parent)
 {
-    edge_mode = 1; /* Mirror, as in the Slint default */
-
     lv_obj_t *page = lv_obj_create(parent);
     lv_obj_set_style_bg_opa(page, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(page, 0, 0);
@@ -89,12 +141,11 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_height(head, 28);
     lv_obj_set_style_pad_column(head, 12, 0);
     th_label(head, "Screen arrangement", &lv_font_montserrat_20, TH_HEX_TEXT);
-    th_label(head, "Mirror", &lv_font_montserrat_16, TH_HEX_GREEN);
     th_spacer(head);
 
     lv_obj_t *sub = th_label(page,
         "Lit edges show where the pointer crosses: green bars are this computer's exits, "
-        "teal bars are entries on the linked computer. (Mock layout | click a screen to select it.)",
+        "teal bars are entries on the linked computer. (Mock layout | drag a screen sideways to move it, double-click to swap.)",
         &lv_font_montserrat_14, TH_HEX_FAINT);
     lv_obj_set_width(sub, lv_pct(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
@@ -118,7 +169,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_style_align(r1, LV_ALIGN_CENTER, 0);
     lv_obj_set_flex_align(r1, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     ui_monitor_opts_t o_living = { 0, 1, 0, 0, 0, 0, 0 };
-    tile_add(r1, "Living-room-PC", &o_living);
+    tile_add(r1, 0, "Living-room-PC", &o_living);
     lv_obj_t *empty = lv_obj_create(r1);
     th_apply_flat(empty);
     lv_obj_set_style_border_color(empty, th_color(TH_HEX_BORDER_STRONG), 0);
@@ -127,6 +178,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_size(empty, 190, 126);
     lv_obj_t *el = th_label(empty, "empty", &lv_font_montserrat_14, TH_HEX_FAINT);
     lv_obj_align(el, LV_ALIGN_CENTER, 0, 0);
+    tile_register(1, empty, "");
 
     /* Row 2: This computer (exit right, green) -> Studio-PC (enter left, teal) */
     lv_obj_t *r2 = th_flat(grid);
@@ -134,9 +186,9 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_style_align(r2, LV_ALIGN_CENTER, 0);
     lv_obj_set_flex_align(r2, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     ui_monitor_opts_t o_self = { 1, 0, 1, 1, 0, 0, 0 };
-    tile_add(r2, "DESKTOP-STUDIO", &o_self);
+    tile_add(r2, 2, "DESKTOP-STUDIO", &o_self);
     ui_monitor_opts_t o_studio = { 0, 0, 0, 0, 1, 0, 0 };
-    tile_add(r2, "Studio-PC", &o_studio);
+    tile_add(r2, 3, "Studio-PC", &o_studio);
 
     /* ---- Crossing edges ---------------------------------------------- */
     th_hairline(page);
@@ -145,16 +197,15 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_height(chead, 28);
     lv_obj_set_style_pad_column(chead, 12, 0);
     th_label(chead, "Crossing edges", &lv_font_montserrat_20, TH_HEX_TEXT);
-    edge_value_lbl = th_label(chead, "Mirror", &lv_font_montserrat_16, TH_HEX_GREEN);
     th_spacer(chead);
 
-    lv_obj_t *picker = th_flat(page);
-    lv_obj_set_width(picker, lv_pct(100));
-    lv_obj_set_height(picker, 78);
-    lv_obj_set_style_pad_column(picker, 12, 0);
-    edge_card(picker, "Single edge", "Only the facing edges connect.", 0, &edge_single_card);
-    edge_card(picker, "Mirror (double)", "Both edges cross; far edge wraps around.", 1, &edge_mirror_card);
-    th_spacer(picker);
+    /* Both-edges (wraparound) is the only switching discipline; the
+     * Guide page explains how switching works. */
+    lv_obj_t *enote = th_label(page,
+        "Both horizontal edges cross | push past either edge and control wraps to the other screen. Push back the same way to return.",
+        &lv_font_montserrat_14, TH_HEX_FAINT);
+    lv_obj_set_width(enote, lv_pct(100));
+    lv_label_set_long_mode(enote, LV_LABEL_LONG_WRAP);
 
     /* ---- Multi-node grid ---------------------------------------------- */
     th_hairline(page);

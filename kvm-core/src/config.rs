@@ -250,15 +250,12 @@ impl Config {
         // config files may still carry `"transport":"Quic"` — the variant
         // stays deserializable for that reason, but it never takes effect.
         config.transport = TransportProtocol::Udp;
-        // Double-edge upgrade: files written before the entry-style field
-        // existed predate the Double default (their `"edge_mode":"Single"`
-        // is the old implicit default, not an explicit choice). Force them
-        // onto Double/Mirror so both edges cross from the first link after
-        // upgrade. Files that already carry the field keep their choice.
-        if !raw.contains("\"double_edge_style\"") {
-            config.edge_mode = EdgeMode::Double;
-            config.double_edge_style = crate::layout::DoubleEdgeStyle::Mirror;
-        }
+        // Double edge is the only switching discipline (product rule):
+        // both horizontal edges always cross, wraparound-style. A stored
+        // Single is never honoured — there is no Single/Double choice in
+        // the UI anymore (the Guide alone explains how switching works).
+        config.edge_mode = EdgeMode::Double;
+        config.double_edge_style = crate::layout::DoubleEdgeStyle::Mirror;
         if !raw.contains("\"auto_connect_enabled\"") {
             config.auto_connect_enabled = true;
             config.allow_lock_screen_control = true;
@@ -662,7 +659,9 @@ mod tests {
         )
         .unwrap();
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.edge_mode, EdgeMode::Single);
+        // Double edge is unconditional now: even an explicit stored
+        // Single loads as Double/Mirror.
+        assert_eq!(config.edge_mode, EdgeMode::Double);
         assert_eq!(config.double_edge_style, DoubleEdgeStyle::Mirror);
         let _ = std::fs::remove_dir_all(&dir);
     }

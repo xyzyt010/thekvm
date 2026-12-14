@@ -1,0 +1,3 @@
+/* Windows exe icon: the canonical purple-arrow logo (same ICO as
+ * every other TheKVM binary; regenerate with dist/gen-logo-icons.py). */
+1 ICON "../../../packaging/windows/assets/setup.ico"

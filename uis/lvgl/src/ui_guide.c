@@ -17,7 +17,7 @@ static const char *guide_titles[GUIDE_PAGES] = {
     "Welcome to TheKVM",
     "Connect in 30 seconds",
     "Both ways, Server or Client",
-    "Single edge or Double edge",
+    "How switching works",
     "Spatial mode: several computers in a grid",
     "Clipboard, lock screens & everyday tips",
 };
@@ -39,8 +39,7 @@ static const char *guide_bodies[GUIDE_PAGES] = {
     "Server | only THIS computer drives the other. The other stays a screen you reach into; it can never take your pointer.\n\n"
     "Client | only the OTHER computer drives this one. This computer never hands control out; use it on a spare or headless machine.",
     /* 3 edges */
-    "Single edge | only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk.\n\n"
-    "Double edge (Mirror) | BOTH edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side.\n\n"
+    "Both edges cross | push the pointer past either horizontal edge of this computer and control crosses to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge, so the two screens behave like a desk that loops. It works the same whether the computers are side by side or not.\n\n"
     "On the Devices page, the lit green/teal bars on each screen show exactly which edges cross.",
     /* 4 spatial */
     "Turn on Multi-node grid (Devices page) and place every computer where it really is | left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 x 2 grid; three in an L-shape works the same way.\n\n"

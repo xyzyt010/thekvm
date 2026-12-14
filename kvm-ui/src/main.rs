@@ -5451,7 +5451,7 @@ fn linked_peers_and_edge() -> (Vec<LinkedPeer>, EdgeMode) {
     }
     let (layout, edge_mode) = match control_request(ControlRequest::GetConfig) {
         Ok(ControlResponse::Config(config)) => (config.layout, config.edge_mode),
-        _ => (kvm_core::Layout::default(), EdgeMode::Single),
+        _ => (kvm_core::Layout::default(), EdgeMode::Double),
     };
     let peers = ordered
         .into_iter()
@@ -8692,7 +8692,12 @@ fn spawn_clipboard_relay() {
                 let image_due = last_image_poll.elapsed() >= std::time::Duration::from_millis(800);
                 if notice || image_due {
                     last_image_poll = std::time::Instant::now();
-                    if let Ok(Some((width, height, rgba))) = clipboard.poll_user_image(notice) {
+                    // Flavour race: text leg above already offered this
+                    // copy as files — consume the image sighting silently
+                    // so an image-file copy lands as files, not pixels.
+                    if offered {
+                        let _ = clipboard.poll_user_image(notice);
+                    } else if let Ok(Some((width, height, rgba))) = clipboard.poll_user_image(notice) {
                         match kvm_platform::clipboard::encode_image_png_base64(width, height, &rgba)
                         {
                             Ok(payload) => {

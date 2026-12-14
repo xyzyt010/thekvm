@@ -240,7 +240,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_add_event_cb(gbtn, guide_clicked, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *gnote = th_label(page,
-        "A one-minute graphical tour: Both ways / Server / Client, Single vs Double edge, and multiple computers.",
+        "A one-minute graphical tour: Both ways / Server / Client, how switching works, and multiple computers.",
         &lv_font_montserrat_14, TH_HEX_FAINT);
     lv_obj_set_width(gnote, lv_pct(100));
     lv_label_set_long_mode(gnote, LV_LABEL_LONG_WRAP);
