@@ -1,0 +1,3674 @@
+// =====================================================================
+// TheKVM — Variant A ("light minimal") desktop UI, standalone prototype.
+//
+// Same screens/features as kvm-ui/ui/app.slint (Connect / Devices /
+// Settings · Guide · first-run onboarding · pairing & link approvals),
+// re-skinned in a different professional identity:
+//   * white / off-white canvas, dark text, hairline borders
+//   * ONE green accent family (#22c55e) — see Theme below
+//   * generous whitespace, 36px controls, 15px labels everywhere
+//   * top app bar with logo + tabs (no bottom/side navigation)
+//   * component discipline: one ActionButton, one Dropdown style,
+//     one ToggleSwitch, one SegmentedControl, reused on every screen
+//
+// Wiring: screens-only scope. State lives in AppWindow properties and a
+// small mock-state machine in src/main.rs (seeded models + callbacks named
+// after the real backend actions), so replacing the mock with daemon IPC is
+// a later, localized step. A few values are real already: computer name /
+// role / edge mode / clipboard seed from kvm_core::Config, the local
+// address from the OS routing table, and pairing codes come from
+// kvm_protocol::pairing::verification_code / station_pairing_code.
+// =====================================================================
+
+export global Theme {
+    out property <color> bg: #fafafa;
+    out property <color> surface: #ffffff;
+    out property <color> surface-2: #f4f4f5;
+    out property <color> hover: #f0fdf4;
+    out property <color> border: #e5e7eb;
+    out property <color> border-strong: #d1d5db;
+    out property <color> text: #111827;
+    out property <color> text-2: #374151;
+    out property <color> muted: #6b7280;
+    out property <color> faint: #9ca3af;
+    // Single accent family (green). Brand navy/blue appear ONLY inside the
+    // canonical logo mark, never as UI chrome.
+    out property <color> accent: #22c55e;
+    out property <color> accent-strong: #16a34a;
+    out property <color> accent-dark: #15803d;
+    out property <color> accent-bg: #f0fdf4;
+    out property <color> accent-border: #bbf7d0;
+    out property <color> accent-text: #14532d;
+    out property <color> danger: #dc2626;
+    out property <color> danger-bg: #fef2f2;
+    out property <color> danger-border: #fca5a5;
+    out property <color> amber: #d97706;
+    out property <color> amber-bg: #fffbeb;
+    out property <color> amber-border: #fcd34d;
+    out property <color> dot-active: #22c55e;
+    out property <color> dot-idle: #c4c9d1;
+    out property <color> navy: #14263c;
+}
+
+// One nearby (discovered, not yet necessarily paired) computer.
+struct NearbyDevice {
+    name: string,
+    address: string,
+    fingerprint: string,
+    role-label: string,
+}
+
+// One live, verified connection (Connect page list; number = the
+// Ctrl+Shift+<number> index, This computer is always 1).
+struct ConnectedPeer {
+    name: string,
+    address: string,
+    number: int,
+    fingerprint: string,
+    driving: bool,
+}
+
+// One saved ("allowed") connection (Settings > Devices rows).
+struct TrustedPeer {
+    name: string,
+    address: string,
+    fingerprint: string,
+    is-android: bool,
+    connected: bool,
+    active: bool,
+}
+
+// One placed screen in the spatial arrangement (Devices page / grid editor).
+struct GridPeer {
+    name: string,
+    address: string,
+    fingerprint: string,
+    col: int,
+    row: int,
+    is-self: bool,
+    active: bool,
+    edge-left: bool,
+    edge-right: bool,
+    edge-top: bool,
+    edge-bottom: bool,
+}
+
+// Comet-arc spinner: faint track + one bright arc recomputed per tick
+// (the software renderer ignores Path transforms, as in kvm-ui).
+component SpinnerArc inherits Rectangle {
+    in property <length> diameter: 18px;
+    width: diameter;
+    height: diameter;
+    background: transparent;
+    in-out property <angle> angle: 0deg;
+    Timer {
+        interval: 50ms;
+        running: true;
+        triggered => {
+            root.angle = (root.angle + 12deg >= 360deg) ? (root.angle + 12deg - 360deg) : (root.angle + 12deg);
+        }
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: Theme.accent-border;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        fill: transparent;
+        commands: "M 12 2.5 A 9.5 9.5 0 1 1 12 21.5 A 9.5 9.5 0 1 1 12 2.5";
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: Theme.accent-strong;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        fill: transparent;
+        commands: "M "
+            + (round((12 + 9.5 * cos(root.angle)) * 100) / 100) + " "
+            + (round((12 + 9.5 * sin(root.angle)) * 100) / 100)
+            + " A 9.5 9.5 0 0 1 "
+            + (round((12 + 9.5 * cos(root.angle + 90deg)) * 100) / 100) + " "
+            + (round((12 + 9.5 * sin(root.angle + 90deg)) * 100) / 100);
+    }
+}
+
+// Drawn chevron: down when closed, up when open (no font glyphs).
+component ChevronGlyph inherits Rectangle {
+    in property <bool> open: false;
+    width: 14px;
+    height: 14px;
+    background: transparent;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Theme.muted;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: root.open ? "M 2.5 7.5 L 6 4 L 9.5 7.5" : "M 2.5 4.5 L 6 8 L 9.5 4.5";
+    }
+}
+
+// Cursor-presence dot: green on the computer holding the pointer.
+component StatusDot inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> dot-size: 10px;
+    width: dot-size;
+    height: dot-size;
+    border-radius: dot-size / 2;
+    background: active ? Theme.dot-active : Theme.dot-idle;
+}
+
+// Small index chip ("1", "2", …) used by every numbered list.
+component NumberChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> accent: false;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: accent ? Theme.accent-bg : Theme.surface-2;
+    border-width: 1px;
+    border-color: accent ? Theme.accent-border : Theme.border;
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: label;
+        color: accent ? Theme.accent-text : Theme.muted;
+        font-size: 14px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// THE button: one style for every action in the app (36px tall).
+// primary = green fill (Connect/Allow/Save), danger = red outline+text,
+// default = white secondary with hairline border.
+component ActionButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> btn-width: 0px;
+    in property <length> btn-height: 36px;
+    callback clicked();
+    height: root.btn-height;
+    width: max(root.btn-width, label.preferred-width + 28px);
+    border-radius: 9px;
+    animate background { duration: 120ms; easing: ease-in-out; }
+    animate border-color { duration: 120ms; easing: ease-in-out; }
+    background: !enabled ? Theme.surface-2
+        : primary ? (hit.pressed ? Theme.accent-dark : Theme.accent-strong)
+        : danger ? (hit.pressed ? Theme.danger-bg : Theme.surface)
+        : hit.pressed ? Theme.surface-2
+        : hit.has-hover ? Theme.hover : Theme.surface;
+    border-width: 1px;
+    border-color: !enabled ? Theme.border
+        : primary ? Theme.accent-strong
+        : danger ? Theme.danger-border
+        : scope.has-focus ? Theme.accent
+        : hit.has-hover ? Theme.border-strong : Theme.border;
+    opacity: enabled ? 1 : 0.6;
+    forward-focus: scope;
+    out property <bool> has-focus: scope.has-focus;
+    scope := FocusScope {
+        focus_on_tab_navigation: true;
+        key_pressed(event) => {
+            if (event.text == "\n" || event.text == " ") {
+                if (root.enabled) { root.clicked(); }
+                accept
+            } else {
+                reject
+            }
+        }
+        key_released(event) => { reject }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    label := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: !enabled ? Theme.faint
+            : primary ? #ffffff
+            : danger ? Theme.danger
+            : Theme.text;
+        font-size: 15px;
+        font-weight: primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// 36x36 square icon button (add / overflow / close), same family as
+// ActionButton. Glyph is drawn text ("+", "•••" via dots, "×").
+component SquareIconButton inherits Rectangle {
+    in property <string> glyph: "+";
+    in property <string> aria-label: "";
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: hit.pressed ? Theme.surface-2 : hit.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: hit.has-hover ? Theme.border : transparent;
+    opacity: enabled ? 1 : 0.5;
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+    accessible-role: button;
+    accessible-label: aria-label == "" ? glyph : aria-label;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    if glyph == "•••" : HorizontalLayout {
+        x: 0px;
+        width: parent.width;
+        y: 0px;
+        height: parent.height;
+        alignment: center;
+        spacing: 3px;
+        for i in 3 : Rectangle {
+            width: 4px;
+            height: parent.height;
+            Rectangle {
+                y: (parent.height - 4px) / 2;
+                width: 4px;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.muted;
+            }
+        }
+    }
+    if glyph != "•••" : Text {
+        width: parent.width;
+        height: parent.height;
+        text: glyph;
+        color: danger ? Theme.danger : Theme.text-2;
+        font-size: 18px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Settings toggle: 44x24 pill inside the standard 36px control height,
+// white knob, green when on.
+component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+    width: 44px;
+    height: 36px;
+    background: transparent;
+    opacity: enabled ? 1 : 0.55;
+    pill := Rectangle {
+        y: 6px;
+        width: 44px;
+        height: 24px;
+        border-radius: 12px;
+        background: !root.enabled ? Theme.surface-2 : (root.checked ? Theme.accent-strong : Theme.border-strong);
+        animate background { duration: 150ms; easing: ease-in-out; }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.checked = !root.checked; root.toggled(); } }
+    }
+    accessible-role: checkbox;
+    accessible-checked: checked;
+    accessible-action-default => { if (root.enabled) { root.checked = !root.checked; root.toggled(); } }
+    knob := Rectangle {
+        x: checked ? 23px : 3px;
+        y: 9px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+}
+
+// Labelled checkbox row (dialogs): 18px box + 15px label, 36px tall target.
+component CheckRow inherits Rectangle {
+    in property <string> label: "";
+    in-out property <bool> checked: false;
+    height: 36px;
+    callback toggled();
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            y: 9px;
+            width: 18px;
+            height: 18px;
+            border-radius: 5px;
+            background: checked ? Theme.accent-strong : Theme.surface;
+            border-width: 1px;
+            border-color: checked ? Theme.accent-strong : Theme.border-strong;
+            if checked : Path {
+                x: 4px;
+                y: 5px;
+                width: 10px;
+                height: 8px;
+                viewbox-width: 10;
+                viewbox-height: 8;
+                stroke: #ffffff;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+                commands: "M 1.5 4 L 4 6.5 L 8.5 1.5";
+            }
+        }
+        Text {
+            height: parent.height;
+            text: label;
+            color: Theme.text-2;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; root.toggled(); }
+    }
+    accessible-role: checkbox;
+    accessible-label: label;
+    accessible-checked: checked;
+    accessible-action-default => { root.checked = !root.checked; root.toggled(); }
+}
+
+// 36px text field: hairline border, green focus ring, muted placeholder.
+component TextField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> enabled: true;
+    height: 36px;
+    border-radius: 9px;
+    background: enabled ? Theme.surface : Theme.surface-2;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    opacity: enabled ? 1 : 0.6;
+    animate border-color { duration: 120ms; easing: ease-in-out; }
+    if text == "" : Text {
+        x: 12px;
+        width: parent.width - 22px;
+        y: 0px;
+        height: parent.height;
+        text: placeholder;
+        color: Theme.faint;
+        font-size: 15px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 12px;
+        y: (parent.height - 20px) / 2;
+        width: parent.width - 22px;
+        height: 20px;
+        text <=> root.text;
+        color: Theme.text;
+        font-size: 15px;
+        single-line: true;
+        enabled: root.enabled;
+    }
+    accessible-role: text-input;
+    accessible-label: placeholder;
+}
+
+// THE dropdown: white 36px trigger + hairline popup list. Used for the
+// device picker and the role picker (Both ways / Server / Client).
+component Dropdown inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <string> placeholder: "Select…";
+    in property <bool> enabled: true;
+    callback selected(int);
+    height: 36px;
+    border-radius: 9px;
+    background: hit.pressed ? Theme.surface-2 : Theme.surface;
+    border-width: 1px;
+    border-color: popup.is-open ? Theme.accent : hit.has-hover ? Theme.border-strong : Theme.border;
+    opacity: enabled ? 1 : 0.55;
+    animate border-color { duration: 120ms; easing: ease-in-out; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        Text {
+            height: parent.height;
+            text: model.length == 0 ? placeholder
+                : model[max(0, min(current-index, model.length - 1))];
+            color: Theme.text;
+            font-size: 15px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: 14px;
+            height: parent.height;
+            ChevronGlyph {
+                x: 0px;
+                y: (parent.height - 14px) / 2;
+                open: popup.is-open;
+            }
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (enabled) {
+                if (popup.is-open) { popup.close(); } else { popup.show(); }
+            }
+        }
+    }
+    accessible-role: combobox;
+    accessible-label: placeholder;
+    accessible-action-default => { if (enabled) { popup.show(); } }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 6px;
+        width: root.width;
+        height: min(model.length * 38px + 8px, 300px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.surface;
+            border-radius: 11px;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            list-flick := Flickable {
+                width: parent.width;
+                height: parent.height;
+                interactive: true;
+                viewport-width: self.width;
+                viewport-x: 0px;
+                viewport-height: list-body.height;
+                list-body := Rectangle {
+                    width: list-flick.width;
+                    height: list-col.preferred-height + 8px;
+                    background: transparent;
+                    list-col := VerticalLayout {
+                        y: 4px;
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 2px;
+                        alignment: start;
+                        for label[i] in model : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: row-hit.has-hover ? Theme.hover : (i == current-index ? Theme.accent-bg : transparent);
+                            row-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.current-index = i;
+                                    popup.close();
+                                    root.selected(i);
+                                }
+                            }
+                            accessible-role: button;
+                            accessible-label: label;
+                            Text {
+                                x: 10px;
+                                width: parent.width - 36px;
+                                height: parent.height;
+                                text: label;
+                                color: Theme.text;
+                                font-size: 15px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if i == current-index : Text {
+                                x: parent.width - 28px;
+                                width: 18px;
+                                height: parent.height;
+                                text: "✓";
+                                color: Theme.accent-strong;
+                                font-size: 14px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Segmented pill group (Settings tabs, mesh mode, nearby layout, logs).
+component SegmentedControl inherits Rectangle {
+    in property <[string]> labels: [];
+    in-out property <int> current-index: 0;
+    callback picked(int);
+    height: 36px;
+    border-radius: 10px;
+    background: Theme.surface-2;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for label[i] in labels : Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 8px;
+            background: i == current-index ? Theme.surface : transparent;
+            border-width: 1px;
+            border-color: i == current-index ? Theme.border : transparent;
+            seg-hit := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.current-index = i; root.picked(i); }
+            }
+            accessible-role: button;
+            accessible-label: label;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: label;
+                color: i == current-index ? Theme.text : Theme.muted;
+                font-size: 14px;
+                font-weight: i == current-index ? 600 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// Page scroller: explicit viewport height (the std ScrollView chain
+// measured short in kvm-ui and clipped content) + thin overlay thumb.
+// Wheel works via Flickable; drag-pan is left on (touch-first), card
+// TouchAreas on top still claim their own presses first.
+component PageScroll inherits Rectangle {
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    preferred-width: 100%;
+    preferred-height: 100%;
+    min-width: 50px;
+    min-height: 50px;
+    property <length> max-scroll: max(0px, flick.viewport-height - flick.height);
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        interactive: true;
+        viewport-width: self.width;
+        viewport-x: 0px;
+        viewport-height: content-box.height;
+        content-box := Rectangle {
+            width: flick.width;
+            height: page.preferred-height;
+            background: transparent;
+            page := VerticalLayout {
+                width: parent.width;
+                @children
+            }
+        }
+    }
+    if root.max-scroll > 0px : Rectangle {
+        x: parent.width - 10px;
+        width: 10px;
+        height: parent.height;
+        background: transparent;
+        drag := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: default;
+            property <length> press-abs-y: 0px;
+            property <length> press-view-y: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-abs-y = self.absolute-position.y + self.mouse-y;
+                    self.press-view-y = flick.viewport-y;
+                }
+            }
+            moved => {
+                if (self.pressed && parent.height > thumb.height) {
+                    let dy = (self.absolute-position.y + self.mouse-y) - self.press-abs-y;
+                    flick.viewport-y = max(-root.max-scroll, min(0px, self.press-view-y - dy * root.max-scroll / (parent.height - thumb.height)));
+                }
+            }
+        }
+        thumb := Rectangle {
+            x: parent.width - self.width;
+            width: drag.has-hover || drag.pressed ? 6px : 3px;
+            height: max(28px, parent.height * flick.height / max(1px, flick.viewport-height));
+            y: (parent.height - self.height) * (-flick.viewport-y / root.max-scroll);
+            border-radius: 3px;
+            background: drag.has-hover || drag.pressed ? Theme.border-strong : Theme.border;
+            animate width { duration: 160ms; easing: ease-out; }
+            animate background { duration: 160ms; easing: ease-out; }
+        }
+    }
+}
+
+// One computer card in the spatial arrangement / guide diagrams.
+// Lit edge bars show which sides cross to a neighbour.
+component MonitorCard inherits Rectangle {
+    in property <string> name: "";
+    in property <string> sub: "";
+    in property <string> number-text: "";
+    in property <bool> is-self: false;
+    in property <bool> active: false;
+    in property <bool> selected: false;
+    in property <bool> edge-left: false;
+    in property <bool> edge-right: false;
+    in property <bool> edge-top: false;
+    in property <bool> edge-bottom: false;
+    callback tapped();
+    border-radius: 12px;
+    background: selected ? Theme.accent-bg : Theme.surface;
+    border-width: selected ? 1.5px : 1px;
+    border-color: selected ? Theme.accent-strong : Theme.border;
+    clip: true;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if number-text != "" : NumberChip {
+                label: number-text;
+                accent: is-self || selected;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if is-self : Text {
+                height: 26px;
+                text: "THIS PC";
+                color: Theme.accent-text;
+                font-size: 11px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 10px;
+                height: 26px;
+                StatusDot {
+                    x: 0px;
+                    y: (parent.height - 9px) / 2;
+                    active: active;
+                    dot-size: 9px;
+                }
+            }
+        }
+        // Monitor glyph: screen + stand, sized from the card height so
+        // the same card works at arrangement size (~128px) and inside
+        // the compact grid-editor cells (~84px) without clipping.
+        Rectangle {
+            height: max(18px, root.height - 92px);
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                width: min(84px, parent.width * 0.62);
+                height: parent.height - 7px;
+                border-radius: 6px;
+                background: #f8fafc;
+                border-width: 1.5px;
+                border-color: selected ? Theme.accent-strong : Theme.border-strong;
+                Rectangle {
+                    x: 8px;
+                    y: 6px;
+                    width: parent.width * 0.28;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: is-self ? Theme.accent : Theme.faint;
+                }
+                if root.height > 105px : Rectangle {
+                    x: 8px;
+                    y: 12px;
+                    width: parent.width * 0.42;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: Theme.border;
+                }
+                if root.height > 105px : Rectangle {
+                    x: 8px;
+                    y: 18px;
+                    width: parent.width * 0.34;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: Theme.border;
+                }
+            }
+            Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: parent.height - 7px;
+                width: 6px;
+                height: 4px;
+                background: Theme.border-strong;
+            }
+            Rectangle {
+                x: (parent.width - 30px) / 2;
+                y: parent.height - 3px;
+                width: 30px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: Theme.border-strong;
+            }
+        }
+        Text {
+            text: name;
+            color: Theme.text;
+            font-size: root.height < 100px ? 13px : 15px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if sub != "" && root.height >= 108px : Text {
+            text: sub;
+            color: Theme.muted;
+            font-size: 12px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    // Crossing-edge bars (lit = this side crosses to a neighbour).
+    if edge-left : Rectangle { x: 0px; y: 12px; width: 3px; height: parent.height - 24px; background: Theme.accent; }
+    if edge-right : Rectangle { x: parent.width - 3px; y: 12px; width: 3px; height: parent.height - 24px; background: Theme.accent; }
+    if edge-top : Rectangle { x: 12px; y: 0px; width: parent.width - 24px; height: 3px; background: Theme.accent; }
+    if edge-bottom : Rectangle { x: 12px; y: parent.height - 3px; width: parent.width - 24px; height: 3px; background: Theme.accent; }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.tapped(); }
+    }
+    accessible-role: button;
+    accessible-label: name;
+    accessible-action-default => { root.tapped(); }
+}
+
+// Expanding-ring radar (first-run onboarding + guide page 1).
+// Driven by one Timer tick: rings expand/fade in 3 phases, discovered
+// computers pulse as blips, this computer sits at the center.
+component RadarCanvas inherits Rectangle {
+    in property <bool> scanning: true;
+    in property <string> center-label: "This computer";
+    in property <int> found: 0;
+    border-radius: 16px;
+    background: #fcfffd;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    property <int> radar-tick: 0;
+    Timer {
+        interval: 90ms;
+        running: root.scanning;
+        triggered => { radar-tick = radar-tick + 1; }
+    }
+    // Crosshair.
+    Rectangle { x: 16px; y: parent.height / 2 - 0.5px; width: parent.width - 32px; height: 1px; background: Theme.border; opacity: 0.7; }
+    Rectangle { x: parent.width / 2 - 0.5px; y: 16px; width: 1px; height: parent.height - 32px; background: Theme.border; opacity: 0.7; }
+    // Static faint rings.
+    for r in [0.42, 0.72] : Rectangle {
+        width: min(parent.width, parent.height) * r;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 1px;
+        border-color: Theme.accent-border;
+        opacity: 0.8;
+    }
+    // Expanding scan rings.
+    for ph in [0, 1, 2] : Rectangle {
+        property <float> off: Math.mod(radar-tick + ph * 12, 36) * 1.0 / 36.0;
+        width: 36px + (min(parent.width, parent.height) - 36px) * off;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 2px;
+        border-color: Theme.accent;
+        opacity: 0.5 * (1.0 - off);
+    }
+    // Blips for discovered computers.
+    if found >= 1 : Rectangle {
+        x: parent.width * 0.72;
+        y: parent.height * 0.24;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: Theme.accent-strong;
+        border-width: 2px;
+        border-color: #ffffff;
+        opacity: 0.55 + 0.45 * sin((radar-tick * 0.7) * 1deg);
+    }
+    if found >= 2 : Rectangle {
+        x: parent.width * 0.20;
+        y: parent.height * 0.62;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: Theme.accent-strong;
+        border-width: 2px;
+        border-color: #ffffff;
+        opacity: 0.55 + 0.45 * sin((radar-tick * 0.7 + 114.0) * 1deg);
+    }
+    if found >= 3 : Rectangle {
+        x: parent.width * 0.62;
+        y: parent.height * 0.70;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: Theme.accent-strong;
+        border-width: 2px;
+        border-color: #ffffff;
+        opacity: 0.55 + 0.45 * sin((radar-tick * 0.7 + 228.0) * 1deg);
+    }
+    // This computer at the center.
+    Rectangle {
+        x: (parent.width - 92px) / 2;
+        y: (parent.height - 62px) / 2 - 10px;
+        width: 92px;
+        height: 62px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1.5px;
+        border-color: Theme.accent-strong;
+        Rectangle {
+            x: (parent.width - 38px) / 2;
+            y: 12px;
+            width: 38px;
+            height: 26px;
+            border-radius: 4px;
+            background: transparent;
+            border-width: 1.5px;
+            border-color: Theme.accent-strong;
+        }
+        Rectangle {
+            x: (parent.width - 10px) / 2;
+            y: 42px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.accent-strong;
+        }
+    }
+    Text {
+        y: parent.height - 34px;
+        width: parent.width;
+        height: 22px;
+        text: center-label;
+        color: Theme.text;
+        font-size: 15px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Mini radar used by the discovery sheet (Settings > Devices > Add).
+component RadarMini inherits Rectangle {
+    in property <bool> sweeping: false;
+    width: 46px;
+    height: 46px;
+    background: transparent;
+    in-out property <angle> angle: 0deg;
+    Timer {
+        interval: 20ms;
+        running: root.sweeping;
+        triggered => {
+            root.angle = (root.angle + 14deg >= 360deg) ? (root.angle + 14deg - 360deg) : (root.angle + 14deg);
+        }
+    }
+    Rectangle { x: 3px; y: 3px; width: 40px; height: 40px; border-radius: 20px; border-width: 1px; border-color: Theme.accent-border; }
+    Rectangle { x: 10px; y: 10px; width: 26px; height: 26px; border-radius: 13px; border-width: 1px; border-color: Theme.accent-border; }
+    Rectangle { x: 18px; y: 18px; width: 10px; height: 10px; border-radius: 5px; background: Theme.accent-strong; }
+    if sweeping : Path {
+        x: 3px;
+        y: 3px;
+        width: 40px;
+        height: 40px;
+        viewbox-width: 40;
+        viewbox-height: 40;
+        stroke: Theme.accent-strong;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        fill: transparent;
+        commands: "M "
+            + (round((20 + 19 * cos(root.angle)) * 100) / 100) + " "
+            + (round((20 + 19 * sin(root.angle)) * 100) / 100)
+            + " A 19 19 0 0 1 "
+            + (round((20 + 19 * cos(root.angle + 70deg)) * 100) / 100) + " "
+            + (round((20 + 19 * sin(root.angle + 70deg)) * 100) / 100);
+    }
+}
+
+// Numbered step row (onboarding / guide): green circled number + text.
+component StepRow inherits Rectangle {
+    in property <string> number-text: "";
+    in property <string> title: "";
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            border-radius: 15px;
+            background: Theme.accent-bg;
+            border-width: 1px;
+            border-color: Theme.accent-border;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: number-text;
+                color: Theme.accent-dark;
+                font-size: 15px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        body-col := VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            alignment: start;
+            if title != "" : Text {
+                text: title;
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            @children
+        }
+    }
+}
+
+// Settings row: label + optional description on the left (stretch),
+// the row's control (@children) pinned right.
+component SettingRow inherits Rectangle {
+    in property <string> label: "";
+    in property <string> description: "";
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: label;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 500;
+                wrap: word-wrap;
+            }
+            if description != "" : Text {
+                text: description;
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+}
+
+// Small uppercase section label above a settings card.
+component SectionCaption inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+// Disclosure header row (Logs / Advanced): label + chevron button.
+component DisclosureRow inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> open: false;
+    callback clicked();
+    height: 48px;
+    HorizontalLayout {
+        spacing: 10px;
+        Text {
+            height: parent.height;
+            text: label;
+            color: Theme.text;
+            font-size: 16px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: disc-hit.has-hover ? Theme.hover : transparent;
+            ChevronGlyph {
+                x: 9px;
+                y: 9px;
+                open: open;
+            }
+            disc-hit := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.clicked(); }
+            }
+            accessible-role: button;
+            accessible-label: label;
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Welcome panel shared by first-run onboarding and guide page 1:
+// radar canvas + the three setup steps (same content as kvm-ui guide 0).
+component WelcomePanel inherits VerticalLayout {
+    in property <string> device-name: "";
+    in property <bool> scanning: true;
+    in property <int> found: 0;
+    spacing: 16px;
+    alignment: start;
+    Text {
+        text: "Welcome to TheKVM";
+        color: Theme.text;
+        font-size: 28px;
+        font-weight: 700;
+    }
+    Text {
+        text: "One keyboard and mouse for every computer. This computer is scanning your network right now:";
+        color: Theme.text-2;
+        font-size: 15px;
+        wrap: word-wrap;
+    }
+    RadarCanvas {
+        height: 252px;
+        // The welcome radar always sweeps while this transient page is
+        // visible; `scanning` only drives the status line below it.
+        scanning: true;
+        center-label: device-name == "" ? "This computer" : device-name;
+        found: scanning ? max(found, 1) : found;
+    }
+    Text {
+        text: scanning ? "Scanning your network…"
+            : found > 0 ? "Found on your network — pick it on the Connect page and press Connect."
+            : "No computers found yet — install TheKVM on the other computer and it appears here by itself.";
+        color: Theme.accent-text;
+        font-size: 15px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+    StepRow {
+        number-text: "1";
+        title: "Install TheKVM on the other computer";
+        Text { text: "Windows — run the setup from github.com/xyzyt010/thekvm/releases/latest."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Linux — curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash"; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+        Text { text: "Android — sideload the Material3 APK from the same releases page."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+    }
+    StepRow {
+        number-text: "2";
+        title: "Open TheKVM on both computers";
+        Text { text: "The other computer appears on the radar and under Nearby devices automatically."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+    }
+    StepRow {
+        number-text: "3";
+        title: "Connect, then compare the code";
+        Text { text: "Pick it and press Connect, then compare the six-digit code on BOTH screens — approve only if they match. Push the pointer through the shared edge to cross; push it back the same way to return."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+    }
+}
+
+// Top app-bar tab: dark label + green underline when active.
+component TopTab inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> active: false;
+    callback clicked();
+    height: 60px;
+    width: max(76px, tab-label.preferred-width + 28px);
+    background: transparent;
+    tab-label := Text {
+        y: 17px;
+        width: parent.width;
+        height: 24px;
+        text: text;
+        color: active ? Theme.text : Theme.muted;
+        font-size: 15px;
+        font-weight: active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if active : Rectangle {
+        x: 14px;
+        width: parent.width - 28px;
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+}
+
+export component AppWindow inherits Window {
+    title: "TheKVM";
+    preferred-width: 1200px;
+    preferred-height: 640px;
+    min-width: 920px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-family: "Segoe UI, Noto Sans, sans-serif";
+
+    // ---- mock-backend timers -------------------------------------------
+    // Scan completes after a beat (Rust scan-finished updates the text);
+    // the status toast auto-dismisses.
+    Timer {
+        interval: 1400ms;
+        running: root.scanning;
+        triggered => {
+            root.scanning = false;
+            root.scan-finished();
+        }
+    }
+    notice-timer := Timer {
+        interval: 4s;
+        running: root.status-notice != "";
+        triggered => { root.status-notice = ""; }
+    }
+
+    // ---- navigation ------------------------------------------------------
+    in-out property <string> view: "connect"; // connect | devices | settings | guide | onboarding
+    in-out property <string> settings-tab: "general"; // general | devices | advanced
+    in-out property <int> guide-page: 0;
+    in-out property <string> guide-return-view: "connect";
+    in-out property <string> app-version: "";
+
+    // ---- identity & session (seeded from kvm-core/Rust at startup) -------
+    in-out property <string> device-name: "This computer";
+    in-out property <string> local-address: "192.168.1.24:42110";
+    in-out property <string> fingerprint: "";
+    in-out property <string> pairing-code: "------";
+    in-out property <bool> connected: false;
+    in-out property <bool> cursor-on-local: true;
+    in-out property <string> session-text: "Not connected";
+    in-out property <string> status-notice: "";
+
+    // ---- Connect page ------------------------------------------------------
+    in-out property <[NearbyDevice]> nearby-devices: [];
+    in-out property <[string]> device-labels: [];
+    in-out property <int> selected-device: 0;
+    in-out property <int> mode-index: 0; // 0 Both ways, 1 Server, 2 Client
+    in-out property <bool> scanning: false;
+    in-out property <string> discovery-text: "Press Scan to look for nearby computers";
+    in-out property <int> nearby-layout: 0; // 0 Stacked, 1 Command bar, 2 Grid
+    in-out property <bool> manual-enabled: true;
+    in-out property <string> manual-address: "";
+    in-out property <string> manual-code: "";
+    in-out property <[ConnectedPeer]> connected-peers: [];
+    in-out property <[string]> connected-androids: [];
+
+    // ---- Devices / arrangement ---------------------------------------------
+    in-out property <[GridPeer]> grid-peers: [];
+    in-out property <string> selected-peer-fp: "";
+    in-out property <int> edge-mode-index: 1; // 0 Single, 1 Mirror (double)
+    in-out property <bool> multi-node: false;
+    in-out property <int> mesh-mode-index: 0; // 0 Both ways, 1 One server, 2 Clients
+    in-out property <bool> multi-h-edges: true;
+    in-out property <bool> multi-v-edges: true;
+    in-out property <bool> wrap-edges: true;
+    in-out property <bool> grid-open: false;
+    in-out property <string> grid-pick-fp: "";
+    in-out property <string> selected-peer-name: "";
+    in-out property <string> grid-pick-name: "";
+
+    // ---- Settings ------------------------------------------------------------
+    in-out property <[TrustedPeer]> trusted-peers: [];
+    in-out property <string> details-peer-fp: "";
+    in-out property <string> row-menu-fp: "";
+    in-out property <string> pending-delete-fp: "";
+    in-out property <string> rename-fp: "";
+    in-out property <string> rename-name: "";
+    in-out property <bool> discovery-open: false;
+    in-out property <bool> lock-screen-control: true;
+    in-out property <bool> hotkey-switch: true;
+    in-out property <bool> clipboard-enabled: true;
+    in-out property <string> clipboard-max-mb: "8";
+    in-out property <bool> reverse-scroll: false;
+    in-out property <bool> auto-discover: true;
+    in-out property <bool> autostart: false;
+    in-out property <bool> auto-connect: true;
+    in-out property <bool> logs-open: false;
+    in-out property <int> log-level: 0;
+    in-out property <string> logs-text: "Open Logs, then press Refresh.";
+    in-out property <string> logs-path: "";
+    in-out property <string> revoke-fingerprint: "";
+    in-out property <string> startup-address: "";
+    in-out property <string> layout-path: "";
+    in-out property <string> trusted-advanced-text: "";
+
+    // ---- dialogs -------------------------------------------------------------
+    in-out property <string> dialog-kind: ""; // "" | outgoing | incoming-pairing | incoming-link
+    in-out property <string> dialog-peer-name: "";
+    in-out property <string> dialog-peer-address: "";
+    in-out property <[string]> dialog-code-digits: ["0", "0", "0", "0", "0", "0"];
+    in-out property <bool> dialog-auto-connect: true;
+
+    // ---- backend callbacks (mock state machine in main.rs) -------------------
+    callback discover-lan();
+    callback scan-finished();
+    callback connect-selected();
+    callback connect-by-address(string, string);
+    callback disconnect();
+    callback role-picked(int);
+    callback confirm-dialog();
+    callback cancel-dialog();
+    callback preview-dialog(string);
+    callback remove-trusted(string);
+    callback save-rename(string, string);
+    callback revoke-by-fingerprint(string);
+    callback move-grid-peer(string, int, int);
+    callback select-grid-peer(string);
+    callback pick-grid-peer(string);
+    callback refresh-logs();
+
+    function notice(text: string) {
+        root.status-notice = text;
+        notice-timer.restart();
+    }
+
+    // NOTE: no grid-peer-name() helper — Slint code blocks have no loops,
+    // so the Rust mock backend resolves names for select/pick callbacks
+    // (selected-peer-name / grid-pick-name below).
+
+    // =====================================================================
+    // Shell: top app bar + page area. Overlays float on top of everything.
+    // =====================================================================
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        spacing: 0px;
+
+        // ---- top app bar -------------------------------------------------
+        Rectangle {
+            vertical-stretch: 0;
+            height: 60px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                spacing: 8px;
+                // Canonical logo mark (cropped from packaging logo.png).
+                Rectangle {
+                    width: 64px;
+                    height: parent.height;
+                    Image {
+                        y: (parent.height - 24px) / 2;
+                        width: 64px;
+                        height: 24px;
+                        source: @image-url("../assets/logo-mark.png");
+                    }
+                }
+                Text {
+                    height: parent.height;
+                    text: "TheKVM";
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 18px; }
+                TopTab {
+                    text: "Connect";
+                    active: view == "connect";
+                    clicked => { view = "connect"; }
+                }
+                TopTab {
+                    text: "Devices";
+                    active: view == "devices";
+                    clicked => { view = "devices"; }
+                }
+                TopTab {
+                    text: "Settings";
+                    active: view == "settings";
+                    clicked => { view = "settings"; }
+                }
+                TopTab {
+                    text: "Guide";
+                    active: view == "guide";
+                    clicked => {
+                        guide-return-view = "connect";
+                        guide-page = 0;
+                        view = "guide";
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                // Session pill (green = connected).
+                Rectangle {
+                    width: pill-row.preferred-width + 24px;
+                    height: parent.height;
+                    Rectangle {
+                    y: (parent.height - 28px) / 2;
+                    width: parent.width;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: connected ? Theme.accent-bg : Theme.surface-2;
+                    border-width: 1px;
+                    border-color: connected ? Theme.accent-border : Theme.border;
+                    pill-row := HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        spacing: 7px;
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 28px;
+                            Rectangle {
+                                y: 10px;
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: connected ? Theme.dot-active : Theme.dot-idle;
+                            }
+                        }
+                        Text {
+                            height: 28px;
+                            text: connected ? "Connected" : "Not connected";
+                            color: connected ? Theme.accent-text : Theme.muted;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    }
+                }
+                Rectangle { width: 6px; }
+                Rectangle {
+                    width: 116px;
+                    height: parent.height;
+                    ActionButton {
+                        y: (parent.height - 36px) / 2;
+                        text: "First-run tour";
+                        btn-width: 116px;
+                        clicked => {
+                        scanning = true;
+                        view = "onboarding";
+                    }
+                    }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // ---- pages ---------------------------------------------------------
+        Rectangle {
+            vertical-stretch: 1;
+
+            // ================= CONNECT =================
+            if view == "connect" : PageScroll {
+                Rectangle {
+                    width: parent.width;
+                    height: connect-row.preferred-height + 48px;
+                    connect-row := HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        connect-col := VerticalLayout {
+                            width: min(980px, parent.width - 64px);
+                            spacing: 20px;
+                            padding-top: 24px;
+                            padding-bottom: 24px;
+
+                            // Page header.
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "Connect";
+                                    color: Theme.text;
+                                    font-size: 28px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "One keyboard and mouse for every computer. Pick a nearby device, then press Connect.";
+                                    color: Theme.muted;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Nearby devices card.
+                            Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 22px;
+                                    spacing: 14px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            height: 36px;
+                                            text: "Nearby devices";
+                                            color: Theme.text;
+                                            font-size: 17px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if scanning : Rectangle {
+                                            width: 18px;
+                                            height: 36px;
+                                            SpinnerArc { y: 9px; diameter: 18px; }
+                                        }
+                                        ActionButton {
+                                            text: scanning ? "Scanning…" : "Scan";
+                                            enabled: !scanning;
+                                            btn-width: 104px;
+                                            clicked => {
+                                                root.scanning = true;
+                                                root.discover-lan();
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            width: 10px;
+                                            height: 20px;
+                                            Rectangle {
+                                                y: 5px;
+                                                width: 10px;
+                                                height: 10px;
+                                                border-radius: 5px;
+                                                background: scanning || nearby-devices.length > 0 ? Theme.dot-active : Theme.dot-idle;
+                                            }
+                                        }
+                                        Text {
+                                            height: 20px;
+                                            text: discovery-text;
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Layout 0 — Stacked.
+                                    if nearby-layout == 0 : VerticalLayout {
+                                        spacing: 12px;
+                                        Dropdown {
+                                            model: device-labels;
+                                            current-index <=> selected-device;
+                                            placeholder: "No devices found — press Scan";
+                                            enabled: device-labels.length > 0;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            Dropdown {
+                                                width: 200px;
+                                                model: ["Both ways", "Server", "Client"];
+                                                current-index <=> mode-index;
+                                                placeholder: "Role";
+                                                selected(i) => { role-picked(i); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            ActionButton {
+                                                text: connected ? "Disconnect" : "Connect";
+                                                primary: !connected;
+                                                danger: connected;
+                                                btn-width: 136px;
+                                                enabled: connected || device-labels.length > 0;
+                                                clicked => {
+                                                    if (connected) { disconnect(); } else { connect-selected(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Layout 1 — Command bar (all on one row).
+                                    if nearby-layout == 1 : HorizontalLayout {
+                                        spacing: 12px;
+                                        Dropdown {
+                                            horizontal-stretch: 1;
+                                            model: device-labels;
+                                            current-index <=> selected-device;
+                                            placeholder: "No devices found — press Scan";
+                                            enabled: device-labels.length > 0;
+                                        }
+                                        Dropdown {
+                                            width: 190px;
+                                            model: ["Both ways", "Server", "Client"];
+                                            current-index <=> mode-index;
+                                            placeholder: "Role";
+                                            selected(i) => { role-picked(i); }
+                                        }
+                                        ActionButton {
+                                            text: connected ? "Disconnect" : "Connect";
+                                            primary: !connected;
+                                            danger: connected;
+                                            btn-width: 124px;
+                                            enabled: connected || device-labels.length > 0;
+                                            clicked => {
+                                                if (connected) { disconnect(); } else { connect-selected(); }
+                                            }
+                                        }
+                                    }
+                                    // Layout 2 — Grid (tall Connect beside stacked dropdowns).
+                                    if nearby-layout == 2 : HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 12px;
+                                            horizontal-stretch: 1;
+                                            Dropdown {
+                                                model: device-labels;
+                                                current-index <=> selected-device;
+                                                placeholder: "No devices found — press Scan";
+                                                enabled: device-labels.length > 0;
+                                            }
+                                            Dropdown {
+                                                model: ["Both ways", "Server", "Client"];
+                                                current-index <=> mode-index;
+                                                placeholder: "Role";
+                                                selected(i) => { role-picked(i); }
+                                            }
+                                        }
+                                        ActionButton {
+                                            text: connected ? "Disconnect" : "Connect";
+                                            primary: !connected;
+                                            danger: connected;
+                                            btn-width: 132px;
+                                            btn-height: 84px;
+                                            enabled: connected || device-labels.length > 0;
+                                            clicked => {
+                                                if (connected) { disconnect(); } else { connect-selected(); }
+                                            }
+                                        }
+                                    }
+
+                                    // What the current role allows (plain sentence).
+                                    Text {
+                                        text: mode-index == 0 ? "Both ways — each computer can drive the other; push the pointer past the shared edge to cross."
+                                            : mode-index == 1 ? "Server — only this computer drives the other; the other cannot take control here."
+                                            : "Client — only the other computer drives this one; this computer never drives out.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Manual out-of-band path (Settings > General toggle).
+                                    if manual-enabled : Rectangle { height: 1px; background: Theme.border; }
+                                    if manual-enabled : VerticalLayout {
+                                        spacing: 12px;
+                                        SectionCaption { text: "CONNECT BY ADDRESS"; }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            TextField {
+                                                horizontal-stretch: 1;
+                                                text <=> manual-address;
+                                                placeholder: "Other computer's address (IP or IP:port)";
+                                                enabled: !connected;
+                                            }
+                                            TextField {
+                                                width: 180px;
+                                                text <=> manual-code;
+                                                placeholder: "Pairing code (optional)";
+                                                enabled: !connected;
+                                            }
+                                            ActionButton {
+                                                text: "Connect";
+                                                enabled: manual-address != "" && !connected;
+                                                btn-width: 104px;
+                                                clicked => { connect-by-address(manual-address, manual-code); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                height: 24px;
+                                                text: "This computer's pairing code";
+                                                color: Theme.muted;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Text {
+                                                height: 24px;
+                                                text: pairing-code;
+                                                color: Theme.accent-dark;
+                                                font-size: 17px;
+                                                font-weight: 700;
+                                                letter-spacing: 2px;
+                                                font-family: "Cascadia Mono, Consolas, monospace";
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if !manual-enabled : Text {
+                                        text: "Manual connect is off. Turn on Manual control in Settings > General to type an address or pairing code — everyday connecting never needs it.";
+                                        color: Theme.faint;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Computers card: This computer + connected list.
+                            VerticalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Computers";
+                                    color: Theme.text;
+                                    font-size: 19px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "This computer is always 1. Connected computers join as 2, 3, … — Ctrl+Shift+<number> jumps between them.";
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+                                    VerticalLayout {
+                                        spacing: 0px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        // This computer (number 1).
+                                        Rectangle {
+                                            height: 54px;
+                                            HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                spacing: 12px;
+                                                Rectangle {
+                                                    width: 26px;
+                                                    height: parent.height;
+                                                    NumberChip { y: (parent.height - 26px) / 2; label: "1"; accent: true; }
+                                                }
+                                                Rectangle {
+                                                    width: 10px;
+                                                    height: parent.height;
+                                                    StatusDot { y: (parent.height - 10px) / 2; active: cursor-on-local; }
+                                                }
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    Text {
+                                                        text: device-name == "" ? "This computer" : device-name;
+                                                        color: Theme.text;
+                                                        font-size: 15px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: local-address;
+                                                        color: Theme.muted;
+                                                        font-size: 13px;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                Text {
+                                                    height: parent.height;
+                                                    text: "This computer";
+                                                    color: Theme.muted;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        // Connected computers, numbered as Ctrl+Shift sees them.
+                                        for peer in connected-peers : Rectangle {
+                                            height: 54px;
+                                            Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
+                                            HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                spacing: 12px;
+                                                Rectangle {
+                                                    width: 26px;
+                                                    height: parent.height;
+                                                    NumberChip { y: (parent.height - 26px) / 2; label: peer.number + ""; }
+                                                }
+                                                Rectangle {
+                                                    width: 10px;
+                                                    height: parent.height;
+                                                    StatusDot { y: (parent.height - 10px) / 2; active: peer.driving; }
+                                                }
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    Text {
+                                                        text: peer.name == "" ? "Unnamed computer" : peer.name;
+                                                        color: Theme.text;
+                                                        font-size: 15px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                    }
+                                                    Text {
+                                                        text: peer.address;
+                                                        color: Theme.muted;
+                                                        font-size: 13px;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                if peer.driving : Text {
+                                                    height: parent.height;
+                                                    text: "Driving";
+                                                    color: Theme.accent-text;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        if connected-peers.length == 0 : Rectangle {
+                                            height: 46px;
+                                            Text {
+                                                x: 16px;
+                                                width: parent.width - 32px;
+                                                height: parent.height;
+                                                text: "No computers connected yet — pick a nearby device above and press Connect.";
+                                                color: Theme.muted;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Android controllers (only while connected, as in kvm-ui).
+                            if connected-androids.length > 0 : VerticalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Android controllers";
+                                    color: Theme.text;
+                                    font-size: 17px;
+                                    font-weight: 600;
+                                }
+                                for name in connected-androids : Rectangle {
+                                    height: 40px;
+                                    border-radius: 12px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        spacing: 12px;
+                                        Rectangle {
+                                            width: 10px;
+                                            height: parent.height;
+                                            Rectangle {
+                                                y: (parent.height - 10px) / 2;
+                                                width: 10px;
+                                                height: 10px;
+                                                border-radius: 5px;
+                                                background: #94a3b8;
+                                            }
+                                        }
+                                        Text {
+                                            height: parent.height;
+                                            text: name;
+                                            color: Theme.text;
+                                            font-size: 15px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            height: parent.height;
+                                            text: "Android controller";
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Session line + dialog previews (prototype affordance).
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    height: 36px;
+                                    text: session-text;
+                                    color: Theme.text-2;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: center;
+                                Text {
+                                    height: 32px;
+                                    text: "Preview dialogs:";
+                                    color: Theme.faint;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    text: "Pairing code";
+                                    btn-width: 108px;
+                                    clicked => { preview-dialog("outgoing"); }
+                                }
+                                ActionButton {
+                                    text: "Incoming pairing";
+                                    btn-width: 132px;
+                                    clicked => { preview-dialog("incoming-pairing"); }
+                                }
+                                ActionButton {
+                                    text: "Link request";
+                                    btn-width: 108px;
+                                    clicked => { preview-dialog("incoming-link"); }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            // ================= DEVICES (spatial arrangement) =================
+            if view == "devices" : PageScroll {
+                Rectangle {
+                    width: parent.width;
+                    height: devices-row.preferred-height + 48px;
+                    devices-row := HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        devices-col := VerticalLayout {
+                            width: min(980px, root.width - 64px);
+                            spacing: 20px;
+                            padding-top: 24px;
+                            padding-bottom: 24px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "Devices";
+                                    color: Theme.text;
+                                    font-size: 28px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "Arrange your screens exactly as they sit on your desk. Push the pointer through a shared edge to cross; push it back the same way to return.";
+                                    color: Theme.muted;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Arrangement canvas.
+                            Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            height: 24px;
+                                            text: "Screen arrangement";
+                                            color: Theme.text;
+                                            font-size: 17px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if selected-peer-fp != "" : Text {
+                                            height: 24px;
+                                            text: "Selected: " + selected-peer-name;
+                                            color: Theme.accent-text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 304px;
+                                        border-radius: 12px;
+                                        background: #fcfdfc;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        clip: true;
+                                        // Desk grid lines (3 x 2 cells).
+                                        for c in 2 : Rectangle {
+                                            x: parent.width * (c + 1) / 3;
+                                            y: 0px;
+                                            width: 1px;
+                                            height: parent.height;
+                                            background: Theme.border;
+                                        }
+                                        Rectangle {
+                                            y: parent.height / 2;
+                                            width: parent.width;
+                                            height: 1px;
+                                            background: Theme.border;
+                                        }
+                                        for peer[i] in grid-peers : MonitorCard {
+                                            x: 12px + peer.col * ((parent.width - 24px) / 3) + 6px;
+                                            y: 12px + peer.row * ((parent.height - 24px) / 2) + 6px;
+                                            width: (parent.width - 24px) / 3 - 12px;
+                                            height: (parent.height - 24px) / 2 - 12px;
+                                            name: peer.name;
+                                            sub: peer.address;
+                                            number-text: (i + 1) + "";
+                                            is-self: peer.is-self;
+                                            active: peer.active;
+                                            selected: peer.fingerprint == selected-peer-fp;
+                                            edge-left: peer.edge-left;
+                                            edge-right: peer.edge-right;
+                                            edge-top: peer.edge-top;
+                                            edge-bottom: peer.edge-bottom;
+                                            tapped => { select-grid-peer(peer.fingerprint); }
+                                        }
+                                        if grid-peers.length == 0 : Text {
+                                            y: parent.height / 2 - 12px;
+                                            width: parent.width;
+                                            height: 24px;
+                                            text: "No linked screens yet — pair a computer first.";
+                                            color: Theme.muted;
+                                            font-size: 15px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Select a screen to see its crossing edges. A lit green bar on an edge means the pointer crosses there, to the neighbour in that direction.";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Arrangement controls.
+                            Rectangle {
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 14px;
+                                    SettingRow {
+                                        label: "Crossing edges";
+                                        description: edge-mode-index == 0 ? "Single — only the facing edges connect, like sliding between monitors on one desk." : "Mirror — both horizontal edges of this computer cross to the other (wraparound desk).";
+                                        SegmentedControl {
+                                            width: 212px;
+                                            labels: ["Single", "Mirror"];
+                                            current-index <=> edge-mode-index;
+                                            picked(i) => { notice(i == 0 ? "Single-edge crossings" : "Mirror-edge crossings"); }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: Theme.border; }
+                                    SettingRow {
+                                        label: "Multi-node grid";
+                                        description: multi-node ? "Up to 15 computers on a 5 × 3 grid — place every screen where it really is." : "Two-device mode: one keyboard and mouse shared between two computers.";
+                                        ToggleSwitch {
+                                            checked <=> multi-node;
+                                            toggled => { notice(self.checked ? "Multi-node grid on" : "Multi-node grid off"); }
+                                        }
+                                    }
+                                    if multi-node : Rectangle { height: 1px; background: Theme.border; }
+                                    if multi-node : SettingRow {
+                                        label: "Mesh mode";
+                                        description: "Who may drive whom across the whole grid.";
+                                        SegmentedControl {
+                                            width: 300px;
+                                            labels: ["Both ways", "One server", "Clients"];
+                                            current-index <=> mesh-mode-index;
+                                            picked(i) => { notice(i == 0 ? "Mesh: both ways" : i == 1 ? "Mesh: one server" : "Mesh: clients"); }
+                                        }
+                                    }
+                                    if multi-node : SettingRow {
+                                        label: "Configure grid";
+                                        description: "Open the 5 × 3 editor: pick a screen, then click a cell to place it there.";
+                                        ActionButton {
+                                            text: "Configure grid";
+                                            primary: true;
+                                            btn-width: 132px;
+                                            clicked => { grid-open = true; }
+                                        }
+                                    }
+                                    if multi-node : SettingRow {
+                                        label: "Horizontal edges (left / right)";
+                                        ToggleSwitch { checked <=> multi-h-edges; }
+                                    }
+                                    if multi-node : SettingRow {
+                                        label: "Vertical edges (top / bottom)";
+                                        ToggleSwitch { checked <=> multi-v-edges; }
+                                    }
+                                    if multi-node : SettingRow {
+                                        label: "Wrap around outer edges";
+                                        description: "Push off a bare outer edge and the pointer re-enters the opposite edge of that row or column. Off: outer edges clamp, like a real desk edge.";
+                                        ToggleSwitch { checked <=> wrap-edges; }
+                                    }
+                                    Rectangle { height: 1px; background: Theme.border; }
+                                    SettingRow {
+                                        label: "Allowed connections";
+                                        description: "Saved computers, rename / remove, and add-by-scan live in Settings > Devices.";
+                                        ActionButton {
+                                            text: "Manage";
+                                            btn-width: 104px;
+                                            clicked => {
+                                                settings-tab = "devices";
+                                                view = "settings";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            // ================= SETTINGS =================
+            if view == "settings" : VerticalLayout {
+                spacing: 0px;
+                // Fixed header: title + section segmented control.
+                Rectangle {
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        VerticalLayout {
+                            width: min(980px, root.width - 64px);
+                            padding-top: 24px;
+                            spacing: 14px;
+                            Text {
+                                text: "Settings";
+                                color: Theme.text;
+                                font-size: 28px;
+                                font-weight: 700;
+                            }
+                            SegmentedControl {
+                                width: 364px;
+                                labels: ["General", "Devices", "Advanced"];
+                                current-index: settings-tab == "general" ? 0 : settings-tab == "devices" ? 1 : 2;
+                                picked(i) => { settings-tab = i == 0 ? "general" : i == 1 ? "devices" : "advanced"; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+
+                // ---- Settings > General ----
+                if settings-tab == "general" : PageScroll {
+                    Rectangle {
+                        width: parent.width;
+                        height: gen-row.preferred-height + 48px;
+                        gen-row := HorizontalLayout {
+                            Rectangle { horizontal-stretch: 1; }
+                            gen-col := VerticalLayout {
+                                width: min(980px, root.width - 64px);
+                                spacing: 14px;
+                                padding-top: 20px;
+                                padding-bottom: 24px;
+
+                                SectionCaption { text: "THIS COMPUTER"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        SettingRow {
+                                            label: "Computer name";
+                                            description: "How other computers see this one on the network.";
+                                            TextField {
+                                                width: 230px;
+                                                text <=> device-name;
+                                                placeholder: "friendly name";
+                                            }
+                                            ActionButton {
+                                                text: "Save";
+                                                btn-width: 84px;
+                                                clicked => { notice("Computer name saved"); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Address";
+                                            description: "Where other computers reach this one.";
+                                            Text {
+                                                height: 36px;
+                                                text: local-address;
+                                                color: Theme.muted;
+                                                font-size: 14px;
+                                                font-family: "Cascadia Mono, Consolas, monospace";
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "CONTROL & INPUT"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        SettingRow {
+                                            label: "Control login, lock and startup screens";
+                                            description: "Let a linked computer reach this one even at the login screen.";
+                                            ToggleSwitch {
+                                                checked <=> lock-screen-control;
+                                                toggled => { notice("Lock-screen control " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Switch computers with Ctrl+Shift+number";
+                                            ToggleSwitch {
+                                                checked <=> hotkey-switch;
+                                                toggled => { notice("Hotkey switching " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Reverse scroll on the other computer";
+                                            ToggleSwitch {
+                                                checked <=> reverse-scroll;
+                                                toggled => { notice("Reverse scroll " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "CLIPBOARD"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        SettingRow {
+                                            label: "Sync text clipboard";
+                                            description: "Text (and small files) copy and paste between linked computers automatically.";
+                                            ToggleSwitch {
+                                                checked <=> clipboard-enabled;
+                                                toggled => { notice("Clipboard sync " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Clipboard limit (MB)";
+                                            description: "Updates larger than this stay on the computer that made them.";
+                                            TextField {
+                                                width: 76px;
+                                                text <=> clipboard-max-mb;
+                                                placeholder: "8";
+                                            }
+                                            ActionButton {
+                                                text: "Save";
+                                                btn-width: 84px;
+                                                clicked => { notice("Clipboard limit saved"); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "AUTOMATION"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        SettingRow {
+                                            label: "Find nearby computers";
+                                            description: "Automatically list TheKVM computers on your network. Listing only — never connects by itself.";
+                                            ToggleSwitch {
+                                                checked <=> auto-discover;
+                                                toggled => { notice("Auto-discovery " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Manual control";
+                                            description: "Allow typed addresses and pairing codes on the Connect page. Auto-connect never needs this.";
+                                            ToggleSwitch {
+                                                checked <=> manual-enabled;
+                                                toggled => { notice("Manual control " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Start when I log in";
+                                            ToggleSwitch {
+                                                checked <=> autostart;
+                                                toggled => { notice(self.checked ? "Will start at login" : "Removed from login start"); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Reconnect at startup";
+                                            description: "Reconnect to the last linked computer when the app opens.";
+                                            ToggleSwitch {
+                                                checked <=> auto-connect;
+                                                toggled => { notice("Reconnect at startup " + (self.checked ? "on" : "off")); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "APPEARANCE & LAYOUT"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        SettingRow {
+                                            label: "Light theme";
+                                            description: "Variant A ships the light minimal theme only (white canvas, green accent).";
+                                            ToggleSwitch {
+                                                checked: true;
+                                                enabled: false;
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        SettingRow {
+                                            label: "Nearby devices layout";
+                                            description: "How the Connect card arranges device, role and Connect.";
+                                            SegmentedControl {
+                                                width: 300px;
+                                                labels: ["Stacked", "Command bar", "Grid"];
+                                                current-index <=> nearby-layout;
+                                                picked(i) => { notice("Nearby layout: " + (i == 0 ? "Stacked" : i == 1 ? "Command bar" : "Grid")); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Logs disclosure.
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        padding-top: 4px;
+                                        padding-bottom: 14px;
+                                        spacing: 12px;
+                                        DisclosureRow {
+                                            label: "Logs";
+                                            open: logs-open;
+                                            clicked => {
+                                                logs-open = !logs-open;
+                                                if (logs-open) { refresh-logs(); }
+                                            }
+                                        }
+                                        if logs-open : HorizontalLayout {
+                                            spacing: 8px;
+                                            ActionButton { text: "All"; primary: log-level == 0; btn-width: 64px; clicked => { log-level = 0; refresh-logs(); } }
+                                            ActionButton { text: "Info"; primary: log-level == 1; btn-width: 64px; clicked => { log-level = 1; refresh-logs(); } }
+                                            ActionButton { text: "Warning"; primary: log-level == 2; btn-width: 88px; clicked => { log-level = 2; refresh-logs(); } }
+                                            ActionButton { text: "Error"; primary: log-level == 3; btn-width: 72px; clicked => { log-level = 3; refresh-logs(); } }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            ActionButton { text: "Refresh"; btn-width: 84px; clicked => { refresh-logs(); } }
+                                            ActionButton { text: "Open log folder"; btn-width: 118px; clicked => { notice("Log folder opens with backend wiring (stub)"); } }
+                                        }
+                                        if logs-open && logs-path != "" : Text {
+                                            text: logs-path;
+                                            color: Theme.faint;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                        if logs-open : Rectangle {
+                                            height: 220px;
+                                            border-radius: 12px;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            clip: true;
+                                            Flickable {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                interactive: true;
+                                                viewport-width: self.width;
+                                                viewport-x: 0px;
+                                                viewport-height: logs-body.height;
+                                                logs-body := Rectangle {
+                                                    width: parent.width;
+                                                    height: logs-text-el.preferred-height + 20px;
+                                                    background: transparent;
+                                                    logs-text-el := Text {
+                                                        x: 12px;
+                                                        y: 10px;
+                                                        width: parent.width - 24px;
+                                                        text: logs-text;
+                                                        color: Theme.text-2;
+                                                        font-size: 13px;
+                                                        font-family: "Cascadia Mono, Consolas, monospace";
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Guide entry (last row of General, as in kvm-ui).
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 3px;
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: "Guide";
+                                                color: Theme.text;
+                                                font-size: 15px;
+                                                font-weight: 500;
+                                            }
+                                            Text {
+                                                text: "A one-minute graphical tour: Both ways / Server / Client, Single vs Mirror edge, and several computers.";
+                                                color: Theme.muted;
+                                                font-size: 13px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        ActionButton {
+                                            text: "Open guide";
+                                            primary: true;
+                                            btn-width: 112px;
+                                            clicked => {
+                                                guide-return-view = "settings";
+                                                guide-page = 0;
+                                                view = "guide";
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-alignment: center;
+                                    text: "TheKVM Variant A · version " + app-version;
+                                    color: Theme.faint;
+                                    font-size: 13px;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+
+                // ---- Settings > Devices (allowed connections) ----
+                if settings-tab == "devices" : PageScroll {
+                    Rectangle {
+                        width: parent.width;
+                        height: sdev-row.preferred-height + 48px;
+                        sdev-row := HorizontalLayout {
+                            Rectangle { horizontal-stretch: 1; }
+                            sdev-col := VerticalLayout {
+                                width: min(980px, root.width - 64px);
+                                spacing: 14px;
+                                padding-top: 20px;
+                                padding-bottom: 24px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        height: 36px;
+                                        text: "Allowed connections";
+                                        color: Theme.text;
+                                        font-size: 19px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if scanning : Rectangle {
+                                        width: 18px;
+                                        height: 36px;
+                                        SpinnerArc { y: 9px; diameter: 18px; }
+                                    }
+                                    ActionButton {
+                                        text: scanning ? "Scanning…" : "Scan";
+                                        enabled: !scanning;
+                                        btn-width: 104px;
+                                        clicked => {
+                                            root.scanning = true;
+                                            discover-lan();
+                                        }
+                                    }
+                                    SquareIconButton {
+                                        glyph: "+";
+                                        aria-label: "Add a nearby computer";
+                                        clicked => {
+                                            discovery-open = !discovery-open;
+                                            if (discovery-open && !scanning) {
+                                                scanning = true;
+                                                discover-lan();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Discovery sheet.
+                                if discovery-open : Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 12px;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            RadarMini { sweeping: scanning; y: 0px; }
+                                            Text {
+                                                height: 46px;
+                                                text: nearby-devices.length == 0 ? (scanning ? "" : "No devices found yet") : nearby-devices.length == 1 ? "1 device found" : nearby-devices.length + " devices found";
+                                                color: Theme.text-2;
+                                                font-size: 15px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            SquareIconButton {
+                                                glyph: "×";
+                                                aria-label: "Close discovery";
+                                                clicked => { discovery-open = false; }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Tap a device to connect it — approval still happens on both screens.";
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                        }
+                                        for dev[i] in nearby-devices : Rectangle {
+                                            height: 46px;
+                                            border-radius: 11px;
+                                            background: dev-hit.has-hover ? Theme.hover : Theme.surface;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            HorizontalLayout {
+                                                padding-left: 14px;
+                                                padding-right: 14px;
+                                                spacing: 12px;
+                                                Rectangle {
+                                                    width: 10px;
+                                                    height: parent.height;
+                                                    StatusDot { y: (parent.height - 10px) / 2; active: false; }
+                                                }
+                                                Text {
+                                                    height: parent.height;
+                                                    text: dev.name;
+                                                    color: Theme.text;
+                                                    font-size: 15px;
+                                                    font-weight: 500;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    height: parent.height;
+                                                    text: dev.address;
+                                                    color: Theme.muted;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    height: parent.height;
+                                                    text: "Connect";
+                                                    color: Theme.accent-text;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            dev-hit := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    discovery-open = false;
+                                                    selected-device = i;
+                                                    connect-selected();
+                                                }
+                                            }
+                                            accessible-role: button;
+                                            accessible-label: dev.name;
+                                        }
+                                        if !scanning && nearby-devices.length == 0 : Text {
+                                            text: "Press Scan to search again. Make sure TheKVM is open on the other computer.";
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Trusted peers list.
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    clip: true;
+                                    VerticalLayout {
+                                        spacing: 0px;
+                                        padding-top: 4px;
+                                        padding-bottom: 4px;
+                                        for peer[i] in trusted-peers : VerticalLayout {
+                                            spacing: 0px;
+                                            Rectangle {
+                                                height: 54px;
+                                                HorizontalLayout {
+                                                    padding-left: 16px;
+                                                    padding-right: 10px;
+                                                    spacing: 12px;
+                                                    Rectangle {
+                                                        width: 26px;
+                                                        height: parent.height;
+                                                        NumberChip { y: (parent.height - 26px) / 2; label: (i + 1) + ""; }
+                                                    }
+                                                    Rectangle {
+                                                        width: 10px;
+                                                        height: parent.height;
+                                                        StatusDot { y: (parent.height - 10px) / 2; active: peer.active; }
+                                                    }
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        Text {
+                                                            text: peer.name == "" ? "Unnamed computer" : peer.name;
+                                                            color: Theme.text;
+                                                            font-size: 15px;
+                                                            font-weight: 600;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: peer.address == "" ? (peer.is-android ? "Android controller" : "—") : peer.address;
+                                                            color: Theme.muted;
+                                                            font-size: 13px;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                    if peer.connected : Rectangle {
+                                                        width: conn-pill.preferred-width;
+                                                        height: parent.height;
+                                                        conn-pill := Rectangle {
+                                                            y: (parent.height - 24px) / 2;
+                                                            width: conn-label.preferred-width + 18px;
+                                                            height: 24px;
+                                                            border-radius: 12px;
+                                                            background: Theme.accent-bg;
+                                                            border-width: 1px;
+                                                            border-color: Theme.accent-border;
+                                                            conn-label := Text {
+                                                                x: 9px;
+                                                                height: parent.height;
+                                                                text: "Connected";
+                                                                color: Theme.accent-text;
+                                                                font-size: 12px;
+                                                                font-weight: 600;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        width: 36px;
+                                                        height: parent.height;
+                                                        SquareIconButton {
+                                                            y: (parent.height - 36px) / 2;
+                                                            glyph: "•••";
+                                                            aria-label: "More actions for " + peer.name;
+                                                            clicked => {
+                                                                row-menu-fp = row-menu-fp == peer.fingerprint ? "" : peer.fingerprint;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // Overflow actions row.
+                                            if row-menu-fp == peer.fingerprint : HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                padding-bottom: 10px;
+                                                spacing: 8px;
+                                                ActionButton {
+                                                    text: "Details";
+                                                    btn-width: 92px;
+                                                    clicked => {
+                                                        details-peer-fp = details-peer-fp == peer.fingerprint ? "" : peer.fingerprint;
+                                                        row-menu-fp = "";
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    text: "Rename";
+                                                    btn-width: 92px;
+                                                    clicked => {
+                                                        rename-fp = peer.fingerprint;
+                                                        rename-name = peer.name;
+                                                        row-menu-fp = "";
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    text: "Copy address";
+                                                    btn-width: 118px;
+                                                    clicked => {
+                                                        row-menu-fp = "";
+                                                        notice("Address copied (stub: clipboard wiring)");
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    text: "Remove";
+                                                    danger: true;
+                                                    btn-width: 92px;
+                                                    clicked => {
+                                                        pending-delete-fp = peer.fingerprint;
+                                                        row-menu-fp = "";
+                                                    }
+                                                }
+                                            }
+                                            // Expanded details.
+                                            if details-peer-fp == peer.fingerprint : HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                padding-bottom: 12px;
+                                                Rectangle {
+                                                    border-radius: 11px;
+                                                    background: Theme.surface-2;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border;
+                                                    horizontal-stretch: 1;
+                                                    VerticalLayout {
+                                                        padding: 12px;
+                                                        spacing: 5px;
+                                                        Text {
+                                                            text: "Address  ·  " + (peer.address == "" ? "unknown" : peer.address);
+                                                            color: Theme.text-2;
+                                                            font-size: 14px;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        Text {
+                                                            text: "Fingerprint  ·  " + (peer.fingerprint == "" ? "unknown" : peer.fingerprint);
+                                                            color: Theme.muted;
+                                                            font-size: 12px;
+                                                            font-family: "Cascadia Mono, Consolas, monospace";
+                                                            wrap: word-wrap;
+                                                        }
+                                                        Text {
+                                                            text: "Kind  ·  " + (peer.is-android ? "Android controller" : "Computer") + "      Trust  ·  Allowed";
+                                                            color: Theme.muted;
+                                                            font-size: 13px;
+                                                            wrap: word-wrap;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // Rename editor.
+                                            if rename-fp == peer.fingerprint : HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                padding-bottom: 12px;
+                                                spacing: 10px;
+                                                TextField {
+                                                    horizontal-stretch: 1;
+                                                    text <=> rename-name;
+                                                    placeholder: "Friendly name";
+                                                }
+                                                ActionButton {
+                                                    text: "Save";
+                                                    primary: true;
+                                                    btn-width: 84px;
+                                                    enabled: rename-name != "";
+                                                    clicked => {
+                                                        save-rename(peer.fingerprint, rename-name);
+                                                        rename-fp = "";
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    text: "Cancel";
+                                                    btn-width: 84px;
+                                                    clicked => { rename-fp = ""; }
+                                                }
+                                            }
+                                            // Remove confirmation (inline, red outline).
+                                            if pending-delete-fp == peer.fingerprint : HorizontalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                padding-bottom: 12px;
+                                                Rectangle {
+                                                    border-radius: 11px;
+                                                    background: Theme.danger-bg;
+                                                    border-width: 1px;
+                                                    border-color: Theme.danger-border;
+                                                    horizontal-stretch: 1;
+                                                    VerticalLayout {
+                                                        padding: 14px;
+                                                        spacing: 8px;
+                                                        Text {
+                                                            text: "Remove " + (peer.name == "" ? "Unnamed computer" : peer.name) + "?";
+                                                            color: Theme.text;
+                                                            font-size: 15px;
+                                                            font-weight: 600;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        Text {
+                                                            text: "This computer will no longer be allowed to connect automatically.";
+                                                            color: Theme.muted;
+                                                            font-size: 13px;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        HorizontalLayout {
+                                                            alignment: end;
+                                                            spacing: 8px;
+                                                            ActionButton {
+                                                                text: "Cancel";
+                                                                btn-width: 92px;
+                                                                clicked => { pending-delete-fp = ""; }
+                                                            }
+                                                            ActionButton {
+                                                                text: "Delete";
+                                                                danger: true;
+                                                                btn-width: 92px;
+                                                                clicked => { remove-trusted(peer.fingerprint); }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if i < trusted-peers.length - 1 : Rectangle {
+                                                height: 1px;
+                                                background: Theme.border;
+                                            }
+                                        }
+                                        if trusted-peers.length == 0 : Rectangle {
+                                            height: 52px;
+                                            Text {
+                                                x: 16px;
+                                                width: parent.width - 32px;
+                                                height: parent.height;
+                                                text: "No computers yet. Press + to add one, or Scan to find some.";
+                                                color: Theme.muted;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Removing a computer revokes its trust on this machine only. The other computer must pair again to reconnect.";
+                                    color: Theme.faint;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+
+                // ---- Settings > Advanced ----
+                if settings-tab == "advanced" : PageScroll {
+                    Rectangle {
+                        width: parent.width;
+                        height: adv-row.preferred-height + 48px;
+                        adv-row := HorizontalLayout {
+                            Rectangle { horizontal-stretch: 1; }
+                            adv-col := VerticalLayout {
+                                width: min(980px, root.width - 64px);
+                                spacing: 14px;
+                                padding-top: 20px;
+                                padding-bottom: 24px;
+
+                                SectionCaption { text: "IDENTITY"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        Text {
+                                            text: "This computer's fingerprint";
+                                            color: Theme.text;
+                                            font-size: 15px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: fingerprint == "" ? "…" : fingerprint;
+                                            color: Theme.text-2;
+                                            font-size: 12px;
+                                            font-family: "Cascadia Mono, Consolas, monospace";
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Compare this fingerprint with the other computer's screen before trusting a pairing (the six-digit code on the pairing dialog is derived from both fingerprints).";
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "TRUSTED COMPUTERS"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: trusted-advanced-text == "" ? "No trusted computers yet." : trusted-advanced-text;
+                                            color: Theme.muted;
+                                            font-size: 13px;
+                                            font-family: "Cascadia Mono, Consolas, monospace";
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                SectionCaption { text: "MANAGE"; }
+                                Rectangle {
+                                    border-radius: 16px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            TextField {
+                                                horizontal-stretch: 1;
+                                                text <=> revoke-fingerprint;
+                                                placeholder: "Fingerprint to remove";
+                                            }
+                                            ActionButton {
+                                                text: "Remove";
+                                                danger: true;
+                                                enabled: revoke-fingerprint != "";
+                                                btn-width: 104px;
+                                                clicked => { revoke-by-fingerprint(revoke-fingerprint); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            TextField {
+                                                horizontal-stretch: 1;
+                                                text <=> startup-address;
+                                                placeholder: "Startup address (auto-connect target)";
+                                            }
+                                            ActionButton {
+                                                text: "Save";
+                                                btn-width: 84px;
+                                                clicked => { notice("Startup address saved (stub)"); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            TextField {
+                                                horizontal-stretch: 1;
+                                                text <=> layout-path;
+                                                placeholder: "Layout file";
+                                            }
+                                            ActionButton {
+                                                text: "Import";
+                                                btn-width: 92px;
+                                                enabled: layout-path != "";
+                                                clicked => { notice("Layout import arrives with backend wiring (stub)"); }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border; }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                height: 36px;
+                                                text: "TheKVM Variant A · version " + app-version;
+                                                color: Theme.muted;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            ActionButton {
+                                                text: "Open log folder";
+                                                btn-width: 128px;
+                                                clicked => { notice("Log folder opens with backend wiring (stub)"); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+            }
+
+            // ================= GUIDE =================
+            if view == "guide" : VerticalLayout {
+                spacing: 0px;
+                Rectangle {
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        VerticalLayout {
+                            width: min(980px, root.width - 64px);
+                            padding-top: 20px;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 36px;
+                                    height: 36px;
+                                    border-radius: 9px;
+                                    background: guide-back-hit.has-hover ? Theme.hover : transparent;
+                                    Path {
+                                        x: 11px;
+                                        y: 10px;
+                                        width: 14px;
+                                        height: 16px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        stroke: Theme.text;
+                                        stroke-width: 2.4px;
+                                        stroke-line-cap: round;
+                                        stroke-line-join: round;
+                                        fill: transparent;
+                                        commands: "M 15 4 L 7 12 L 15 20";
+                                    }
+                                    guide-back-hit := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { view = guide-return-view; }
+                                    }
+                                    accessible-role: button;
+                                    accessible-label: "Close guide";
+                                }
+                                Text {
+                                    height: 36px;
+                                    text: "Guide";
+                                    color: Theme.text;
+                                    font-size: 24px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    height: 36px;
+                                    text: (guide-page + 1) + " / 6";
+                                    color: Theme.muted;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                PageScroll {
+                    vertical-stretch: 1;
+                    Rectangle {
+                        width: parent.width;
+                        height: guide-row.preferred-height + 48px;
+                        guide-row := HorizontalLayout {
+                            Rectangle { horizontal-stretch: 1; }
+                            guide-col := VerticalLayout {
+                                width: min(980px, root.width - 64px);
+                                spacing: 16px;
+                                padding-top: 20px;
+                                padding-bottom: 24px;
+                                alignment: start;
+
+                                // Page 1 — welcome + radar (first-run content).
+                                if guide-page == 0 : WelcomePanel {
+                                    device-name: device-name;
+                                    scanning: scanning;
+                                    found: nearby-devices.length;
+                                }
+
+                                // Page 2 — connect in 30 seconds.
+                                if guide-page == 1 : VerticalLayout {
+                                    spacing: 16px;
+                                    alignment: start;
+                                    Text { text: "Connect in 30 seconds"; color: Theme.text; font-size: 28px; font-weight: 700; }
+                                    StepRow {
+                                        number-text: "1";
+                                        Text { text: "Press Scan on the Connect page. Nearby computers appear in the list."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                                    }
+                                    StepRow {
+                                        number-text: "2";
+                                        Text { text: "Pick the computer and press Connect. Compare the six-digit code on both screens — approve only if they match."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                                    }
+                                    StepRow {
+                                        number-text: "3";
+                                        Text { text: "Arrange the screens on the Devices page if needed, then push the pointer through the shared edge. Push it back through the same edge to return."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                                    }
+                                    Text { text: "Typed IP addresses and pairing codes live behind Manual control in Settings > General — everyday connecting never needs them."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                }
+
+                                // Page 3 — roles.
+                                if guide-page == 2 : VerticalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    Text { text: "Both ways, Server or Client"; color: Theme.text; font-size: 28px; font-weight: 700; }
+                                    Text { text: "The role dropdown on the Connect page decides who may drive whom. Each computer sets its own role:"; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    for role[i] in ["Both ways", "Server", "Client"] : Rectangle {
+                                        border-radius: 14px;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: i == mode-index ? Theme.accent-border : Theme.border;
+                                        HorizontalLayout {
+                                            padding: 18px;
+                                            spacing: 16px;
+                                            Text {
+                                                width: 130px;
+                                                text: role;
+                                                color: Theme.text;
+                                                font-size: 17px;
+                                                font-weight: 700;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: i == 0 ? "Each computer can drive the other. Push the pointer past the shared edge in either direction and control crosses. This is the everyday choice for two desk computers."
+                                                    : i == 1 ? "Only THIS computer drives the other. The other stays a screen you reach into — it can never take your pointer. Use this on the computer whose keyboard and mouse you sit at."
+                                                    : "Only the OTHER computer drives this one. This computer never hands control out — it simply receives the pointer at its edge. Use this on a spare or headless machine.";
+                                                color: Theme.muted;
+                                                font-size: 14px;
+                                                wrap: word-wrap;
+                                            }
+                                            if i == mode-index : Text {
+                                                text: "Yours now";
+                                                color: Theme.accent-text;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                            }
+                                        }
+                                    }
+                                    Text { text: "Tip: read the sentence under the role dropdown on the Connect page — it always says what the current role allows."; color: Theme.accent-text; font-size: 14px; wrap: word-wrap; }
+                                }
+
+                                // Page 4 — Single vs Mirror edge.
+                                if guide-page == 3 : VerticalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    Text { text: "Single edge or Mirror edge"; color: Theme.text; font-size: 28px; font-weight: 700; }
+                                    Text { text: "Single edge — only the facing edges connect. The pointer crosses where the two screens touch, like sliding between monitors on one desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 26px;
+                                        MonitorCard { width: 168px; height: 132px; name: "Left screen"; sub: "This computer"; number-text: "1"; is-self: true; active: cursor-on-local; edge-right: true; }
+                                        Rectangle {
+                                            width: 36px; height: 132px;
+                                            Path { x: 2px; y: 59px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent-strong; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
+                                        }
+                                        MonitorCard { width: 168px; height: 132px; name: "Right screen"; sub: "Linked computer"; number-text: "2"; edge-left: true; }
+                                    }
+                                    Text { text: "Mirror (double) edge — BOTH horizontal edges of this computer cross to the other computer (and back). Pushing off the far edge wraps around to the other screen's far edge. Choose this when the computers are not physically side by side, or for a wraparound desk."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 26px;
+                                        MonitorCard { width: 168px; height: 132px; name: "Left screen"; sub: "This computer"; number-text: "1"; is-self: true; active: cursor-on-local; edge-left: true; edge-right: true; }
+                                        Rectangle {
+                                            width: 36px; height: 132px;
+                                            Path { x: 2px; y: 59px; width: 32px; height: 14px; viewbox-width: 32; viewbox-height: 14; stroke: Theme.accent-strong; stroke-width: 2.4px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; commands: "M 2 7 H 28 M 28 7 L 21 1 M 28 7 L 21 13"; }
+                                        }
+                                        MonitorCard { width: 168px; height: 132px; name: "Right screen"; sub: "Linked computer"; number-text: "2"; edge-left: true; edge-right: true; }
+                                    }
+                                    Text { text: "On the Devices page, the lit green bars on each screen show exactly which edges cross."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                }
+
+                                // Page 5 — spatial mode.
+                                if guide-page == 4 : VerticalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    Text { text: "Spatial mode: several computers in a grid"; color: Theme.text; font-size: 28px; font-weight: 700; }
+                                    Text { text: "Turn on Multi-node on the Devices page and place every computer where it really is — left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 × 2 grid; three in an L-shape works the same way."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 10px;
+                                        MonitorCard { width: 160px; height: 124px; name: "Computer 1"; sub: "Top-left"; number-text: "1"; edge-bottom: true; edge-right: true; }
+                                        Rectangle { width: 36px; height: 124px; }
+                                        MonitorCard { width: 160px; height: 124px; name: "Computer 2"; sub: "Top-right"; number-text: "2"; edge-left: true; edge-bottom: true; }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 10px;
+                                        MonitorCard { width: 160px; height: 124px; name: "Your computer"; sub: "This PC · bottom-left"; number-text: "3"; is-self: true; active: cursor-on-local; edge-top: true; edge-right: true; }
+                                        Rectangle { width: 36px; height: 124px; }
+                                        MonitorCard { width: 160px; height: 124px; name: "Computer 4"; sub: "Bottom-right"; number-text: "4"; edge-left: true; edge-top: true; }
+                                    }
+                                    Text { text: "From this computer: push UP to cross to computer 1, RIGHT to computer 4. The same works in reverse — every lit edge crosses both ways."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                    SettingRow {
+                                        label: "Horizontal edges (left / right)";
+                                        ToggleSwitch { checked: true; enabled: false; }
+                                    }
+                                    SettingRow {
+                                        label: "Vertical edges (top / bottom)";
+                                        ToggleSwitch { checked: true; enabled: false; }
+                                    }
+                                    SettingRow {
+                                        label: "Wrap around outer edges";
+                                        description: "On: pushing off a bare outer edge re-enters the opposite edge of that row or column. Off: outer edges clamp, like a real desk.";
+                                        ToggleSwitch { checked: true; enabled: false; }
+                                    }
+                                    Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4… jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                }
+
+                                // Page 6 — everyday tips.
+                                if guide-page == 5 : VerticalLayout {
+                                    spacing: 14px;
+                                    alignment: start;
+                                    Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 28px; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General > Clipboard."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Lock & login screens: the “Control login, lock and startup screens” switch (Settings > General) lets a linked computer reach this one even at the login screen — off by default."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                                    Text { text: "That is everything. Press Start — the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                // Guide footer.
+                Rectangle {
+                    height: 64px;
+                    background: Theme.surface;
+                    Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.border; }
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        HorizontalLayout {
+                            width: min(980px, root.width - 64px);
+                            padding-top: 14px;
+                            spacing: 10px;
+                            ActionButton {
+                                text: "Back";
+                                btn-width: 92px;
+                                enabled: guide-page > 0;
+                                clicked => { guide-page = guide-page - 1; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            ActionButton {
+                                text: "Skip tour";
+                                btn-width: 100px;
+                                clicked => { view = guide-return-view; }
+                            }
+                            ActionButton {
+                                text: guide-page == 5 ? "Start using TheKVM" : "Next";
+                                primary: true;
+                                btn-width: guide-page == 5 ? 168px : 96px;
+                                clicked => {
+                                    if (guide-page < 5) {
+                                        guide-page = guide-page + 1;
+                                    } else {
+                                        view = guide-return-view;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            // ================= FIRST-RUN ONBOARDING =================
+            if view == "onboarding" : PageScroll {
+                Rectangle {
+                    width: parent.width;
+                    height: onb-row.preferred-height + 48px;
+                    onb-row := HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        onb-col := VerticalLayout {
+                            width: min(820px, root.width - 64px);
+                            spacing: 20px;
+                            padding-top: 24px;
+                            padding-bottom: 24px;
+                            alignment: start;
+                            // Canonical logo mark (cropped from packaging
+                            // logo.png; aspect-matched box so it never
+                            // stretches) on a white hero card.
+                            Rectangle {
+                                height: 138px;
+                                border-radius: 16px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                Image {
+                                    x: (parent.width - 320px) / 2;
+                                    y: (parent.height - 119px) / 2;
+                                    width: 320px;
+                                    height: 119px;
+                                    source: @image-url("../assets/logo-mark.png");
+                                }
+                            }
+                            WelcomePanel {
+                                device-name: device-name;
+                                scanning: scanning;
+                                found: nearby-devices.length;
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                ActionButton {
+                                    text: "Take the full tour";
+                                    btn-width: 148px;
+                                    clicked => {
+                                        guide-return-view = "connect";
+                                        guide-page = 1;
+                                        view = "guide";
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                ActionButton {
+                                    text: "Get started";
+                                    primary: true;
+                                    btn-width: 132px;
+                                    clicked => { view = "connect"; }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+        }
+    }
+
+    // =====================================================================
+    // Overlays: pairing / link approval dialogs, grid editor, toast.
+    // Conditional (not hidden) so a closed overlay costs zero layout.
+    // =====================================================================
+
+    // ---- pairing & link approval dialog --------------------------------
+    if dialog-kind != "" : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #11182773;
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { cancel-dialog(); }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(470px, root.width - 48px);
+            height: dialog-kind == "outgoing" ? 360px : dialog-kind == "incoming-link" ? 318px : 408px;
+            border-radius: 18px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            // Clicks on the card itself must not fall through to the dim.
+            TouchArea { clicked => { } }
+            VerticalLayout {
+                padding: 26px;
+                spacing: 12px;
+                SectionCaption {
+                    text: dialog-kind == "outgoing" ? "PAIRING"
+                        : dialog-kind == "incoming-pairing" ? "INCOMING PAIRING" : "LINK REQUEST";
+                }
+                Text {
+                    text: dialog-kind == "outgoing"
+                        ? "Does " + dialog-peer-name + " show this code?"
+                        : dialog-peer-name + " wants to " + (dialog-kind == "incoming-pairing" ? "pair" : "link");
+                    color: Theme.text;
+                    font-size: 21px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: dialog-kind == "outgoing"
+                        ? "Compare the six digits with the other screen. Press Codes match only if both screens show the same code."
+                        : dialog-kind == "incoming-pairing"
+                            ? "The other computer started pairing. Allow only if you expected this, and only if the codes match on both screens."
+                            : "A paired computer is asking to take control of this one. Allow once for this link — Deny blocks this attempt.";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                if dialog-kind != "incoming-link" : VerticalLayout {
+                    spacing: 10px;
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        for digit[i] in dialog-code-digits : Rectangle {
+                            width: 46px;
+                            height: 58px;
+                            border-radius: 12px;
+                            background: Theme.accent-bg;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: digit;
+                                color: Theme.accent-dark;
+                                font-size: 27px;
+                                font-weight: 700;
+                                font-family: "Cascadia Mono, Consolas, monospace";
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        horizontal-alignment: center;
+                        text: dialog-peer-name + (dialog-peer-address == "" ? "" : "  ·  " + dialog-peer-address);
+                        color: Theme.muted;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                }
+                if dialog-kind == "incoming-link" : Text {
+                    horizontal-alignment: center;
+                    text: dialog-peer-address;
+                    color: Theme.text-2;
+                    font-size: 15px;
+                    font-family: "Cascadia Mono, Consolas, monospace";
+                    overflow: elide;
+                }
+                if dialog-kind != "outgoing" : CheckRow {
+                    label: "Auto-connect this computer next time";
+                    checked <=> dialog-auto-connect;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    ActionButton {
+                        text: dialog-kind == "outgoing" ? "Cancel" : "Deny";
+                        btn-width: 104px;
+                        clicked => { cancel-dialog(); }
+                    }
+                    ActionButton {
+                        text: dialog-kind == "outgoing" ? "Codes match" : "Allow";
+                        primary: true;
+                        btn-width: dialog-kind == "outgoing" ? 128px : 104px;
+                        clicked => { confirm-dialog(); }
+                    }
+                }
+                Text {
+                    text: "Never approve a pairing you didn't start. The code is derived from both computers' fingerprints, so matching digits prove you are talking to the screen in front of you.";
+                    color: Theme.faint;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // ---- multi-node grid editor (5 x 3) ---------------------------------
+    if grid-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #11182773;
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                grid-open = false;
+                grid-pick-fp = ""; grid-pick-name = "";
+            }
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(780px, root.width - 48px);
+            height: 520px;
+            border-radius: 18px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            TouchArea { clicked => { } }
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        height: 36px;
+                        text: "Arrange computers";
+                        color: Theme.text;
+                        font-size: 19px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        height: 36px;
+                        text: "5 × 3 grid · right edge wraps to the left";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    SquareIconButton {
+                        glyph: "×";
+                        aria-label: "Close grid editor";
+                        clicked => {
+                            grid-open = false;
+                            grid-pick-fp = ""; grid-pick-name = "";
+                        }
+                    }
+                }
+                Text {
+                    text: grid-pick-fp == ""
+                        ? "Pick a screen, then click an empty cell to place it there. Adjacent cells cross into each other."
+                        : "Placing “" + grid-pick-name + "” — click a cell to move it there, or click the screen again to cancel.";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 300px;
+                    border-radius: 12px;
+                    background: #fcfdfc;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+                    for c in 4 : Rectangle {
+                        x: parent.width * (c + 1) / 5;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.border;
+                    }
+                    for r in 2 : Rectangle {
+                        y: parent.height * (r + 1) / 3;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    Text {
+                        x: parent.width - 42px;
+                        y: parent.height / 2 - 9px;
+                        text: "wrap";
+                        color: Theme.accent-strong;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    // Cell click targets (under the peer cards). The outer
+                    // repetition owns the column; the inner owns the rows.
+                    for c in 5 : Rectangle {
+                        x: parent.width * c / 5;
+                        y: 0px;
+                        width: parent.width / 5;
+                        height: parent.height;
+                        for r in 3 : TouchArea {
+                            y: parent.height * r / 3;
+                            width: parent.width;
+                            height: parent.height / 3;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (grid-pick-fp != "") {
+                                    move-grid-peer(grid-pick-fp, c, r);
+                                    grid-pick-fp = ""; grid-pick-name = "";
+                                }
+                            }
+                        }
+                    }
+                    for peer[i] in grid-peers : MonitorCard {
+                        x: peer.col * (parent.width / 5) + 8px;
+                        y: peer.row * (parent.height / 3) + 8px;
+                        width: parent.width / 5 - 16px;
+                        height: parent.height / 3 - 16px;
+                        name: peer.name;
+                        sub: peer.address;
+                        number-text: (i + 1) + "";
+                        is-self: peer.is-self;
+                        active: peer.active;
+                        selected: peer.fingerprint == grid-pick-fp;
+                        edge-left: peer.edge-left;
+                        edge-right: peer.edge-right;
+                        edge-top: peer.edge-top;
+                        edge-bottom: peer.edge-bottom;
+                        tapped => { pick-grid-peer(peer.fingerprint); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        height: 36px;
+                        text: "Adjacent cells cross; the right edge wraps to the left column.";
+                        color: Theme.faint;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    ActionButton {
+                        text: "Done";
+                        primary: true;
+                        btn-width: 110px;
+                        clicked => {
+                            grid-open = false;
+                            grid-pick-fp = ""; grid-pick-name = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- status toast (bottom-right, auto-dismisses) ----------------------
+    if status-notice != "" : Rectangle {
+        x: root.width - 416px;
+        y: root.height - 64px;
+        width: 400px;
+        height: 48px;
+        border-radius: 12px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.accent-border;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 8px;
+            spacing: 10px;
+            alignment: center;
+            Rectangle {
+                width: 12px;
+                height: 48px;
+                StatusDot { y: 19px; dot-size: 10px; active: true; }
+            }
+            Text {
+                height: 48px;
+                text: status-notice;
+                color: Theme.text-2;
+                font-size: 14px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Rectangle {
+                width: 28px;
+                height: 48px;
+                Rectangle {
+                    y: 10px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: toast-hit.has-hover ? Theme.hover : transparent;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "×";
+                        color: Theme.muted;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    toast-hit := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { status-notice = ""; }
+                    }
+                    accessible-role: button;
+                    accessible-label: "Dismiss notification";
+                }
+            }
+        }
+    }
+}
+
+

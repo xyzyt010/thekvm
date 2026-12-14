@@ -1,0 +1,36 @@
+[package]
+name = "thekvm-ui-alt-a"
+version = "0.1.0"
+edition = "2021"
+description = "TheKVM desktop UI — Variant A (light minimal): screens prototype over kvm-core/kvm-protocol"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "thekvm-alt-a"
+path = "src/main.rs"
+
+# Standalone crate on purpose: an empty [workspace] table opts this package
+# out of the repository workspace (the root Cargo.toml does not list it), so
+# it builds and ships independently while path-depending on the shared
+# kvm-core / kvm-protocol crates.
+[workspace]
+
+[dependencies]
+kvm-core = { path = "../../kvm-core" }
+kvm-protocol = { path = "../../kvm-protocol" }
+# Same Slint feature set as kvm-ui, minus system-tray (Variant A prototype
+# has no tray icon): std + winit backend + software renderer + a11y.
+slint = { version = "1.8", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+] }
+
+[build-dependencies]
+slint-build = "1.8"
+
+# Windows version resource + exe icon, mirroring kvm-ui/build.rs.
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winres = "0.1"
