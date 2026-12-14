@@ -111,7 +111,35 @@ installer/desktop surfaces.
 
 - `cargo check -p kvm-daemon` clean; daemon tests 114/114.
 - Alt-A/Alt-B `cargo build` clean; LVGL fresh-tree build + `ctest` 5/5.
-- Deployed hashes + physical retest: pending user restart test
-  (Windows restart → at lock screen: native cursor moves, edge-push
-  crosses to Mint, push back returns; Mint can drive the Windows
-  lock screen and return by its edge).
+- Live lock exercise (2026-12-14 evening, this machine): workstation
+  locked via `LockWorkStation` (screenshot-confirmed), UI killed so
+  the presence lease lapsed; service log shows the controller
+  engaging at the lock screen within ~0.2s of lease end
+  (`Windows interactive capture helpers connected helpers=2`,
+  `episode caps negotiated`, two `pre-login inbound admitted …
+  at greeter` + motion lanes — both-ways armed). Synthetic
+  `SendInput` from a Default-desktop process cannot reach the secure
+  desktop (expected isolation), so no seeded/crossing lines from it.
+- Mint→Windows crossing exercised from Mint (xdotool pushes on the
+  Mint X display): Windows receiver logged
+  `Windows helper entry warp outcome x=0 y=549 placed=true` +
+  `receiver placed cursor at entry` — the warp that FAILED ack in the
+  original bug report now lands (capture is no longer exclusive-held
+  while local, so nothing glues it back to the park).
+- CursorPos relay verified standalone (`dist/_relaytest.py`): the
+  deployed capture helper against a fake listener emitted 11
+  CursorPos frames in correct logical coordinates (centre 768,480;
+  right edge 1535; left edge 0 at 125% scaling) ahead of Input frames.
+- Still pending the user's hands: physical mouse at the greeter —
+  native move, right-edge push (PointerHandoff crossing), return push
+  (router ReturnHome and/or Mint receiver-hop), Mint drive-in +
+  return by edge. Log lines to expect in
+  `C:\ProgramData\TheKVM\Logs\daemon.log`: `cursor seeded from
+  greeter truth`, `edge crossing at greeter`, `edge return at
+  greeter` / `receiver-hop return at greeter`.
+- Known gap (separate scenario): locked-with-UI-running (Win+L after
+  login). Native lock cursor and Mint→Windows driving work, but
+  outbound crossing from that lock screen does not engage (child's
+  capture helper releases on the secure desktop; the controller
+  yields to the live UI lease). The restart→greeter path above is
+  the fixed/reported one.
