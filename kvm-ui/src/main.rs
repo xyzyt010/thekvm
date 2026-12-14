@@ -276,10 +276,16 @@ fn main() -> Result<()> {
     // THEKVM_START_VIEW=guide forces it for verification captures.
     if std::env::var("THEKVM_START_VIEW").as_deref() == Ok("guide") {
         ui.set_guide_return_view(slint::SharedString::from("main"));
+        ui.set_onboarding_mode(true);
+        ui.set_guide_offset(0);
         ui.set_guide_page(0);
         ui.set_view(slint::SharedString::from("guide"));
     } else if !guide_seen() && std::env::var("THEKVM_START_VIEW").is_err() {
+        // First run ever: the radar onboarding (exclusive to this
+        // launch; reopening the guide later starts at Roles).
         ui.set_guide_return_view(slint::SharedString::from("main"));
+        ui.set_onboarding_mode(true);
+        ui.set_guide_offset(0);
         ui.set_guide_page(0);
         ui.set_view(slint::SharedString::from("guide"));
     }
@@ -656,7 +662,7 @@ fn main() -> Result<()> {
             // (or an explicit Connect).
             if autoconnect_banned(&address) {
                 ui_log(&format!(
-                    "autoconnect: suppressed by this session's Disconnect — {address} stays down until TheKVM is relaunched"
+                    "autoconnect: suppressed by this session's Disconnect - {address} stays down until TheKVM is relaunched"
                 ));
                 return;
             }
@@ -826,9 +832,9 @@ fn main() -> Result<()> {
                         if let Some(link_id) = peer_ended_ours {
                             stop_session(&weak, &session_for_poll, "Peer disconnected");
                             ui_log(&format!(
-                                "link: peer ended epoch {link_id} — our side down too"
+                                "link: peer ended epoch {link_id} - our side down too"
                             ));
-                            set_status(&weak, "Peer disconnected — link down on both sides".into());
+                            set_status(&weak, "Peer disconnected - link down on both sides".into());
                         }
                         let port = status.listen_port;
                         let fingerprint = status.fingerprint_hex.clone();
@@ -1463,11 +1469,11 @@ fn main() -> Result<()> {
                         if let Some(link) = inbound {
                             one_way_cost = match requested {
                                 Mode::ServerClient => format!(
-                                    " {} can no longer drive this computer — switch back to Both ways to restore two-way control.",
+                                    " {} can no longer drive this computer - switch back to Both ways to restore two-way control.",
                                     link.node_name
                                 ),
                                 _ => format!(
-                                    " This computer can no longer drive {} — switch back to Both ways to restore two-way control.",
+                                    " This computer can no longer drive {} - switch back to Both ways to restore two-way control.",
                                     link.node_name
                                 ),
                             };
@@ -2141,7 +2147,7 @@ fn main() -> Result<()> {
         } else {
             set_status(
                 &weak_for_axes,
-                "Spatial edge settings saved — place computers in the grid, then press Apply"
+                "Spatial edge settings saved - place computers in the grid, then press Apply"
                     .into(),
             );
         }
@@ -2294,7 +2300,7 @@ fn main() -> Result<()> {
                         found.iter().find(|(_, _, fp, _)| *fp == fingerprint).map(
                             |(label, addr, fp, _)| {
                                 (
-                                    label.split(" — ").next().unwrap_or(label).trim().to_owned(),
+                                    label.split(" - ").next().unwrap_or(label).trim().to_owned(),
                                     addr.clone(),
                                     fp.clone(),
                                     false,
@@ -2329,7 +2335,7 @@ fn main() -> Result<()> {
             };
             set_status(
                 &weak,
-                format!("Device keys — fingerprint {short} — full fingerprint in Devices details"),
+                format!("Device keys - fingerprint {short} - full fingerprint in Devices details"),
             );
             let entry = roster_peers_slot().lock().ok().and_then(|peers| {
                 peers
@@ -2533,7 +2539,7 @@ fn main() -> Result<()> {
                             ));
                             set_status(
                                 &weak_probe,
-                                "That computer is no longer responding — Nearby devices refreshed."
+                                "That computer is no longer responding - Nearby devices refreshed."
                                     .into(),
                             );
                             let found = scan_lan_devices();
@@ -2544,7 +2550,7 @@ fn main() -> Result<()> {
             }
             None => set_status(
                 &weak,
-                "That scanned device is no longer listed — press Scan network and try again."
+                "That scanned device is no longer listed - press Scan network and try again."
                     .into(),
             ),
         }
@@ -3460,7 +3466,7 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
                 // a live daemon, so hide it and release the click lock.
                 ui.set_service_starting(false);
                 ui.set_status_text(SharedString::from(format!(
-                    "Daemon online — {} trusted peer(s) — {} active session(s)",
+                    "Daemon online - {} trusted peer(s) - {} active session(s)",
                     status.peer_count, status.active_session_count
                 )));
                 ui.set_lock_screen_control(status.allow_lock_screen_control);
@@ -3856,7 +3862,7 @@ fn spawn_mesh_push(
         let result = control_request(ControlRequest::PushMesh { mesh });
         let message = match result {
             Ok(ControlResponse::Applied { .. }) => format!(
-                "Grid applied — {} computers — outer edges wrap around",
+                "Grid applied - {} computers - outer edges wrap around",
                 placed.len()
             ),
             Ok(other) => format!("Mesh push unexpected reply: {other:?}"),
@@ -4017,7 +4023,7 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
                     peer.name.trim()
                 };
                 match peer.address.as_deref() {
-                    Some(address) if !address.is_empty() => format!("{name} — {address}"),
+                    Some(address) if !address.is_empty() => format!("{name} - {address}"),
                     _ => name.to_owned(),
                 }
             })
@@ -4032,7 +4038,7 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             } else {
                 peer.name.trim()
             };
-            format!("{name} — {}", peer.fingerprint_hex)
+            format!("{name} - {}", peer.fingerprint_hex)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -4101,7 +4107,7 @@ fn set_incoming_pairing(weak: &slint::Weak<AppWindow>, pairings: Vec<PendingPair
             };
             (
                 format!(
-                    "{} — {} — {}{}",
+                    "{} - {} - {}{}",
                     pairing.node_name, pairing.address, pairing.fingerprint_hex, suffix
                 ),
                 pairing.fingerprint_hex.clone(),
@@ -4119,7 +4125,7 @@ fn set_incoming_pairing(weak: &slint::Weak<AppWindow>, pairings: Vec<PendingPair
                 if summary.is_empty() {
                     ui.set_title_alert(SharedString::new());
                 } else {
-                    ui.set_title_alert(SharedString::from(" — incoming pairing!"));
+                    ui.set_title_alert(SharedString::from(" - incoming pairing!"));
                 }
                 ui.set_incoming_pairing(SharedString::from(summary));
                 ui.set_incoming_pairing_fingerprint(SharedString::from(fingerprint));
@@ -4258,7 +4264,7 @@ fn set_incoming_link(weak: &slint::Weak<AppWindow>, links: Vec<PendingLink>) {
                 String::new()
             };
             (
-                format!("{} — {}{}", link.node_name, link.address, suffix),
+                format!("{} - {}{}", link.node_name, link.address, suffix),
                 link.fingerprint_hex.clone(),
             )
         }
@@ -4271,7 +4277,7 @@ fn set_incoming_link(weak: &slint::Weak<AppWindow>, links: Vec<PendingLink>) {
                 if summary.is_empty() {
                     ui.set_title_alert(SharedString::new());
                 } else {
-                    ui.set_title_alert(SharedString::from(" — incoming link!"));
+                    ui.set_title_alert(SharedString::from(" - incoming link!"));
                 }
                 ui.set_incoming_link(SharedString::from(summary));
                 ui.set_incoming_link_fingerprint(SharedString::from(fingerprint));
@@ -4314,7 +4320,7 @@ fn decide_incoming_link(
         let Some(link_id) = link_id else {
             set_status(
                 &weak,
-                "That link request is gone already — it was answered, timed out, or superseded."
+                "That link request is gone already - it was answered, timed out, or superseded."
                     .into(),
             );
             return;
@@ -4387,7 +4393,7 @@ fn decide_incoming_link(
                         Some(address) => {
                             set_status(
                                 &weak,
-                                format!("Approved {fingerprint} — arming two-way edge…"),
+                                format!("Approved {fingerprint} - arming two-way edge…"),
                             );
                             spawn_dial_back(
                                 &weak,
@@ -4493,7 +4499,7 @@ fn relink_with_new_settings(
         }
     });
     ui_log(&format!(
-        "{applied_summary} — auto re-dialing {address} with the new settings"
+        "{applied_summary} - auto re-dialing {address} with the new settings"
     ));
     set_link_connecting(weak, true);
     start_session_flow(weak, pending, data_dir, session, address, None);
@@ -4548,7 +4554,7 @@ fn start_session_flow(
             ui_log("pairing: user Connect supersedes the automatic dial-back");
             stop_session(weak, session, "Previous session stopped");
         } else if any_active {
-            set_status(weak, "Already connected — Disconnect first".into());
+            set_status(weak, "Already connected - Disconnect first".into());
             return;
         }
     }
@@ -4621,7 +4627,7 @@ fn start_session_flow(
                         set_peer_address_field(&weak, &dial_address);
                         set_status(
                             &weak,
-                            format!("{address} did not answer — trying the same computer at {dial_address}…"),
+                            format!("{address} did not answer - trying the same computer at {dial_address}…"),
                         );
                         match pair_prepare(&dial_address, &data_dir, &node_name, pairing_code) {
                             Ok(pair) => pair,
@@ -4671,7 +4677,7 @@ fn start_session_flow(
             ));
             set_status(
                 &weak,
-                format!("{peer_name} approved automatically — finishing pairing…"),
+                format!("{peer_name} approved automatically - finishing pairing…"),
             );
             run_pair_confirm(&weak, data_dir, &session, &pending, pair);
             return;
@@ -4711,7 +4717,7 @@ fn start_session_flow(
                     set_status(
                         &watch_weak,
                         format!(
-                            "The request on {watch_address} ended before approval — press Connect again for a fresh code."
+                            "The request on {watch_address} ended before approval - press Connect again for a fresh code."
                         ),
                     );
                 }
@@ -4752,7 +4758,7 @@ fn run_pair_confirm(
             ui_log("pairing: confirm without an open channel");
             set_status(
                 &weak,
-                "Pairing channel is gone — press Connect again.".into(),
+                "Pairing channel is gone - press Connect again.".into(),
             );
             return;
         };
@@ -4835,7 +4841,7 @@ fn run_pair_confirm(
 fn pair_status_text(peer_name: &str, code: &str, typed_code_sent: bool) -> String {
     if typed_code_sent {
         format!(
-            "The typed code was not accepted on {peer_name} (wrong or expired digits) — compare instead: does {peer_name} show the code {code}? Approve it there too, then confirm here."
+            "The typed code was not accepted on {peer_name} (wrong or expired digits) - compare instead: does {peer_name} show the code {code}? Approve it there too, then confirm here."
         )
     } else {
         format!("Does {peer_name} show the code {code}? Approve it there too, then confirm here.")
@@ -5384,7 +5390,7 @@ fn heal_legacy_arrangement(config: &kvm_core::Config) {
     }
     match write_arrangement(layout) {
         Ok(_) => ui_log(
-            "arrange: healed the legacy both-on-the-right arrangement — peer placed left by fingerprint order (sides now reciprocal)",
+            "arrange: healed the legacy both-on-the-right arrangement - peer placed left by fingerprint order (sides now reciprocal)",
         ),
         Err(error) => ui_log(&format!("arrange: legacy arrangement heal failed: {error:#}")),
     }
@@ -5461,7 +5467,7 @@ fn refresh_arrangement(weak: &slint::Weak<AppWindow>, edge_active: bool) {
     let (peer_name, text, peer_on_right) = match peers.first() {
         None => (
             String::new(),
-            "No linked screens yet — pair a computer first, then place its screen here.".to_owned(),
+            "No linked screens yet - pair a computer first, then place its screen here.".to_owned(),
             true,
         ),
         Some(peer) => {
@@ -5475,12 +5481,12 @@ fn refresh_arrangement(weak: &slint::Weak<AppWindow>, edge_active: bool) {
                     label.clone(),
                     if edge_mode == EdgeMode::Double {
                         format!(
-                            "{label} is on your {} — double edge is on: push past the left or right edge to drive it. Push back past the edge to return.",
+                            "{label} is on your {} - double edge is on: push past the left or right edge to drive it. Push back past the edge to return.",
                             side_name(side),
                         )
                     } else {
                         format!(
-                            "{label} is on your {} — push past the {} edge to drive it. Push back past the edge to return.",
+                            "{label} is on your {} - push past the {} edge to drive it. Push back past the edge to return.",
                             side_name(side),
                             edge_name(side)
                         )
@@ -5490,7 +5496,7 @@ fn refresh_arrangement(weak: &slint::Weak<AppWindow>, edge_active: bool) {
                 None => (
                     label.clone(),
                     format!(
-                        "{label} is linked but has no screen yet — press Put on left or Put on right to place it."
+                        "{label} is linked but has no screen yet - press Put on left or Put on right to place it."
                     ),
                     true,
                 ),
@@ -5560,7 +5566,7 @@ fn resolve_peer(fingerprint: &str) -> Option<(String, Option<String>)> {
 /// arrangements survive restarts; this overwrites only the peer position.
 fn arrange_place_peer(weak: &slint::Weak<AppWindow>, fingerprint: &str, side: kvm_core::Edge) {
     let Some((name, address)) = resolve_peer(fingerprint) else {
-        set_status(weak, "Linked computer not found — pair it first.".into());
+        set_status(weak, "Linked computer not found - pair it first.".into());
         return;
     };
     let current = match control_request(ControlRequest::GetConfig) {
@@ -5626,7 +5632,7 @@ fn arrange_place_peer(weak: &slint::Weak<AppWindow>, fingerprint: &str, side: kv
             set_status(
                 weak,
                 format!(
-                    "{} is on your {} — start edge control and push past the {} edge.",
+                    "{} is on your {} - start edge control and push past the {} edge.",
                     name,
                     side_name(side),
                     edge_name(side)
@@ -5645,7 +5651,7 @@ fn arrange_place_peer(weak: &slint::Weak<AppWindow>, fingerprint: &str, side: kv
 fn arrange_place_first_peer(weak: &slint::Weak<AppWindow>, side: kvm_core::Edge) {
     let peers = linked_peers();
     let Some(peer) = peers.first() else {
-        set_status(weak, "No linked computer to place — pair one first.".into());
+        set_status(weak, "No linked computer to place - pair one first.".into());
         return;
     };
     arrange_place_peer(weak, &peer.fingerprint.clone(), side);
@@ -5835,7 +5841,7 @@ fn follow_link(
                     set_status(
                         weak,
                         format!(
-                            "{} is linked — push past the arranged edge to take control. Both computers stay usable; Disconnect ends the link.",
+                            "{} is linked - push past the arranged edge to take control. Both computers stay usable; Disconnect ends the link.",
                             link.node_name
                         ),
                     );
@@ -5954,7 +5960,7 @@ fn follow_link(
                         stop_session(weak, session, "Peer started a fresh link");
                         set_status(
                             weak,
-                            "Peer started a fresh link — redialling automatically…".into(),
+                            "Peer started a fresh link - redialling automatically…".into(),
                         );
                         spawn_dial_back(
                             weak,
@@ -6020,12 +6026,12 @@ fn follow_link(
                     .or(link.link_id);
                 if autoconnect_banned(&link.address) {
                     ui_log(&format!(
-                        "link: not dialling back {} at {} — this app run banned auto-connect for this peer (relaunch to re-arm)",
+                        "link: not dialling back {} at {} - this app run banned auto-connect for this peer (relaunch to re-arm)",
                         link.node_name, link.address
                     ));
                 } else if dialback_suppressed(&link.address) {
                     ui_log(&format!(
-                        "link: not dialling back {} at {} — this computer just disconnected (waiting for a fresh Connect)",
+                        "link: not dialling back {} at {} - this computer just disconnected (waiting for a fresh Connect)",
                         link.node_name, link.address
                     ));
                 } else {
@@ -6258,11 +6264,11 @@ fn launch_child(
 fn mode_mismatch_guidance(detail: &str, address: &str) -> Option<String> {
     if detail.contains("controller-only") {
         Some(format!(
-            "{address} is set to 'Server', so it accepts no incoming control. On {address}, press 'Both ways' (or 'Client'), then Connect again here — or press Disconnect to stop retrying."
+            "{address} is set to 'Server', so it accepts no incoming control. On {address}, press 'Both ways' (or 'Client'), then Connect again here - or press Disconnect to stop retrying."
         ))
     } else if detail.contains("receiver-only") {
         Some(format!(
-            "The roles do not match ({detail}). A computer set to 'Client' cannot dial out: set THIS computer to 'Both ways' (or 'Server') with the role buttons above, then Connect again — or press Disconnect to stop retrying."
+            "The roles do not match ({detail}). A computer set to 'Client' cannot dial out: set THIS computer to 'Both ways' (or 'Server') with the role buttons above, then Connect again - or press Disconnect to stop retrying."
         ))
     } else {
         None
@@ -6379,7 +6385,7 @@ fn relay_session_progress(
                     stop_session(weak, session, "Link stopped");
                     set_status(
                         weak,
-                        format!("{address} doesn't recognize this computer — repeat the code check under Connect."),
+                        format!("{address} doesn't recognize this computer - repeat the code check under Connect."),
                     );
                     return;
                 }
@@ -6388,7 +6394,7 @@ fn relay_session_progress(
                     set_status(
                         weak,
                         format!(
-                            "{address} didn't recognize us — restarting the code check automatically…"
+                            "{address} didn't recognize us - restarting the code check automatically…"
                         ),
                     );
                     stop_session(weak, session, "Restarting the code check…");
@@ -6429,7 +6435,7 @@ fn relay_session_progress(
             }
             "driving" => {
                 set_driving(weak, detail.to_owned());
-                format!("Driving {detail} — push back past the edge to return here. Tap ScrollLock to release instantly.")
+                format!("Driving {detail} - push back past the edge to return here. Tap ScrollLock to release instantly.")
             }
             "clipboard-over-limit" => {
                 // CB-05: detail is "<total_bytes> <limit_bytes>". One
@@ -6458,11 +6464,11 @@ fn relay_session_progress(
             }
             "local" => {
                 set_driving(weak, String::new());
-                "Edge control is on — this computer. Push past the arranged edge to drive the other screen.".into()
+                "Edge control is on - this computer. Push past the arranged edge to drive the other screen.".into()
             }
             "locked" => {
                 set_driving(weak, String::new());
-                "Edge control locked to this computer — press ScrollLock to unlock.".into()
+                "Edge control locked to this computer - press ScrollLock to unlock.".into()
             }
             "waiting" => {
                 if detail.contains("peer is not paired") {
@@ -6481,7 +6487,7 @@ fn relay_session_progress(
                 } else if let Some(guidance) = mode_mismatch_guidance(detail, address) {
                     guidance
                 } else if detail.contains("declined the link") {
-                    format!("{address} declined the link — nothing changed on either side and both stay usable. Press Disconnect to stop retrying, or ask them to Allow next time.")
+                    format!("{address} declined the link - nothing changed on either side and both stay usable. Press Disconnect to stop retrying, or ask them to Allow next time.")
                 } else {
                     format!("Still reaching {address}… ({detail})")
                 }
@@ -6517,24 +6523,24 @@ fn relay_session_progress(
                         );
                         if fresh_inbound {
                             ui_log(&format!(
-                                "link: peer ended epoch {} — redialling on their fresh link automatically",
+                                "link: peer ended epoch {} - redialling on their fresh link automatically",
                                 banned.map(|id| id.to_string()).unwrap_or_else(|| "none".into())
                             ));
                             set_status(
                                 weak,
-                                "Peer ended this link (fresh link on their side) — redialling automatically…".into(),
+                                "Peer ended this link (fresh link on their side) - redialling automatically…".into(),
                             );
-                            "Peer ended this link (fresh link on their side) — redialling automatically…".into()
+                            "Peer ended this link (fresh link on their side) - redialling automatically…".into()
                         } else {
                             ui_log(&format!(
-                                "link: peer ended epoch {} — waiting for a fresh Connect (either side connects, the other dials back on its own)",
+                                "link: peer ended epoch {} - waiting for a fresh Connect (either side connects, the other dials back on its own)",
                                 banned.map(|id| id.to_string()).unwrap_or_else(|| "none".into())
                             ));
                             set_status(
                                 weak,
-                                "Peer ended this link — press Connect for a fresh link, or wait for their Connect (this side dials back on its own).".into(),
+                                "Peer ended this link - press Connect for a fresh link, or wait for their Connect (this side dials back on its own).".into(),
                             );
-                            "Peer ended this link — press Connect for a fresh link, or wait for their Connect (this side dials back on its own).".into()
+                            "Peer ended this link - press Connect for a fresh link, or wait for their Connect (this side dials back on its own).".into()
                         }
                     } else {
                         format!("Connection to {address} ended ({detail})")
@@ -6558,12 +6564,12 @@ fn relay_session_progress(
                     }) {
                         stop_session(weak, session, "Peer disconnected");
                     }
-                    set_status(weak, "Peer disconnected — link down on both sides.".into());
-                    "Peer disconnected — link down on both sides.".into()
+                    set_status(weak, "Peer disconnected - link down on both sides.".into());
+                    "Peer disconnected - link down on both sides.".into()
                 } else if let Some(guidance) = mode_mismatch_guidance(detail, address) {
                     guidance
                 } else if detail.contains("declined the link") {
-                    format!("{address} declined the link — nothing changed on either side and both stay usable.")
+                    format!("{address} declined the link - nothing changed on either side and both stay usable.")
                 } else {
                     format!("Connection to {address} ended ({detail})")
                 }
@@ -7180,8 +7186,8 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     }
     #[cfg(target_os = "linux")]
     {
-        sources.push("systemd journal — thekvmd.service".to_string());
-        text.push_str("===== systemd journal — thekvmd.service (latest 300) =====\n");
+        sources.push("systemd journal - thekvmd.service".to_string());
+        text.push_str("===== systemd journal - thekvmd.service (latest 300) =====\n");
         match std::process::Command::new("journalctl")
             .args([
                 "-u",
@@ -7254,7 +7260,7 @@ fn read_log_tail(min_level: i32) -> (String, String) {
     if text.trim().is_empty() {
         text.push_str("No log files found yet. Start a connection and try Refresh.");
     }
-    (text, sources.join("  —  "))
+    (text, sources.join("  -  "))
 }
 
 /// Open the user state dir (ui.log lives here) in the OS file manager.
@@ -7354,7 +7360,7 @@ fn roster_state(
 ) -> String {
     if android {
         if linked && verified {
-            return "Android — Live".to_owned();
+            return "Android - Live".to_owned();
         }
         return "Android".to_owned();
     }
@@ -7405,14 +7411,14 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         if trusted.iter().any(|(_, a, f, _)| a == addr || f == fp) {
             continue;
         }
-        let name = label.split(" — ").next().unwrap_or(label).trim().to_owned();
+        let name = label.split(" - ").next().unwrap_or(label).trim().to_owned();
         let linked = !linked_addr.is_empty() && *addr == linked_addr;
         names.push(name);
         addresses.push(addr.clone());
         states.push(roster_state(linked, verified, connecting, false, *android));
         fps.push(fp.clone());
     }
-    let android_live = states.iter().filter(|s| *s == "Android — Live").count() as i32;
+    let android_live = states.iter().filter(|s| *s == "Android - Live").count() as i32;
     // Connect lists ONLY connected devices: live desktop peers (with
     // their Ctrl+Shift number = trusted position + 1) and live Android
     // controllers, computed here where trust + link state meet.
@@ -7434,7 +7440,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     let connected_androids: Vec<SharedString> = names
         .iter()
         .zip(states.iter())
-        .filter(|(_, state)| *state == "Android — Live")
+        .filter(|(_, state)| *state == "Android - Live")
         .map(|(name, _)| SharedString::from(name.clone()))
         .collect();
     // Same rows as the Settings list, but with the live-link flag the
@@ -7761,7 +7767,7 @@ async fn open_control_stream() -> Result<tokio::net::UnixStream> {
                     // WRONG book. Say so once — the fix is group
                     // membership + relogin, not another pairing attempt.
                     if !CONTROL_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        ui_log("control: system service unreachable, using user-session daemon — pairing/mode changes may land in the wrong book; add this user to the 'thekvm' group and log back in");
+                        ui_log("control: system service unreachable, using user-session daemon - pairing/mode changes may land in the wrong book; add this user to the 'thekvm' group and log back in");
                     }
                     Ok(stream)
                 }
@@ -8007,7 +8013,7 @@ fn pair_prepare(
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "no answer from {address} after 10s — check the typed IP and that both computers share the same network"
+                "no answer from {address} after 10s - check the typed IP and that both computers share the same network"
             )
         })?
         .with_context(|| format!("connect to {address}"))?;
@@ -8019,7 +8025,7 @@ fn pair_prepare(
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "{address} connected but opened no pairing stream (10s) — update TheKVM on both computers"
+                "{address} connected but opened no pairing stream (10s) - update TheKVM on both computers"
             )
         })?
         .with_context(|| format!("open pairing stream to {address}"))?;
@@ -8044,7 +8050,7 @@ fn pair_prepare(
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "{address} is not answering pairing (10s) — look at its app window for the incoming request"
+                "{address} is not answering pairing (10s) - look at its app window for the incoming request"
             )
         })?
         .with_context(|| format!("read pairing answer from {address}"))?
@@ -9181,22 +9187,22 @@ fn edge_ready_text() -> String {
                 (Some(edge), Some(screen)) => {
                     if config.edge_mode == EdgeMode::Double {
                         format!(
-                            "Edge control is on — double edge: push past the left or right edge to drive {}. Push back past the edge to return here.",
+                            "Edge control is on - double edge: push past the left or right edge to drive {}. Push back past the edge to return here.",
                             screen.name
                         )
                     } else {
                         format!(
-                            "Edge control is on — push past the {} edge to drive {}. Push back past the edge to return here.",
+                            "Edge control is on - push past the {} edge to drive {}. Push back past the edge to return here.",
                             edge_name(edge),
                             screen.name
                         )
                     }
                 }
                 (_, Some(screen)) => format!(
-                    "Edge control is on — {} is linked but has no facing edge yet: open Devices and place its screen beside yours.",
+                    "Edge control is on - {} is linked but has no facing edge yet: open Devices and place its screen beside yours.",
                     screen.name
                 ),
-                _ => "Edge control is on, but no linked screen is arranged yet — open Devices, place the other screen, and push past an edge.".into(),
+                _ => "Edge control is on, but no linked screen is arranged yet - open Devices, place the other screen, and push past an edge.".into(),
             }
         }
         _ => "Edge control is on.".into(),
@@ -9344,7 +9350,7 @@ fn scan_lan_devices_full() -> Vec<(String, String, String, kvm_core::Mode, bool)
         .map(|(address, peer)| {
             (
                 format!(
-                    "{} — {} — {address}",
+                    "{} - {} - {address}",
                     peer.node_name,
                     kvm_protocol::discovery::role_label(peer.mode)
                 ),
@@ -9399,7 +9405,7 @@ fn store_discovered(
         "No TheKVM devices found".to_owned()
     } else {
         format!(
-            "{} TheKVM device(s) on this network — pick one and press Connect:",
+            "{} TheKVM device(s) on this network - pick one and press Connect:",
             found.len()
         )
     };

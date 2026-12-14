@@ -99,6 +99,30 @@ compile-checked (`--cfg libei`, gnu target); Mint native build deployed.
 
 Release assets refreshed under `v0.9.99` (see `SHA256SUMS.txt`).
 
+## Addendum: UI polish + radar onboarding (same release refresh)
+
+- Separators are straight hyphens (`name - address`) in dropdowns,
+  connected list and status lines (parsers updated together); the
+  em-dash pass was reverted in the same commit.
+- Connect/Disconnect matches the dropdown anatomy exactly (36px,
+  15px label) after the 44px hero size proved too big.
+- Nearby devices caption: "TheKVM device(s) on this network - pick
+  one and press Connect".
+- Scroll section top dead space removed (spacer deleted, top padding
+  12px→2px); Nearby card now starts the section.
+- Connected Computers: normal weight (400) with a green underline
+  bar; peer/this-computer names normal weight.
+- First-run onboarding is exclusive: page 0 is now a radar canvas
+  (expanding scan rings, this computer centered, live blips for
+  discovered peers) plus numbered install steps for the other
+  machine (Windows setup / Linux one-paste / Android APK). Reopening
+  the guide afterwards starts at Roles (offset 2) - onboarding and
+  the connect tour never appear in the guide again. Gated by
+  `onboarding-mode`/`guide-offset`, set only on first launch
+  (`guide-seen` marker unchanged).
+- UI hashes after addendum: Windows `4DCEFF9F…`, Mint `a3c3f5cb…`
+  (daemons unchanged). APK refreshed again (`c68d6dd2…`).
+
 ## Physical verification still yours
 
 - Win↔Mint slow-motion feel + edge crossing touch (new budgets).
