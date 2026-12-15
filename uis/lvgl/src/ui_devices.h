@@ -9,4 +9,11 @@
 
 lv_obj_t *ui_devices_create(lv_obj_t *parent);
 
+/* Screenshot-harness helpers: open a row's overflow menu / the rename
+ * editor and scroll the row into view (--screen=allowed / =rename). */
+void ui_devices_show_overflow(int idx);
+void ui_devices_open_rename(int idx);
+void ui_devices_show_details(int idx);
+void ui_devices_show_confirm(int idx);
+
 #endif /* UI_DEVICES_H */

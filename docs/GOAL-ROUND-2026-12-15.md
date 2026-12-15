@@ -168,14 +168,14 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): overflow
-  menu/details/delete/rename, discovery sheet, hover cursor
-  shaping, light theme, custom overlay scrollbars. (Guide numbered
-  step circles and Connect/Scan spinner arcs landed in round 2; the
-  custom role dropdown popup landed in round 3; the arrangement
-  mesh landed in round 4; inline pairing surfaces + floating
-  banners landed in round 5; guide MonitorCard diagrams +
-  expanding-ring radar landed in round 6.)
+- Still deferred (audit items, next segments): discovery sheet,
+  hover cursor shaping, light theme, custom overlay scrollbars.
+  (Guide numbered step circles and Connect/Scan spinner arcs
+  landed in round 2; the custom role dropdown popup landed in
+  round 3; the arrangement mesh landed in round 4; inline pairing
+  surfaces + floating banners landed in round 5; guide MonitorCard
+  diagrams + expanding-ring radar landed in round 6; the SET-06
+  overflow menu landed in round 8.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -286,6 +286,23 @@
   (blob layout, GetData round-trip, probe transitions). Still
   pending: the `DoDragDrop` loop on an OLE apartment thread driven
   by Drag* messages, the file-data plane, and the Linux XDND end.
+
+- **LVGL overflow menu (round 8)**: Allowed-devices rows are now
+  the Slint SET-06 anatomy (48px bordered cards: 22/700 index,
+  17/600 name, 2px vertical separator, IP + 8px cursor dot, 32px
+  3-dot overflow at the far right). The 220px popup menu carries
+  the five actions (View details / Device keys and fingerprint /
+  Copy address / Rename / Remove in red) with outside-click close
+  and upward clamping at the window edge; details expand in-row
+  (Address / Fingerprint / Trust), Remove asks in-row (red border,
+  Cancel/Delete), Rename edits in the section editor below the
+  list (320px field, Save disabled while empty, renames the row).
+  Mock behaviours mirror production status texts. Verified:
+  offscreen `--screen=allowed|details|confirm|rename` captures;
+  SDL build compiles. (Synthetic mouse cannot reach the SDL
+  window in this harness, so menu actions share the verified
+  CLICKED dispatch without a live click test; the delete confirm
+  focus-trap/Escape behaviour is deferred with the mock.)
 
 ## Drag-and-drop bridge design (phase 1 + loop wiring done; DoDragDrop loop, data plane and XDND end pending)
 True file drag-and-drop across the edge needs a bridge between the

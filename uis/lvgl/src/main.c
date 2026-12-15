@@ -1,6 +1,7 @@
 #include "lvgl.h"
 #include "ui_app.h"
 #include "ui_connect.h"
+#include "ui_devices.h"
 #include "ui_guide.h"
 #include "backend_stub.h"
 #include "driver_offscreen.h"
@@ -133,6 +134,19 @@ int main(int argc, char **argv)
         ui_app_show_pairing_banner("Studio-PC", backend_stub_pairing_code());
         ui_app_show_link_banner("Office-PC");
         ui_app_show_toast("File copied to Studio-PC | clip-test-file.txt (mock)");
+    } else if(strcmp(screen, "allowed") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        lv_obj_update_layout(lv_screen_active());
+        ui_devices_show_overflow(0);
+    } else if(strcmp(screen, "details") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_devices_show_details(0);
+    } else if(strcmp(screen, "confirm") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_devices_show_confirm(0);
+    } else if(strcmp(screen, "rename") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_devices_open_rename(0);
     } else if(strcmp(screen, "guide3") == 0) {
         ui_app_show_page(UI_PAGE_GUIDE);
         ui_guide_show_page(3);

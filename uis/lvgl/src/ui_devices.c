@@ -245,6 +245,520 @@ static void mesh_size_cb(lv_event_t *e)
     mesh_layout();
 }
 
+/* ---- Allowed-devices rows with overflow menu (SET-06 parity) ----------
+ * 48px bordered rows: index; name; 2px vertical separator; IP + cursor
+ * dot; 32px 3-dot overflow at the far right opening a 220px popup menu
+ * (View details / Device keys and fingerprint / Copy address / Rename /
+ * Remove). Details expand in-row; Remove asks in-row with a red-bordered
+ * confirm; Rename edits in a section editor below the list. Mock
+ * backend: copy-address only reports status (no real clipboard write). */
+
+typedef struct {
+    lv_obj_t *card;
+    lv_obj_t *index_lbl;
+    lv_obj_t *name_lbl;
+    lv_obj_t *overflow_btn;
+    lv_obj_t *details;
+    lv_obj_t *confirm;
+    lv_obj_t *confirm_title;
+    char name[64];
+    char address[64];
+    char fingerprint[96];
+    int removed;
+} allowed_row_t;
+
+static allowed_row_t allowed_rows[8];
+static int allowed_count;
+static lv_obj_t *allowed_page;
+static lv_obj_t *ov_menu, *ov_backdrop;
+static int ov_peer = -1;
+static lv_obj_t *rename_editor, *rename_area, *rename_save_btn;
+static int rename_target = -1;
+
+static void small_rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
+                       uint32_t color_hex, int32_t radius)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    th_apply_flat(o);
+    lv_obj_set_style_bg_color(o, th_color(color_hex), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+}
+
+static void ov_close(void)
+{
+    if(ov_backdrop) lv_obj_add_flag(ov_backdrop, LV_OBJ_FLAG_HIDDEN);
+    if(ov_menu) lv_obj_add_flag(ov_menu, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void details_toggle_for(int idx, int force_open)
+{
+    for(int i = 0; i < allowed_count; i++) {
+        lv_obj_t *d = allowed_rows[i].details;
+        if(!d) continue;
+        if(i != idx) {
+            lv_obj_add_flag(d, LV_OBJ_FLAG_HIDDEN);
+        } else if(force_open) {
+            lv_obj_clear_flag(d, LV_OBJ_FLAG_HIDDEN);
+        } else if(lv_obj_has_flag(d, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_clear_flag(d, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(d, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void ov_open(int idx);
+
+static void ov_btn_clicked(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if(ov_menu && !lv_obj_has_flag(ov_menu, LV_OBJ_FLAG_HIDDEN) && ov_peer == idx)
+        ov_close();
+    else
+        ov_open(idx);
+}
+
+static void ov_backdrop_clicked(lv_event_t *e)
+{
+    (void)e;
+    ov_close();
+}
+
+static void confirm_cancel_clicked(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if(allowed_rows[idx].confirm)
+        lv_obj_add_flag(allowed_rows[idx].confirm, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void confirm_delete_clicked(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    allowed_row_t *r = &allowed_rows[idx];
+    r->removed = 1;
+    if(r->card) lv_obj_add_flag(r->card, LV_OBJ_FLAG_HIDDEN);
+    int shown = 0;
+    for(int i = 0; i < allowed_count; i++) {
+        if(allowed_rows[i].removed) continue;
+        shown++;
+        char num[16];
+        snprintf(num, sizeof(num), "%d.", shown);
+        if(allowed_rows[i].index_lbl) lv_label_set_text(allowed_rows[i].index_lbl, num);
+    }
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Removed %s (mock)", r->name[0] ? r->name : "Unnamed computer");
+    ui_app_set_status(buf);
+}
+
+static void rename_text_changed(lv_event_t *e)
+{
+    (void)e;
+    const char *t = rename_area ? lv_textarea_get_text(rename_area) : "";
+    int empty = (!t || !t[0]);
+    if(rename_save_btn) {
+        if(empty) lv_obj_add_state(rename_save_btn, LV_STATE_DISABLED);
+        else      lv_obj_clear_state(rename_save_btn, LV_STATE_DISABLED);
+    }
+}
+
+static void rename_cancel_clicked(lv_event_t *e)
+{
+    (void)e;
+    if(rename_editor) lv_obj_add_flag(rename_editor, LV_OBJ_FLAG_HIDDEN);
+    rename_target = -1;
+}
+
+static void rename_save_clicked(lv_event_t *e)
+{
+    (void)e;
+    if(rename_target < 0 || rename_target >= allowed_count) return;
+    const char *t = lv_textarea_get_text(rename_area);
+    char name[64];
+    snprintf(name, sizeof(name), "%s", t ? t : "");
+    /* Trim like production (empty after trim refuses). */
+    char *s = name;
+    while(*s == ' ' || *s == '\t') s++;
+    char *end = s + strlen(s);
+    while(end > s && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+    if(!s[0]) {
+        ui_app_set_status("Name cannot be empty.");
+        return;
+    }
+    allowed_row_t *r = &allowed_rows[rename_target];
+    snprintf(r->name, sizeof(r->name), "%s", s);
+    if(r->name_lbl) lv_label_set_text(r->name_lbl, r->name);
+    if(rename_editor) lv_obj_add_flag(rename_editor, LV_OBJ_FLAG_HIDDEN);
+    rename_target = -1;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Renamed computer to %s", s);
+    ui_app_set_status(buf);
+}
+
+static void ov_action(int act, int idx)
+{
+    allowed_row_t *r = &allowed_rows[idx];
+    char buf[192];
+    switch(act) {
+        case 0: /* View details */
+            details_toggle_for(idx, 0);
+            break;
+        case 1: /* Device keys and fingerprint */
+            snprintf(buf, sizeof(buf), "Device keys | fingerprint %.16s… | full fingerprint in Devices details",
+                     r->fingerprint);
+            ui_app_set_status(buf);
+            details_toggle_for(idx, 1);
+            break;
+        case 2: /* Copy address (mock: status only, no OS clipboard) */
+            if(r->address[0]) {
+                snprintf(buf, sizeof(buf), "Copied %s", r->address);
+                ui_app_set_status(buf);
+            } else {
+                ui_app_set_status("No address recorded for that computer yet.");
+            }
+            break;
+        case 3: /* Rename */
+            rename_target = idx;
+            if(rename_editor) {
+                lv_textarea_set_text(rename_area, r->name);
+                rename_text_changed(NULL);
+                lv_obj_clear_flag(rename_editor, LV_OBJ_FLAG_HIDDEN);
+            }
+            break;
+        case 4: /* Remove */
+            if(r->confirm) {
+                snprintf(buf, sizeof(buf), "Are you sure you want to remove %s?",
+                         r->name[0] ? r->name : "Unnamed computer");
+                if(r->confirm_title) lv_label_set_text(r->confirm_title, buf);
+                if(r->details) lv_obj_add_flag(r->details, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_clear_flag(r->confirm, LV_OBJ_FLAG_HIDDEN);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void ov_action_clicked(lv_event_t *e)
+{
+    int act = (int)(intptr_t)lv_event_get_user_data(e);
+    int idx = ov_peer;
+    ov_close();
+    if(idx >= 0 && idx < allowed_count) ov_action(act, idx);
+}
+
+static void build_overflow_menu(void)
+{
+    lv_obj_t *top = lv_layer_top();
+    ov_backdrop = lv_obj_create(top);
+    lv_obj_set_size(ov_backdrop, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_opa(ov_backdrop, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(ov_backdrop, 0, 0);
+    lv_obj_set_style_pad_all(ov_backdrop, 0, 0);
+    lv_obj_clear_flag(ov_backdrop, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(ov_backdrop, ov_backdrop_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(ov_backdrop, LV_OBJ_FLAG_HIDDEN);
+
+    ov_menu = lv_obj_create(top);
+    lv_obj_set_size(ov_menu, 220, 196);
+    lv_obj_set_style_bg_color(ov_menu, th_color(TH_HEX_PANEL), 0);
+    lv_obj_set_style_bg_opa(ov_menu, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ov_menu, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_border_width(ov_menu, 1, 0);
+    lv_obj_set_style_radius(ov_menu, 11, 0);
+    lv_obj_set_style_shadow_width(ov_menu, 0, 0);
+    lv_obj_set_style_pad_all(ov_menu, 4, 0);
+    lv_obj_set_style_pad_row(ov_menu, 2, 0);
+    lv_obj_set_flex_flow(ov_menu, LV_FLEX_FLOW_COLUMN);
+    lv_obj_clear_flag(ov_menu, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ov_menu, LV_OBJ_FLAG_HIDDEN);
+
+    const char *labels[5] = { "View details", "Device keys and fingerprint",
+                              "Copy address", "Rename", "Remove" };
+    for(int i = 0; i < 5; i++) {
+        lv_obj_t *row = lv_obj_create(ov_menu);
+        th_apply_flat(row);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, 36);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_bg_color(row, th_color(TH_HEX_PANEL_RAISED), LV_STATE_PRESSED);
+        lv_obj_set_style_pad_left(row, 12, 0);
+        lv_obj_set_style_pad_top(row, 0, 0);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, ov_action_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), row);
+        lv_obj_t *mlbl = th_label(row, labels[i], th_font(15, TH_FONT_REGULAR),
+                                  (i == 4) ? 0xF87171 : TH_HEX_TEXT);
+        lv_obj_set_width(mlbl, lv_pct(100));
+        lv_label_set_long_mode(mlbl, LV_LABEL_LONG_CLIP);
+    }
+}
+
+static void ov_open(int idx)
+{
+    if(idx < 0 || idx >= allowed_count) return;
+    ov_peer = idx;
+    if(!ov_menu) build_overflow_menu();
+    lv_obj_t *btn = allowed_rows[idx].overflow_btn;
+    if(btn) lv_obj_update_layout(btn);
+    lv_area_t a;
+    lv_obj_get_coords(btn, &a);
+    lv_obj_t *scr = lv_screen_active();
+    int32_t sw = lv_obj_get_width(scr);
+    int32_t sh = lv_obj_get_height(scr);
+    int32_t x = a.x2 - 220;
+    if(x < 8) x = 8;
+    if(x + 220 > sw - 8) x = sw - 228;
+    int32_t y = a.y2 + 8;
+    if(y + 196 > sh - 8) y = a.y1 - 204;
+    if(y < 8) y = 8;
+    lv_obj_set_pos(ov_backdrop, 0, 0);
+    lv_obj_set_pos(ov_menu, x, y);
+    lv_obj_clear_flag(ov_backdrop, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(ov_menu, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(ov_menu);
+}
+
+void ui_devices_show_overflow(int idx)
+{
+    if(!allowed_page || idx < 0 || idx >= allowed_count) return;
+    lv_obj_update_layout(allowed_page);
+    lv_obj_scroll_to_view(allowed_rows[idx].card, LV_ANIM_OFF);
+    ov_open(idx);
+}
+
+void ui_devices_show_details(int idx)
+{
+    if(idx < 0 || idx >= allowed_count) return;
+    details_toggle_for(idx, 1);
+    if(allowed_page) {
+        lv_obj_update_layout(allowed_page);
+        lv_obj_scroll_to_view(allowed_rows[idx].card, LV_ANIM_OFF);
+    }
+}
+
+void ui_devices_show_confirm(int idx)
+{
+    if(idx < 0 || idx >= allowed_count) return;
+    ov_action(4, idx);
+    if(allowed_page) {
+        lv_obj_update_layout(allowed_page);
+        lv_obj_scroll_to_view(allowed_rows[idx].card, LV_ANIM_OFF);
+    }
+}
+
+void ui_devices_open_rename(int idx)
+{
+    if(idx < 0 || idx >= allowed_count) return;
+    ov_action(3, idx);
+    if(allowed_page && rename_editor) {
+        lv_obj_update_layout(allowed_page);
+        lv_obj_scroll_to_view(rename_editor, LV_ANIM_OFF);
+    }
+}
+
+static lv_obj_t *build_overflow_button(lv_obj_t *parent, int idx)
+{
+    lv_obj_t *b = lv_obj_create(parent);
+    th_apply_flat(b);
+    lv_obj_set_size(b, 32, 32);
+    lv_obj_set_style_radius(b, 8, 0);
+    lv_obj_set_style_bg_color(b, th_color(TH_HEX_PANEL_RAISED), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(b, ov_btn_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), b);
+    /* 3-dot glyph: 21px box centred in the 32px button, 5px dots. */
+    for(int k = 0; k < 3; k++)
+        small_rect(b, 13, 6 + k * 7, 5, 5, TH_HEX_TEXT_2, 2);
+    return b;
+}
+
+static void build_allowed_row(lv_obj_t *parent, int idx, const backend_peer_t *p)
+{
+    allowed_row_t *r = &allowed_rows[idx];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->name, sizeof(r->name), "%s", p->name ? p->name : "");
+    snprintf(r->address, sizeof(r->address), "%s", p->address ? p->address : "");
+    snprintf(r->fingerprint, sizeof(r->fingerprint), "%s",
+             p->fingerprint ? p->fingerprint : "");
+
+    r->card = lv_obj_create(parent);
+    th_apply_flat(r->card);
+    lv_obj_set_flex_flow(r->card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(r->card, lv_pct(100));
+    lv_obj_set_height(r->card, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(r->card, th_color(TH_HEX_PANEL), 0);
+    lv_obj_set_style_bg_opa(r->card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(r->card, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_border_width(r->card, 1, 0);
+    lv_obj_set_style_radius(r->card, 10, 0);
+    lv_obj_set_style_shadow_width(r->card, 0, 0);
+    lv_obj_set_style_pad_all(r->card, 0, 0);
+    lv_obj_clear_flag(r->card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(r->card, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 48px anatomy row. */
+    lv_obj_t *row = th_flat(r->card);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_height(row, 48);
+    lv_obj_set_style_pad_left(row, 12, 0);
+    lv_obj_set_style_pad_right(row, 2, 0);
+    lv_obj_set_style_pad_column(row, 4, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
+
+    char num[16];
+    snprintf(num, sizeof(num), "%d.", idx + 1);
+    r->index_lbl = th_label(row, num, th_font(22, TH_FONT_BOLD), TH_HEX_MUTED);
+    lv_obj_set_width(r->index_lbl, 28);
+
+    r->name_lbl = th_label(row, r->name[0] ? r->name : "Unnamed computer",
+                           th_font(17, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
+    lv_label_set_long_mode(r->name_lbl, LV_LABEL_LONG_CLIP);
+
+    small_rect(row, 0, 0, 2, 22, 0x5B6675, 0);
+
+    lv_obj_t *ipwrap = th_flat(row);
+    lv_obj_set_height(ipwrap, 48);
+    lv_obj_set_flex_grow(ipwrap, 1);
+    lv_obj_set_style_pad_column(ipwrap, 6, 0);
+    lv_obj_set_flex_align(ipwrap, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(ipwrap, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *ip = th_label(ipwrap, r->address[0] ? r->address : "—",
+                            th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+    lv_label_set_long_mode(ip, LV_LABEL_LONG_CLIP);
+    ui_widgets_dot_state(ipwrap, p->driving, 8);
+    th_spacer(ipwrap);
+
+    lv_obj_t *gap = th_flat(row);
+    lv_obj_set_size(gap, 12, 1);
+
+    r->overflow_btn = build_overflow_button(row, idx);
+
+    /* Details expansion (hidden). */
+    r->details = lv_obj_create(r->card);
+    th_apply_flat(r->details);
+    lv_obj_set_flex_flow(r->details, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(r->details, lv_pct(100));
+    lv_obj_set_height(r->details, 88);
+    lv_obj_set_style_bg_color(r->details, th_color(TH_HEX_PANEL_RAISED), 0);
+    lv_obj_set_style_bg_opa(r->details, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(r->details, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_border_width(r->details, 1, 0);
+    lv_obj_set_style_radius(r->details, 8, 0);
+    lv_obj_set_style_pad_all(r->details, 10, 0);
+    lv_obj_set_style_pad_row(r->details, 4, 0);
+    lv_obj_clear_flag(r->details, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(r->details, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(r->details, LV_OBJ_FLAG_HIDDEN);
+    {
+        char buf[160];
+        lv_obj_t *la = th_label(r->details, "", th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+        snprintf(buf, sizeof(buf), "Address | %s", r->address[0] ? r->address : "unknown");
+        lv_label_set_text(la, buf);
+        lv_obj_set_width(la, lv_pct(100));
+        lv_obj_set_height(la, 20);
+        lv_label_set_long_mode(la, LV_LABEL_LONG_WRAP);
+        lv_obj_t *lf = th_label(r->details, "", th_font(13, TH_FONT_REGULAR), TH_HEX_MUTED);
+        snprintf(buf, sizeof(buf), "Fingerprint | %s",
+                 r->fingerprint[0] ? r->fingerprint : "unknown");
+        lv_label_set_text(lf, buf);
+        lv_obj_set_style_text_letter_space(lf, 1, 0);
+        lv_obj_set_width(lf, lv_pct(100));
+        lv_obj_set_height(lf, 36);
+        lv_label_set_long_mode(lf, LV_LABEL_LONG_WRAP);
+        lv_obj_t *lt = th_label(r->details, "Trust | Allowed",
+                                th_font(15, TH_FONT_REGULAR), TH_HEX_FAINT);
+        lv_obj_set_height(lt, 20);
+    }
+
+    /* Delete confirmation (hidden). */
+    r->confirm = lv_obj_create(r->card);
+    th_apply_flat(r->confirm);
+    lv_obj_set_flex_flow(r->confirm, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(r->confirm, lv_pct(100));
+    lv_obj_set_height(r->confirm, 136);
+    lv_obj_set_style_bg_color(r->confirm, th_color(TH_HEX_PANEL), 0);
+    lv_obj_set_style_bg_opa(r->confirm, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(r->confirm, th_color(0xF87171), 0);
+    lv_obj_set_style_border_width(r->confirm, 1, 0);
+    lv_obj_set_style_radius(r->confirm, 10, 0);
+    lv_obj_set_style_pad_all(r->confirm, 12, 0);
+    lv_obj_set_style_pad_row(r->confirm, 8, 0);
+    lv_obj_clear_flag(r->confirm, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(r->confirm, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(r->confirm, LV_OBJ_FLAG_HIDDEN);
+    r->confirm_title = th_label(r->confirm, "", th_font(15, TH_FONT_BOLD), TH_HEX_TEXT);
+    lv_obj_set_width(r->confirm_title, lv_pct(100));
+    lv_obj_set_height(r->confirm_title, 40);
+    lv_label_set_long_mode(r->confirm_title, LV_LABEL_LONG_WRAP);
+    lv_obj_t *csub = th_label(r->confirm,
+        "This computer will no longer be allowed to connect automatically.",
+        th_font(15, TH_FONT_REGULAR), TH_HEX_FAINT);
+    lv_obj_set_width(csub, lv_pct(100));
+    lv_obj_set_height(csub, 40);
+    lv_label_set_long_mode(csub, LV_LABEL_LONG_WRAP);
+    lv_obj_t *brow = th_flat(r->confirm);
+    lv_obj_set_width(brow, lv_pct(100));
+    lv_obj_set_height(brow, 36);
+    lv_obj_set_style_pad_column(brow, 8, 0);
+    lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *bcancel = th_button(brow, "Cancel", TH_BTN_SECONDARY, 96, 36);
+    lv_obj_add_event_cb(bcancel, confirm_cancel_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    lv_obj_t *bdel = th_button(brow, "Delete", TH_BTN_DANGER, 96, 36);
+    lv_obj_add_event_cb(bdel, confirm_delete_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+}
+
+static void build_rename_editor(lv_obj_t *parent)
+{
+    rename_editor = lv_obj_create(parent);
+    th_apply_flat(rename_editor);
+    lv_obj_set_flex_flow(rename_editor, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(rename_editor, lv_pct(100));
+    lv_obj_set_height(rename_editor, 132);
+    lv_obj_set_style_bg_color(rename_editor, th_color(TH_HEX_PANEL), 0);
+    lv_obj_set_style_bg_opa(rename_editor, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(rename_editor, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_border_width(rename_editor, 1, 0);
+    lv_obj_set_style_radius(rename_editor, 12, 0);
+    lv_obj_set_style_pad_all(rename_editor, 12, 0);
+    lv_obj_set_style_pad_row(rename_editor, 8, 0);
+    lv_obj_clear_flag(rename_editor, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(rename_editor, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(rename_editor, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *t = th_label(rename_editor, "Rename computer",
+                           th_font(15, TH_FONT_BOLD), TH_HEX_TEXT);
+    lv_obj_set_height(t, 20);
+    rename_area = lv_textarea_create(rename_editor);
+    lv_obj_set_size(rename_area, 320, 36);
+    lv_textarea_set_placeholder_text(rename_area, "Friendly name");
+    lv_textarea_set_one_line(rename_area, true);
+    th_apply_textarea(rename_area);
+    lv_obj_add_event_cb(rename_area, rename_text_changed, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *brow = th_flat(rename_editor);
+    lv_obj_set_width(brow, lv_pct(100));
+    lv_obj_set_height(brow, 36);
+    lv_obj_set_style_pad_column(brow, 8, 0);
+    lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *bcancel = th_button(brow, "Cancel", TH_BTN_SECONDARY, 96, 36);
+    lv_obj_add_event_cb(bcancel, rename_cancel_clicked, LV_EVENT_CLICKED, NULL);
+    rename_save_btn = th_button(brow, "Save", TH_BTN_PRIMARY, 96, 36);
+    lv_obj_add_event_cb(rename_save_btn, rename_save_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_state(rename_save_btn, LV_STATE_DISABLED);
+}
+
 static void multi_toggle(void *user_data, const char *label, int checked)
 {
     (void)user_data;
@@ -431,19 +945,24 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_width(mnote, lv_pct(100));
     lv_label_set_long_mode(mnote, LV_LABEL_LONG_WRAP);
 
-    /* ---- Allowed devices (read-only mirror of the book) -------------- */
+    /* ---- Allowed devices (SET-06 rows with overflow menus) ---------- */
     lv_obj_t *ahead = th_flat(page);
     lv_obj_set_width(ahead, lv_pct(100));
     lv_obj_set_height(ahead, 26);
     th_label(ahead, "Allowed devices", th_font(18, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(ahead);
 
+    allowed_page = page;
     int n = 0;
     const backend_peer_t *nearby = backend_stub_nearby(&n);
-    for(int i = 0; i < n; i++) {
-        ui_widgets_peer_row(page, i + 1, nearby[i].name, nearby[i].address,
-                            nearby[i].connected && nearby[i].driving);
+    allowed_count = n < 8 ? n : 8;
+    for(int i = 0; i < allowed_count; i++)
+        build_allowed_row(page, i, &nearby[i]);
+    if(n == 0) {
+        th_label(page, "No computers yet. Press + to add one, or Scan to find some.",
+                 th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     }
+    build_rename_editor(page);
 
     return page;
 }
