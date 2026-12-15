@@ -1,5 +1,6 @@
 #include "lvgl.h"
 #include "ui_app.h"
+#include "ui_connect.h"
 #include "ui_pairing.h"
 #include "backend_stub.h"
 #include "driver_offscreen.h"
@@ -19,8 +20,9 @@
  *   thekvm-ui-lvgl --screen=devices --screenshot=devices.ppm
  *   thekvm-ui-lvgl --screen=pairing --screenshot=pairing.ppm
  *
- * Screens: connect (default) | devices | settings | guide | pairing
- * (pairing = Connect page with the pairing dialog open).
+ * Screens: connect (default) | devices | settings | guide | pairing |
+ * rolepopup (pairing = Connect page with the pairing dialog open;
+ * rolepopup = Connect page with the role dropdown popup open).
  *
  * Without SDL2 there is no window to open: the app renders a few frames
  * offscreen and exits with a note (use --screenshot to see a screen).
@@ -118,6 +120,10 @@ int main(int argc, char **argv)
     } else if(strcmp(screen, "pairing") == 0) {
         ui_app_show_page(UI_PAGE_CONNECT);
         ui_pairing_show("Studio-PC", "192.168.1.41", 1);
+    } else if(strcmp(screen, "rolepopup") == 0) {
+        ui_app_show_page(UI_PAGE_CONNECT);
+        lv_obj_update_layout(lv_screen_active());
+        ui_connect_open_role_popup();
     } else if(strcmp(screen, "connect") != 0) {
         fprintf(stderr, "Unknown --screen value: %s (using connect)\n", screen);
     }

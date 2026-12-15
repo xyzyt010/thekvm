@@ -168,13 +168,13 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): custom dropdown popup
-  with captions/icons, arrangement mesh arrows/chevrons/settle
-  animation, inline pairing surfaces + floating banners, guide
-  MonitorCard diagrams + expanding-ring radar, overflow
-  menu/details/delete/rename, discovery sheet, hover cursor shaping,
-  light theme, custom overlay scrollbars. (Guide numbered step
-  circles and Connect/Scan spinner arcs landed in round 2.)
+- Still deferred (audit items, next segments): arrangement mesh
+  arrows/chevrons/settle animation, inline pairing surfaces +
+  floating banners, guide MonitorCard diagrams + expanding-ring
+  radar, overflow menu/details/delete/rename, discovery sheet, hover
+  cursor shaping, light theme, custom overlay scrollbars. (Guide
+  numbered step circles and Connect/Scan spinner arcs landed in
+  round 2; the custom role dropdown popup landed in round 3.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -200,6 +200,20 @@
   sibling address owner (checked on the same connection); accepted
   sibling dials log a WARN with both fingerprints.
 - Daemon tests 115/115, platform tests 58/58.
+- **LVGL custom role dropdown (round 3)**: native `lv_dropdown`
+  replaced by a Slint-parity pill (140x36, role glyph drawn from
+  `lv_line` segments at the Slint path coordinates, 15px/600 label,
+  200ms animated chevron, brief applying donut on pick) + 340x214
+  top-layer popup with 68px caption rows, icon boxes, selected-row
+  hover/check, outside-click backdrop close. Pill is Tab-focusable
+  (Enter toggles, Slint combobox parity). Verified: offscreen
+  `--screen=rolepopup` screenshot + SDL window keyboard probe
+  (Tab-focus ring, Enter opens). Arrow directions follow pill
+  semantics; Slint's popup passes its two arrow icons swapped
+  relative to its own pill, so the pill meaning wins. Row mouse
+  pick uses the same CLICKED dispatch as every LVGL button
+  (synthetic mouse events do not reach the SDL window in this
+  harness, so the pick itself was not click-verified).
 
 ## Deploys this round
 - Final (round 2): Windows daemon `E5AC031E…`, UI `6A05CFD3…`
