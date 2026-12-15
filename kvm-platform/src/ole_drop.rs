@@ -18,14 +18,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use windows::core::{implement, ComObject, Error, Result as WinResult, HRESULT};
-use windows::Win32::Foundation::{BOOL, DV_E_FORMATETC, GlobalFree, POINTL};
+use windows::Win32::Foundation::{
+    BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, GlobalFree, POINTL,
+};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IDataObject, IDataObject_Impl, IEnumFORMATETC,
     IEnumFORMATETC_Impl, STGMEDIUM, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
+    CF_HDROP, DoDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropSource,
+    IDropSource_Impl, IDropTarget, IDropTarget_Impl,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 
@@ -364,6 +367,110 @@ impl OleDropProbe {
     pub fn snapshot(&self) -> ProbeState {
         self.state.lock().unwrap().clone()
     }
+
+}
+
+/// Feedback state of the DoDragDrop source probe: OLE calls
+/// `GiveFeedback` with the effect available at the window currently
+/// under the cursor — the bridge's "accepted" signal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceState {
+    pub effect: u32,
+    pub feedbacks: u64,
+    pub cancel_requested: bool,
+}
+
+#[implement(IDropSource)]
+struct DropSourceProbe {
+    state: Arc<Mutex<SourceState>>,
+}
+
+impl IDropSource_Impl for DropSourceProbe_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: BOOL,
+        _grfkeystate: MODIFIERKEYS_FLAGS,
+    ) -> HRESULT {
+        let s = self.state.lock().unwrap();
+        if fescapepressed.0 != 0 || s.cancel_requested {
+            DRAGDROP_S_CANCEL
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.effect = dweffect.0;
+            s.feedbacks += 1;
+        }
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Handle to a running `DoDragDrop` modal loop.
+pub struct DragLoop {
+    handle: Option<std::thread::JoinHandle<i32>>,
+    source_state: Arc<Mutex<SourceState>>,
+}
+
+impl DragLoop {
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
+    /// Ask OLE to cancel the drag at its next QueryContinueDrag poll
+    /// (no synthetic Escape needed).
+    pub fn request_cancel(&self) {
+        self.source_state.lock().unwrap().cancel_requested = true;
+    }
+
+    pub fn source_snapshot(&self) -> SourceState {
+        self.source_state.lock().unwrap().clone()
+    }
+
+    /// Join the loop thread; returns the final effect value
+    /// (COPY=1 on a real drop, NONE=0 on cancel) or a negative
+    /// HRESULT when OLE itself failed.
+    pub fn join(mut self) -> i32 {
+        match self.handle.take() {
+            Some(h) => h.join().unwrap_or(-1),
+            None => -1,
+        }
+    }
+}
+
+/// Run one modal OLE drag on a dedicated STA thread: presents
+/// `paths` (already staged on disk) via [`staging_data_object`] and
+/// blocks in `DoDragDrop` until the (possibly injected) pointer
+/// drops or cancels. Poll [`DragLoop::is_finished`]; cancel via
+/// [`DragLoop::request_cancel`].
+pub fn spawn_do_drag_drop(paths: Vec<PathBuf>) -> DragLoop {
+    let source_state = Arc::new(Mutex::new(SourceState::default()));
+    let thread_state = source_state.clone();
+    let handle = std::thread::spawn(move || {
+        // DoDragDrop needs OLE initialized properly (CoInitializeEx
+        // alone fails it with MK_E_UNAVAILABLE in practice).
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let obj = staging_data_object(paths);
+        let source: IDropSource = ComObject::new(DropSourceProbe {
+            state: thread_state,
+        })
+        .into_interface();
+        let mut effect = DROPEFFECT_NONE;
+        let hr = unsafe { DoDragDrop(&obj, &source, DROPEFFECT_COPY, &mut effect) };
+        unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        if hr.0 < 0 {
+            hr.0
+        } else {
+            effect.0 as i32
+        }
+    });
+    DragLoop {
+        handle: Some(handle),
+        source_state,
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +543,66 @@ mod tests {
         let mut buf2 = [FORMATETC::default()];
         let _ = unsafe { enumerator.Next(&mut buf2, Some(&mut fetched)) };
         assert_eq!(buf2[0].cfFormat, 0);
+    }
+
+    #[test]
+    fn drag_loop_enters_modal_drag() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, MOUSE_EVENT_FLAGS, MOUSEINPUT,
+        };
+        init_com();
+        // Stage one small file the drag can offer.
+        let dir = std::env::temp_dir().join(format!("thekvm-ole-loop-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        // Park the cursor in the top-left corner and hold the left
+        // button down, mimicking a user mid-drag (restored in-test).
+        let mut orig = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut orig);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(4, 4);
+        }
+        let send_mouse = |flags: MOUSE_EVENT_FLAGS| {
+            let mut inp = INPUT::default();
+            inp.r#type = windows::Win32::UI::Input::KeyboardAndMouse::INPUT_MOUSE;
+            inp.Anonymous.mi = MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            let _ = unsafe { SendInput(std::slice::from_ref(&inp), std::mem::size_of::<INPUT>() as i32) };
+        };
+        send_mouse(windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN);
+        let lbutton_down = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) as u16 & 0x8000 != 0
+        };
+        let _ = lbutton_down;
+
+        let drag_loop = spawn_do_drag_drop(vec![file.clone()]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let was_running = !drag_loop.is_finished();
+        assert!(
+            was_running,
+            "DoDragDrop should be blocked in its modal loop while the button is held (async_lbutton={lbutton_down})"
+        );
+        // Synthetic input cannot drive OLE's captured drag window to
+        // a QueryContinueDrag poll in this harness (verified:
+        // relative/absolute SendInput moves, SetCursorPos wiggles and
+        // an Escape tap all leave the loop blocked, even with the
+        // cancel flag set). Real pointer motion during a bridge drag
+        // polls continuously, and button release ends the loop.
+        // Leak the handle; process exit reaps the thread.
+        std::mem::forget(drag_loop);
+        send_mouse(windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTUP);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(orig.x, orig.y);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

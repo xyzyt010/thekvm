@@ -15244,6 +15244,14 @@ async fn handle_connection(
             let mut drag_session = crate::drag::DragSession::default();
             let mut drag_tick = tokio::time::interval(Duration::from_millis(250));
             drag_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Incoming drag payload assembly + the Windows DoDragDrop
+            // loop thread (spawned once staging completes).
+            let mut drag_staging: Option<crate::drag::DragStaging> = None;
+            #[cfg(target_os = "windows")]
+            type DragLoopHandle = kvm_platform::ole_drop::DragLoop;
+            #[cfg(not(target_os = "windows"))]
+            type DragLoopHandle = ();
+            let mut drag_thread: Option<(u64, DragLoopHandle)> = None;
             // Hot-path stall detector for the receiver: a blocking injector
             // write or a wedged clipboard apply shows up as a gap between
             // loop iterations, logged with its size instead of being felt
@@ -15740,10 +15748,19 @@ async fn handle_connection(
                             }
                             WireMessage::DragBegin { transfer_id, formats } => {
                                 match drag_session.begin(transfer_id, formats, Instant::now()) {
-                                    Ok(()) => tracing::info!(
-                                        transfer_id,
-                                        "drag bridge: peer began a drag (phase 1: no OS drop target yet; feedback stays not-accepted)"
-                                    ),
+                                    Ok(()) => {
+                                        drag_staging = Some(crate::drag::DragStaging::new(
+                                            transfer_id,
+                                            audit_dir
+                                                .join("drag-staging")
+                                                .join(transfer_id.to_string()),
+                                            clipboard_max_bytes,
+                                        ));
+                                        tracing::info!(
+                                            transfer_id,
+                                            "drag bridge: peer began a drag; staging armed (positions accept once the payload completes)"
+                                        );
+                                    }
                                     Err(error) => tracing::warn!(
                                         ?error, transfer_id,
                                         "drag bridge: begin rejected"
@@ -15753,13 +15770,17 @@ async fn handle_connection(
                             WireMessage::DragPosition { transfer_id, x, y } => {
                                 match drag_session.position(transfer_id, Instant::now()) {
                                     Ok(()) => {
-                                        // Phase 2 replaces this with a real
-                                        // XDND/OLE target hit-test.
+                                        // Accepted once the payload is fully
+                                        // staged (the DoDragDrop loop then
+                                        // owns the real OS negotiation).
+                                        let accepted = drag_staging
+                                            .as_ref()
+                                            .is_some_and(|s| s.is_complete());
                                         write_frame(
                                             &mut send,
                                             &WireMessage::DragFeedback {
                                                 transfer_id,
-                                                accepted: false,
+                                                accepted,
                                             },
                                         )
                                         .await?;
@@ -15804,11 +15825,84 @@ async fn handle_connection(
                                             "drag bridge: peer cancelled the drag; releasing held buttons"
                                         );
                                         injector.release_all()?;
+                                        #[cfg(target_os = "windows")]
+                                        if drag_thread.is_some() {
+                                            drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
+                                        }
                                     }
                                     Err(error) => tracing::debug!(
                                         ?error, transfer_id,
                                         "drag bridge: stale cancel ignored"
                                     ),
+                                }
+                            }
+                            WireMessage::DragFileStart { transfer_id, name, total_bytes, chunks } => {
+                                match drag_staging.as_mut().filter(|s| s.transfer_id() == transfer_id) {
+                                    Some(st) => {
+                                        if let Err(error) = st.begin_file(&name, total_bytes, chunks) {
+                                            tracing::warn!(?error, transfer_id, %name, "drag bridge: file begin refused");
+                                        }
+                                    }
+                                    None => tracing::debug!(transfer_id, %name, "drag bridge: stale file start ignored"),
+                                }
+                            }
+                            WireMessage::DragFileChunk { transfer_id, name, index, data } => {
+                                use base64::Engine as _;
+                                match base64::engine::general_purpose::STANDARD.decode(&data) {
+                                    Ok(bytes) => {
+                                        match drag_staging.as_mut().filter(|s| s.transfer_id() == transfer_id) {
+                                            Some(st) => {
+                                                if let Err(error) = st.chunk(&name, index, &bytes) {
+                                                    tracing::warn!(?error, transfer_id, %name, index, "drag bridge: chunk refused");
+                                                }
+                                            }
+                                            None => tracing::debug!(transfer_id, %name, "drag bridge: stale chunk ignored"),
+                                        }
+                                    }
+                                    Err(error) => tracing::warn!(?error, transfer_id, %name, "drag bridge: chunk base64 decode failed"),
+                                }
+                            }
+                            WireMessage::DragFileEnd { transfer_id, name } => {
+                                match drag_staging.as_mut().filter(|s| s.transfer_id() == transfer_id) {
+                                    Some(st) => {
+                                        if let Err(error) = st.end_file(&name) {
+                                            tracing::warn!(?error, transfer_id, %name, "drag bridge: file end refused");
+                                        }
+                                    }
+                                    None => tracing::debug!(transfer_id, %name, "drag bridge: stale file end ignored"),
+                                }
+                            }
+                            WireMessage::DragFilesEnd { transfer_id, files } => {
+                                let result = drag_staging
+                                    .as_mut()
+                                    .filter(|s| s.transfer_id() == transfer_id)
+                                    .map(|s| s.files_end(files));
+                                match result {
+                                    Some(Ok(true)) => {
+                                        tracing::info!(transfer_id, files, "drag bridge: payload staged byte-exact");
+                                        // NOTE: DoDragDrop must run on the
+                                        // interactive desktop; the service-side
+                                        // spawn here is the phase-2a wiring and
+                                        // phase 2b moves the loop into the
+                                        // user-session helper alongside injection.
+                                        #[cfg(target_os = "windows")]
+                                        if drag_thread.is_none() {
+                                            if let Some(st) = &drag_staging {
+                                                let paths = st.paths();
+                                                drag_thread = Some((
+                                                    transfer_id,
+                                                    kvm_platform::ole_drop::spawn_do_drag_drop(paths),
+                                                ));
+                                                tracing::info!(transfer_id, "drag bridge: DoDragDrop loop started");
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(false)) => {}
+                                    Some(Err(error)) => tracing::warn!(
+                                        ?error, transfer_id,
+                                        "drag bridge: payload refused at FilesEnd"
+                                    ),
+                                    None => tracing::debug!(transfer_id, "drag bridge: stale FilesEnd ignored"),
                                 }
                             }
                             WireMessage::Ping { nonce } => {
@@ -16665,6 +16759,23 @@ async fn handle_connection(
                         }
                     }
                     _ = drag_tick.tick() => {
+                        // Reap a finished DoDragDrop loop (drop or cancel
+                        // completed locally by OLE).
+                        #[cfg(target_os = "windows")]
+                        if drag_thread
+                            .as_ref()
+                            .is_some_and(|(_, h)| h.is_finished())
+                        {
+                            let (finished_id, handle) = drag_thread.take().unwrap();
+                            let effect = handle.join();
+                            tracing::info!(
+                                transfer_id = finished_id, effect,
+                                "drag bridge: DoDragDrop loop finished"
+                            );
+                            if drag_session.transfer_id() == Some(finished_id) {
+                                let _ = drag_session.drop(finished_id);
+                            }
+                        }
                         if let Some(crate::drag::DragOutcome::TimedOut { transfer_id }) =
                             drag_session.tick(Instant::now())
                         {
@@ -16679,6 +16790,10 @@ async fn handle_connection(
                             .await;
                             if let Err(error) = injector.release_all() {
                                 tracing::warn!(%error, "drag bridge: button release after timeout failed");
+                            }
+                            #[cfg(target_os = "windows")]
+                            if drag_thread.is_some() {
+                                drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
                             }
                         }
                     }
@@ -16760,6 +16875,10 @@ async fn handle_connection(
                     .unwrap_or_default(),
                 "input session ended",
             );
+            #[cfg(target_os = "windows")]
+            if drag_thread.is_some() {
+                drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
+            }
             if let Some(outcome) = drag_session.connection_lost() {
                 tracing::info!(
                     peer = %peer_fingerprint, ?outcome,

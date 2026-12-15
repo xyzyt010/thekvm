@@ -283,9 +283,31 @@
   `CF_HDROP` (HGLOBAL DROPFILES blob, single-format enumerator)
   and a recording `IDropTarget` probe answering
   `DROPEFFECT_COPY` iff `CF_HDROP` is offered — 3 COM tests pass
-  (blob layout, GetData round-trip, probe transitions). Still
-  pending: the `DoDragDrop` loop on an OLE apartment thread driven
-  by Drag* messages, the file-data plane, and the Linux XDND end.
+  (blob layout, GetData round-trip, probe transitions).
+- **Drag data plane + DoDragDrop loop (round 9)**: `DragFileStart/
+  Chunk/End` + `DragFilesEnd` wire variants (clipboard-file shaped,
+  transfer-id scoped); receiver-side `DragStaging` assembler
+  (bare-basename sanitisation, sequential chunks, aggregate cap
+  reusing the clipboard cap, byte-exact FilesEnd validation —
+  fail-closed, partial files never offered). Position feedback now
+  answers `accepted` once staging completes. On completion the
+  Windows receiver spawns `spawn_do_drag_drop` (dedicated STA
+  thread, `OleInitialize`, staging `IDataObject` + `IDropSource`
+  feedback probe whose `QueryContinueDrag` polls a cancel flag and
+  whose `GiveFeedback` records OLE's per-window effect); the
+  receiver tick arm reaps the thread (drop/cancel cleanup) and
+  cancel/timeout/link-loss call `request_cancel`. Harness finding:
+  synthetic input cannot drive OLE's captured drag window to a
+  `QueryContinueDrag` poll (relative/absolute SendInput moves,
+  SetCursorPos wiggles and Escape all leave the loop blocked even
+  with the cancel flag set — verified by instrumentation), so the
+  loop test asserts the demonstrable contract (enters the modal
+  drag and blocks with the button held). Production placement
+  caveat: `DoDragDrop` must run on the interactive desktop, so
+  phase 2c moves the loop into the user-session helper alongside
+  injection; the service-side spawn is wired but not yet the final
+  home. Still pending: driver-side drag initiation (held-button
+  crossing detection), the helper placement, and the Linux XDND end.
 
 - **LVGL overflow menu (round 8)**: Allowed-devices rows are now
   the Slint SET-06 anatomy (48px bordered cards: 22/700 index,
@@ -304,7 +326,7 @@
   CLICKED dispatch without a live click test; the delete confirm
   focus-trap/Escape behaviour is deferred with the mock.)
 
-## Drag-and-drop bridge design (phase 1 + loop wiring done; DoDragDrop loop, data plane and XDND end pending)
+## Drag-and-drop bridge design (phases 1-2b done; helper placement, driver initiation and XDND end pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:
@@ -346,15 +368,15 @@ regress. Sketch, to build in phases after physical-test sign-off:
   home and cancels remotely, local drag continues).
 
 ## Deploys this round
-- Final (round 7): Windows daemon `3E8D603C…`, UI `EA381F49…`
-  (setup-verified installed hashes). Mint daemon `5338b06a…`, UI
-  `1de94820…` (deploy-script verified). Carries everything below
-  including the wired drag control plane; Mint→Windows file copy
-  re-verified end-to-end on these binaries (file9, byte-exact).
-  (Round 2 finals were Windows `E5AC031E…`/`6A05CFD3…`, Mint
-  `eb65ace5…`/`a4dc5cd2…`.)
-- Assets refreshed under tag `v0.9.99`: zip `b1eae736…`, setup
-  `fd8e9c77…`, tarball `83778ab2…`, deb `86c4a347…`, APK unchanged
+- Final (round 9): Windows daemon `0DA1C6A0…`, UI `EA381F49…`
+  (setup-verified installed hashes). Mint daemon `35208d2e…`, UI
+  `e183aa6f…` (deploy-script verified). Carries everything below
+  including the drag data plane + DoDragDrop loop; Mint→Windows
+  file copy re-verified end-to-end on these binaries (file10,
+  byte-exact). (Round 7 finals were Windows `3E8D603C…`, Mint
+  `5338b06a…`.)
+- Assets refreshed under tag `v0.9.99`: zip `2be5548b…`, setup
+  `0f8be4ce…`, tarball `ebb10d2b…`, deb `0f2d9fb3…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only

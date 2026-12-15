@@ -504,6 +504,37 @@ pub enum WireMessage {
     DragCancel {
         transfer_id: u64,
     },
+    /// One file of the drag payload, announced before its chunks
+    /// (mirrors ClipboardFileStart). `name` is a bare basename —
+    /// receivers reject anything path-like. Sent by the driver right
+    /// after DragBegin, before any position can be accepted.
+    DragFileStart {
+        transfer_id: u64,
+        name: String,
+        total_bytes: u64,
+        chunks: u32,
+    },
+    /// One base64 slice of the current drag file (`index` from 0,
+    /// arrival order; ASCII so any split point is safe).
+    DragFileChunk {
+        transfer_id: u64,
+        name: String,
+        index: u32,
+        data: String,
+    },
+    /// End of one drag file (receiver validates byte count, then the
+    /// file joins the staging set a drop may offer).
+    DragFileEnd {
+        transfer_id: u64,
+        name: String,
+    },
+    /// End of the whole drag payload: staging is complete (and the
+    /// receiver may start accepting positions) only when every
+    /// announced file arrived byte-exact.
+    DragFilesEnd {
+        transfer_id: u64,
+        files: u32,
+    },
     ReleaseAll,
     /// Administrative link teardown: the sender's user pressed Disconnect
     /// for `link_id`. The receiver bans the epoch (like a local Disconnect
@@ -1194,6 +1225,26 @@ mod tests {
             WireMessage::DragLeave { transfer_id: 42 },
             WireMessage::DragDrop { transfer_id: 42 },
             WireMessage::DragCancel { transfer_id: 42 },
+            WireMessage::DragFileStart {
+                transfer_id: 42,
+                name: "a.txt".into(),
+                total_bytes: 3,
+                chunks: 1,
+            },
+            WireMessage::DragFileChunk {
+                transfer_id: 42,
+                name: "a.txt".into(),
+                index: 0,
+                data: "YWJj".into(),
+            },
+            WireMessage::DragFileEnd {
+                transfer_id: 42,
+                name: "a.txt".into(),
+            },
+            WireMessage::DragFilesEnd {
+                transfer_id: 42,
+                files: 1,
+            },
         ];
         for message in &messages {
             let raw = serde_json::to_string(message).unwrap();
