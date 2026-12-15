@@ -31,6 +31,9 @@ typedef struct {
     int enter_bottom;/* teal bar on the bottom screen edge */
     int exit_left;   /* green bar on the left screen edge */
     int enter_right; /* teal bar on the right screen edge */
+    int exit_bottom; /* green bar on the bottom screen edge */
+    int enter_top;   /* teal bar on the top screen edge */
+    const char *title; /* NULL = "THIS PC"/"LINKED" by is_self (guide overrides) */
 } ui_monitor_opts_t;
 
 lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,

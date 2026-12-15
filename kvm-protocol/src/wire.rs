@@ -215,6 +215,13 @@ pub struct Hello {
     /// `overshoot_entry` in Accepted.
     #[serde(default)]
     pub overshoot_entry: bool,
+    /// The sender can drive the drag-and-drop bridge control plane
+    /// (DragBegin/Position/Feedback/Leave/Drop/Cancel) on the episode
+    /// stream. Absent/false on older peers and until the OS-level
+    /// OLE/XDND impersonation lands (phase 2); the receiver enables it
+    /// by replying with `drag_bridge` in Accepted.
+    #[serde(default)]
+    pub drag_bridge: bool,
 }
 
 /// One machine placed in the multi-node grid. `col`/`row` are 0-based
@@ -327,6 +334,11 @@ pub enum WireMessage {
         /// Absent/false on older peers.
         #[serde(default)]
         overshoot_entry: bool,
+        /// The receiver accepts Drag* bridge messages for this link
+        /// (see Hello `drag_bridge`). Absent/false on older peers, and
+        /// while the bridge is control-plane-only (phase 1).
+        #[serde(default)]
+        drag_bridge: bool,
     },
     Input(InputPacket),
     /// Arbitrary Unicode text from a controller-only client (the Android
@@ -455,6 +467,42 @@ pub enum WireMessage {
     ClipboardFilesEnd {
         revision: u64,
         files: u32,
+    },
+    /// Drag-and-drop bridge control plane, phase 1 (state machine,
+    /// timeouts, cancel safety; OS impersonation in phase 2). Only
+    /// sent when both sides negotiated `drag_bridge`. `transfer_id`
+    /// ties one whole drag together; `formats` are MIME types
+    /// (v1: files only, `text/uri-list`).
+    DragBegin {
+        transfer_id: u64,
+        formats: Vec<String>,
+    },
+    /// Driver pointer position over the receiver's screen, in the
+    /// receiver's logical coordinates.
+    DragPosition {
+        transfer_id: u64,
+        x: i32,
+        y: i32,
+    },
+    /// Receiver verdict for the last position: a drop target there
+    /// accepts this drag (its highlight is on).
+    DragFeedback {
+        transfer_id: u64,
+        accepted: bool,
+    },
+    /// Driver pointer left the receiver's screen mid-drag. The drag
+    /// itself continues driver-side; the remote target disarms.
+    DragLeave {
+        transfer_id: u64,
+    },
+    /// Driver released over an accepting target: drop now.
+    DragDrop {
+        transfer_id: u64,
+    },
+    /// Either side aborted the drag (timeout, Escape, link loss).
+    /// Receivers must end the drag and force-release held buttons.
+    DragCancel {
+        transfer_id: u64,
     },
     ReleaseAll,
     /// Administrative link teardown: the sender's user pressed Disconnect
@@ -1126,6 +1174,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drag_bridge_variants_roundtrip_and_old_peers_default_off() {
+        // Every Drag variant survives a JSON round-trip unchanged.
+        let messages = [
+            WireMessage::DragBegin {
+                transfer_id: 42,
+                formats: vec!["text/uri-list".into()],
+            },
+            WireMessage::DragPosition {
+                transfer_id: 42,
+                x: 640,
+                y: -12,
+            },
+            WireMessage::DragFeedback {
+                transfer_id: 42,
+                accepted: true,
+            },
+            WireMessage::DragLeave { transfer_id: 42 },
+            WireMessage::DragDrop { transfer_id: 42 },
+            WireMessage::DragCancel { transfer_id: 42 },
+        ];
+        for message in &messages {
+            let raw = serde_json::to_string(message).unwrap();
+            let back: WireMessage = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back).unwrap(),
+                raw,
+                "round-trip mismatch for {message:?}"
+            );
+        }
+        // Older peers omit drag_bridge entirely: it must decode false
+        // in both Hello and Accepted (capability stays off).
+        let hello: WireMessage = serde_json::from_str(
+            r#"{"Hello":{"node_name":"x","mode":"Bidirectional","lock_screen_requested":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(hello, WireMessage::Hello(ref h) if !h.drag_bridge));
+        let accepted: WireMessage =
+            serde_json::from_str(r#"{"Accepted":{"lock_screen_enabled":false}}"#).unwrap();
+        assert!(matches!(accepted, WireMessage::Accepted { drag_bridge: false, .. }));
+    }
+
     #[tokio::test]
     async fn rejects_oversized_clipboard_frames_before_writing() {
         let (mut left, _right) = tokio::io::duplex(1024);
@@ -1442,6 +1532,7 @@ mod tests {
             link_id: None,
             udp_motion: false,
             overshoot_entry: false,
+            drag_bridge: false,
         }))
         .is_err());
     }
@@ -1461,6 +1552,7 @@ mod tests {
             link_id: None,
             udp_motion: false,
             overshoot_entry: false,
+            drag_bridge: false,
         }))
         .is_err());
         assert!(validate_message(&WireMessage::PairRequest {

@@ -9,4 +9,7 @@
 
 lv_obj_t *ui_guide_create(lv_obj_t *parent);
 
+/* Jump to a guide page (screenshot harness: --screen=guide3/guide4). */
+void ui_guide_show_page(int idx);
+
 #endif /* UI_GUIDE_H */

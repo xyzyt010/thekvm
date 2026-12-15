@@ -6,6 +6,7 @@
 //!   (reaches GDM/SDDM/LightDM greeters + lock screens)
 
 mod control;
+mod drag;
 mod service;
 
 #[cfg(target_os = "windows")]

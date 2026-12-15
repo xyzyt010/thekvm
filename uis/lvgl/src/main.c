@@ -1,6 +1,7 @@
 #include "lvgl.h"
 #include "ui_app.h"
 #include "ui_connect.h"
+#include "ui_guide.h"
 #include "backend_stub.h"
 #include "driver_offscreen.h"
 #ifdef THEKVM_UI_HAVE_SDL2
@@ -132,6 +133,12 @@ int main(int argc, char **argv)
         ui_app_show_pairing_banner("Studio-PC", backend_stub_pairing_code());
         ui_app_show_link_banner("Office-PC");
         ui_app_show_toast("File copied to Studio-PC | clip-test-file.txt (mock)");
+    } else if(strcmp(screen, "guide3") == 0) {
+        ui_app_show_page(UI_PAGE_GUIDE);
+        ui_guide_show_page(3);
+    } else if(strcmp(screen, "guide4") == 0) {
+        ui_app_show_page(UI_PAGE_GUIDE);
+        ui_guide_show_page(4);
     } else if(strcmp(screen, "rolepopup") == 0) {
         ui_app_show_page(UI_PAGE_CONNECT);
         lv_obj_update_layout(lv_screen_active());

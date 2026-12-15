@@ -168,14 +168,14 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): guide MonitorCard
-  diagrams + expanding-ring radar, overflow menu/details/delete/
-  rename, discovery sheet, hover cursor shaping, light theme,
-  custom overlay scrollbars. (Guide numbered step circles and
-  Connect/Scan spinner arcs landed in round 2; the custom role
-  dropdown popup landed in round 3; the arrangement mesh landed in
-  round 4; inline pairing surfaces + floating banners landed in
-  round 5.)
+- Still deferred (audit items, next segments): overflow
+  menu/details/delete/rename, discovery sheet, hover cursor
+  shaping, light theme, custom overlay scrollbars. (Guide numbered
+  step circles and Connect/Scan spinner arcs landed in round 2; the
+  custom role dropdown popup landed in round 3; the arrangement
+  mesh landed in round 4; inline pairing surfaces + floating
+  banners landed in round 5; guide MonitorCard diagrams +
+  expanding-ring radar landed in round 6.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -243,7 +243,34 @@
   dismissed the banner (link banner moved up, status notice fired,
   toast auto-dismissed at 5s).
 
-## Drag-and-drop bridge design (not yet implemented)
+- **LVGL guide diagrams + expanding radar (round 6)**: guide pages
+  3-4 gained the Slint MonitorCard diagrams (edges pair with arrow;
+  spatial 2x2 with double-headed arrows, per-tile titles via a new
+  tile `title` override, top/bottom bars + vertical chevrons, and
+  the three disabled axis toggles). The welcome radar now matches
+  Slint's canvas: 252px, three expanding rings (36->240px over a
+  36-tick cycle,
+  fading), sin-pulsing blips at the same fractional positions, and
+  the accent centre glyph. Verified: offscreen guide/guide3/guide4
+  renders (one wrong-side bar from a positional-initializer slip
+  caught by pixel sampling and fixed); SDL live probe showed rings
+  mid-expansion (1903 differing px between frames 1.3s apart). Body
+  copy remains the LVGL condensed text; diagram order is
+  title -> diagram -> body (Slint interleaves caption text).
+- **Drag bridge phase 1 landed** (protocol + safety, no OS calls):
+  `DragBegin/Position/Feedback/Leave/Drop/Cancel` wire variants,
+  `drag_bridge` Hello/Accepted capability (serde-defaulted false;
+  currently advertised false everywhere until phase 2), and a pure
+  `DragSession` state machine in `kvm-daemon/src/drag.rs`
+  (begin/position/feedback/leave/drop/cancel, 2s inactivity timeout
+  firing exactly once, transfer-mismatch tolerance, link-loss
+  cancel) with 11 unit tests + wire round-trip/default tests.
+  Daemon 126/126, protocol 59/59. Not deployed: zero behaviour
+  change until phase 2 wires the episode loop + OLE/XDND ends, so
+  the shipped 0.9.99 binaries stay compatible (old peers default
+  the capability off both ways).
+
+## Drag-and-drop bridge design (phase 1 landed; phases 2-3 pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:

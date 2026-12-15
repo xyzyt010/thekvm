@@ -14868,6 +14868,9 @@ async fn handle_connection(
                 udp_motion: hello.udp_motion && hello.link_id.is_some(),
                 // Overshoot wirepoints accepted exactly as offered.
                 overshoot_entry: hello.overshoot_entry,
+                // Drag bridge not yet offered (phase 1: protocol and
+                // state machine only, see crate::drag).
+                drag_bridge: false,
             },
             )
             .await?;
@@ -17935,6 +17938,7 @@ async fn handle_pairing(
             motion_lane: false,
             udp_motion: false,
             overshoot_entry: false,
+            drag_bridge: false,
         },
     )
     .await?;
@@ -18608,6 +18612,10 @@ async fn open_episode_stream_inner(
             udp_motion: want_udp_motion,
             // This sender computes overshoot-model wirepoints (see Hello).
             overshoot_entry: true,
+            // Drag bridge is control-plane-only in phase 1 (see
+            // crate::drag); not offered until the OS impersonation
+            // lands in phase 2.
+            drag_bridge: false,
         }),
     )
     .await?;
