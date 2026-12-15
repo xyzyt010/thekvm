@@ -13158,7 +13158,9 @@ async fn run_capture_stream(
                 | WireMessage::ClipboardFileStart { .. }
                 | WireMessage::ClipboardFileChunk { .. }
                 | WireMessage::ClipboardFileEnd { .. }
-                | WireMessage::ClipboardFilesEnd { .. } => {
+                | WireMessage::ClipboardFilesEnd { .. }
+                | WireMessage::DragFeedback { .. }
+                | WireMessage::DragCancel { .. } => {
                     if remote_message_tx.send(message).is_err() {
                         break;
                     }
@@ -13180,6 +13182,11 @@ async fn run_capture_stream(
     // Open chunked-paste assembly for this stream (see
     // ClipboardAssembly): bounded by the configured cap.
     let mut clipboard_assembly = ClipboardAssembly::default();
+    // Outgoing drag state (phase 1 wired; a local drag initiator and
+    // the OS impersonation land in phase 2). Feedback/cancel frames
+    // from the receiver are folded in below; the session timeout is
+    // ticked on the keep-alive arm.
+    let mut drag_session = crate::drag::DragSession::default();
     // Open chunked-IMAGE assembly (see ImageAssembly): same cap.
     let mut image_assembly = ImageAssembly::default();
     let mut wheel_debt = WheelDowngrade::default();
@@ -13506,6 +13513,25 @@ async fn run_capture_stream(
                         ImageFeed::Pending => {}
                     }
                 }
+                Some(WireMessage::DragFeedback { transfer_id, accepted }) => {
+                    if let Err(error) =
+                        drag_session.feedback(transfer_id, accepted, Instant::now())
+                    {
+                        tracing::debug!(?error, transfer_id, "drag bridge: stale feedback ignored");
+                    }
+                }
+                Some(WireMessage::DragCancel { transfer_id }) => {
+                    match drag_session.cancel(transfer_id) {
+                        Ok(outcome) => tracing::info!(
+                            ?outcome,
+                            "drag bridge: receiver cancelled the drag (phase 1: no local OS drag to abort)"
+                        ),
+                        Err(error) => tracing::debug!(
+                            ?error, transfer_id,
+                            "drag bridge: stale cancel ignored"
+                        ),
+                    }
+                }
                 Some(_) => {}
                 None => break Err(anyhow::anyhow!("peer clipboard stream closed")),
             },
@@ -13526,6 +13552,16 @@ async fn run_capture_stream(
                     Ok(false) => break Err(anyhow::anyhow!("keep-alive ping stalled")),
                     Err(error) => break Err(error.into()),
                 }
+                if let Some(crate::drag::DragOutcome::TimedOut { transfer_id }) =
+                    drag_session.tick(Instant::now())
+                {
+                    tracing::warn!(
+                        transfer_id,
+                        "drag bridge: local drag timed out waiting for the receiver; cancelling remotely"
+                    );
+                    let _ = write_frame(&mut send, &WireMessage::DragCancel { transfer_id })
+                        .await;
+                }
             }
             _ = &mut remote_closed_rx => {
                 break Err(anyhow::anyhow!("peer closed the input session"));
@@ -13538,6 +13574,9 @@ async fn run_capture_stream(
 
     // Cleanup is best-effort on a broken transport, but is always attempted
     // before the stream is closed so a normal stop cannot leave held input.
+    if let Some(outcome) = drag_session.connection_lost() {
+        tracing::info!(?outcome, "drag bridge: drive stream ended with a drag active; cleaned up");
+    }
     let release_result = write_frame(&mut send, &WireMessage::ReleaseAll).await;
     let finish_result = send.finish();
     response_drain.abort();
@@ -14868,9 +14907,10 @@ async fn handle_connection(
                 udp_motion: hello.udp_motion && hello.link_id.is_some(),
                 // Overshoot wirepoints accepted exactly as offered.
                 overshoot_entry: hello.overshoot_entry,
-                // Drag bridge not yet offered (phase 1: protocol and
-                // state machine only, see crate::drag).
-                drag_bridge: false,
+                // Drag bridge accepted exactly as offered: the
+                // receiver enforces timeouts/cancel safety now; the
+                // OS drop target (phase 2) decides `accepted`.
+                drag_bridge: hello.drag_bridge,
             },
             )
             .await?;
@@ -15196,6 +15236,14 @@ async fn handle_connection(
             }
             let mut lease_check = tokio::time::interval(Duration::from_secs(5));
             lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Drag-bridge session for this episode (phase 1 wired:
+            // state machine + timeout/cancel safety; the OS drop
+            // target lands in phase 2, so feedback stays not-accepted
+            // and a drop only releases buttons). Ticked on its own
+            // 250ms arm so the 2s timeout is enforced promptly.
+            let mut drag_session = crate::drag::DragSession::default();
+            let mut drag_tick = tokio::time::interval(Duration::from_millis(250));
+            drag_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Hot-path stall detector for the receiver: a blocking injector
             // write or a wedged clipboard apply shows up as a gap between
             // loop iterations, logged with its size instead of being felt
@@ -15689,6 +15737,79 @@ async fn handle_connection(
                                 input_permit = None;
                                 link_driving.store(false, std::sync::atomic::Ordering::Relaxed);
                                 tracing::debug!("peer parked the drive; receiver is idle");
+                            }
+                            WireMessage::DragBegin { transfer_id, formats } => {
+                                match drag_session.begin(transfer_id, formats, Instant::now()) {
+                                    Ok(()) => tracing::info!(
+                                        transfer_id,
+                                        "drag bridge: peer began a drag (phase 1: no OS drop target yet; feedback stays not-accepted)"
+                                    ),
+                                    Err(error) => tracing::warn!(
+                                        ?error, transfer_id,
+                                        "drag bridge: begin rejected"
+                                    ),
+                                }
+                            }
+                            WireMessage::DragPosition { transfer_id, x, y } => {
+                                match drag_session.position(transfer_id, Instant::now()) {
+                                    Ok(()) => {
+                                        // Phase 2 replaces this with a real
+                                        // XDND/OLE target hit-test.
+                                        write_frame(
+                                            &mut send,
+                                            &WireMessage::DragFeedback {
+                                                transfer_id,
+                                                accepted: false,
+                                            },
+                                        )
+                                        .await?;
+                                        let _ = (x, y);
+                                    }
+                                    Err(error) => tracing::debug!(
+                                        ?error, transfer_id,
+                                        "drag bridge: stale position ignored"
+                                    ),
+                                }
+                            }
+                            WireMessage::DragLeave { transfer_id } => {
+                                if let Err(error) =
+                                    drag_session.leave(transfer_id, Instant::now())
+                                {
+                                    tracing::debug!(
+                                        ?error, transfer_id,
+                                        "drag bridge: stale leave ignored"
+                                    );
+                                }
+                            }
+                            WireMessage::DragDrop { transfer_id } => {
+                                match drag_session.drop(transfer_id) {
+                                    Ok(outcome) => {
+                                        tracing::info!(
+                                            ?outcome,
+                                            "drag bridge: drop received (phase 1: no OS drop; releasing held buttons)"
+                                        );
+                                        injector.release_all()?;
+                                    }
+                                    Err(error) => tracing::debug!(
+                                        ?error, transfer_id,
+                                        "drag bridge: stale drop ignored"
+                                    ),
+                                }
+                            }
+                            WireMessage::DragCancel { transfer_id } => {
+                                match drag_session.cancel(transfer_id) {
+                                    Ok(outcome) => {
+                                        tracing::info!(
+                                            ?outcome,
+                                            "drag bridge: peer cancelled the drag; releasing held buttons"
+                                        );
+                                        injector.release_all()?;
+                                    }
+                                    Err(error) => tracing::debug!(
+                                        ?error, transfer_id,
+                                        "drag bridge: stale cancel ignored"
+                                    ),
+                                }
                             }
                             WireMessage::Ping { nonce } => {
                                 // A Ping proves the peer app is alive on
@@ -16543,6 +16664,24 @@ async fn handle_connection(
                             ));
                         }
                     }
+                    _ = drag_tick.tick() => {
+                        if let Some(crate::drag::DragOutcome::TimedOut { transfer_id }) =
+                            drag_session.tick(Instant::now())
+                        {
+                            tracing::warn!(
+                                transfer_id,
+                                "drag bridge: peer drag timed out; cancelling remotely and releasing buttons"
+                            );
+                            let _ = write_frame(
+                                &mut send,
+                                &WireMessage::DragCancel { transfer_id },
+                            )
+                            .await;
+                            if let Err(error) = injector.release_all() {
+                                tracing::warn!(%error, "drag bridge: button release after timeout failed");
+                            }
+                        }
+                    }
                     revoked = revoked_rx.recv() => {
                         if revoked
                             .as_ref()
@@ -16621,6 +16760,12 @@ async fn handle_connection(
                     .unwrap_or_default(),
                 "input session ended",
             );
+            if let Some(outcome) = drag_session.connection_lost() {
+                tracing::info!(
+                    peer = %peer_fingerprint, ?outcome,
+                    "drag bridge: session ended with a drag active; cleaned up"
+                );
+            }
             drop(_link_guard);
             if let Err(error) = session_result {
                 let _ = injector.release_all();
@@ -18612,10 +18757,10 @@ async fn open_episode_stream_inner(
             udp_motion: want_udp_motion,
             // This sender computes overshoot-model wirepoints (see Hello).
             overshoot_entry: true,
-            // Drag bridge is control-plane-only in phase 1 (see
-            // crate::drag); not offered until the OS impersonation
-            // lands in phase 2.
-            drag_bridge: false,
+            // Drag bridge control plane wired (see crate::drag);
+            // the OS impersonation (phase 2) is what eventually
+            // initiates drags and answers drops on the receiver.
+            drag_bridge: true,
         }),
     )
     .await?;

@@ -265,12 +265,29 @@
   (begin/position/feedback/leave/drop/cancel, 2s inactivity timeout
   firing exactly once, transfer-mismatch tolerance, link-loss
   cancel) with 11 unit tests + wire round-trip/default tests.
-  Daemon 126/126, protocol 59/59. Not deployed: zero behaviour
-  change until phase 2 wires the episode loop + OLE/XDND ends, so
-  the shipped 0.9.99 binaries stay compatible (old peers default
-  the capability off both ways).
+  Daemon 126/126, protocol 59/59.
+- **Drag bridge wired + Windows OLE primitives (round 7)**: the
+  episode loops now own a `DragSession` each. Receiver: DragBegin/
+  Position/Leave/Drop/Cancel arms feed the session, a 250ms tick
+  arm enforces the 2s timeout (sends DragCancel back and calls
+  `injector.release_all()`), link-loss cleanup logs, and feedback
+  answers `accepted: false` until the OS target lands. Driver:
+  response drain forwards DragFeedback/DragCancel, the keep-alive
+  arm ticks the outgoing session (timeout -> DragCancel), link
+  loss cleans up. Capability is now advertised (`drag_bridge:
+  true` in Hello, echoed in Accepted) — inert today because no
+  initiator exists yet and the receiver never accepts. Deployed
+  to both machines (see hashes below) with the file-copy live
+  regression passing. Windows target primitives landed in
+  `kvm-platform/src/ole_drop.rs`: a staging `IDataObject` serving
+  `CF_HDROP` (HGLOBAL DROPFILES blob, single-format enumerator)
+  and a recording `IDropTarget` probe answering
+  `DROPEFFECT_COPY` iff `CF_HDROP` is offered — 3 COM tests pass
+  (blob layout, GetData round-trip, probe transitions). Still
+  pending: the `DoDragDrop` loop on an OLE apartment thread driven
+  by Drag* messages, the file-data plane, and the Linux XDND end.
 
-## Drag-and-drop bridge design (phase 1 landed; phases 2-3 pending)
+## Drag-and-drop bridge design (phase 1 + loop wiring done; DoDragDrop loop, data plane and XDND end pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:
@@ -312,13 +329,15 @@ regress. Sketch, to build in phases after physical-test sign-off:
   home and cancels remotely, local drag continues).
 
 ## Deploys this round
-- Final (round 2): Windows daemon `E5AC031E…`, UI `6A05CFD3…`
-  (setup-verified installed hashes). Mint daemon `eb65ace5…`, UI
-  `a4dc5cd2…` (deploy-script verified). Both carry the clipboard
-  baseline + property-atom fixes and the LAN security hardening;
-  Mint→Windows file copy re-verified end-to-end on these binaries.
-- Assets refreshed under tag `v0.9.99`: zip `1291bfa9…`, setup
-  `2549d41d…`, tarball `cb8ff6f1…`, deb `b1f04748…`, APK unchanged
+- Final (round 7): Windows daemon `3E8D603C…`, UI `EA381F49…`
+  (setup-verified installed hashes). Mint daemon `5338b06a…`, UI
+  `1de94820…` (deploy-script verified). Carries everything below
+  including the wired drag control plane; Mint→Windows file copy
+  re-verified end-to-end on these binaries (file9, byte-exact).
+  (Round 2 finals were Windows `E5AC031E…`/`6A05CFD3…`, Mint
+  `eb65ace5…`/`a4dc5cd2…`.)
+- Assets refreshed under tag `v0.9.99`: zip `b1eae736…`, setup
+  `fd8e9c77…`, tarball `83778ab2…`, deb `86c4a347…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only

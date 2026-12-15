@@ -17,6 +17,8 @@ pub mod evdev_capture;
 pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod mt_pinch;
+#[cfg(target_os = "windows")]
+pub mod ole_drop;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub mod prefs;
 pub mod process;
