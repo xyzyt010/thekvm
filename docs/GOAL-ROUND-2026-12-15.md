@@ -370,7 +370,7 @@
   XDND source sniffing remains the harder end (proxy-target design
   in the sketch).
 
-## Drag-and-drop bridge design (phases 1-2d done; Linux driver initiation + physical drag proof pending)
+## Drag-and-drop bridge design (phases 1-2d done incl. Linux driver initiation; physical drag proof pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:
@@ -424,7 +424,15 @@ regress. Sketch, to build in phases after physical-test sign-off:
   ignored test `live_xdnd_drop_copies_file_into_thunar`). ENTER
   addresses the HIGHEST aware ancestor (toplevel): intermediate
   widget windows draw STATUS rejects. Linux *driver* initiation
-  (sniffing a local GTK drag's XDND_SELECTION) remains pending.
+  (round 12b): a live GTK drag owns `XdndSelection` and serves
+  `text/uri-list` to any third-party requestor mid-drag (probe
+  `live_xdnd_driver_sniff` against a held PyGObject drag;
+  production `xdnd::drag_selection_uris()` verified live by
+  `live_drag_selection_uris_during_drag`). `maybe_begin_bridge_drag`
+  is now `any(windows, linux)`: held-button edge crossings on
+  Linux read the payload the same way Explorer selection is read
+  on Windows, so Mint→Windows, Windows→Mint and Mint→Mint drags
+  all ride the bridge (physical proof on real hardware pending).
 - **Per-peer pointer/scroll speed sliders (round 12)**: one virtual
   adapter per connection, listed per computer under Settings ›
   Mouse & trackpad (Slint + LVGL mock). Sliders 1..=10 (5 = native
@@ -443,17 +451,22 @@ regress. Sketch, to build in phases after physical-test sign-off:
   font set lacks U+2013). Screenshot-verified both UIs.
 
 ## Deploys this round
-- Final (round 12): Windows daemon `0985312F…`, UI `0ABCB12C…`
-  (setup-verified installed hashes). Mint daemon `421e107d…`, UI
+- Final (round 12b): Windows daemon `5D4E5E15…`, UI `0ABCB12C…`
+  (setup-verified installed hashes). Mint daemon `009c3458…`, UI
   `1ec0e366…` (deploy-script verified). Carries everything below
-  including the XDND receiver end, per-peer speed sliders and the
-  Devices dash; Mint→Windows file copy re-verified end-to-end on
-  these binaries (file12, byte-exact); the XDND drop is live-probe
-  verified against real Thunar (ignored test
-  `live_xdnd_drop_copies_file_into_thunar`). (Round 11 finals were
-  Windows `286AAF35…`, Mint `ad472f4d…`.)
-- Assets refreshed under tag `v0.9.99`: zip `931bceb6…`, setup
-  `da7d8923…`, tarball `9de1a324…`, deb `8c230b5f…`, APK unchanged
+  including the XDND receiver end, Linux driver initiation,
+  per-peer speed sliders and the Devices dash; Mint→Windows file
+  copy re-verified end-to-end on these binaries (file13,
+  byte-exact); the XDND drop is live-probe verified against real
+  Thunar (ignored test
+  `live_xdnd_drop_copies_file_into_thunar`) and the Linux driver
+  read is live-probe verified against a held GTK drag (ignored
+  tests `live_xdnd_driver_sniff`,
+  `live_drag_selection_uris_during_drag`). (Round 12 finals were
+  Windows `0985312F…`, Mint `421e107d…`; round 11 Windows
+  `286AAF35…`, Mint `ad472f4d…`.)
+- Assets refreshed under tag `v0.9.99`: zip `f2c80d90…`, setup
+  `df9c1d1c…`, tarball `fc92e609…`, deb `8505e29d…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only

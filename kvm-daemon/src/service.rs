@@ -8275,28 +8275,34 @@ fn peer_drive_is_active(driving: bool, last_input_age_ms: Option<u64>) -> bool {
 /// physical button release that follows.
 const HID_ESCAPE: HidUsage = 0x29;
 
-/// Drag-bridge driver initiation (phase 2c, Windows source): when an
-/// edge crossing opens with the left button held, ask the OS which
-/// files the user is dragging (Explorer selection under the cursor)
-/// and, if the peer negotiated the bridge, transfer them as the drag
-/// payload BEFORE any position can be accepted. Every failure —
-/// no Explorer window, no selection, over the byte cap, peer without
-/// the bridge — leaves the drive exactly as it was (plain forwarded
-/// input); initiation never blocks or breaks a crossing.
-#[cfg(target_os = "windows")]
+/// Drag-bridge driver initiation (phase 2c Windows source, 2d Linux
+/// source): when an edge crossing opens with the left button held,
+/// ask the OS which files the user is dragging (Explorer selection
+/// under the cursor on Windows; the live XDND_SELECTION payload on
+/// Linux — a local GTK/Qt drag owns it mid-drag and serves
+/// text/uri-list to any requestor) and, if the peer negotiated the
+/// bridge, transfer them as the drag payload BEFORE any position can
+/// be accepted. Every failure — no Explorer window, no selection,
+/// no live drag, over the byte cap, peer without the bridge — leaves
+/// the drive exactly as it was (plain forwarded input); initiation
+/// never blocks or breaks a crossing.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn maybe_begin_bridge_drag(session: &mut TopologySession, max_bytes: u64) {
     if !session.peer_drag_bridge || session.drag_session.is_active() {
         return;
     }
-    let Some((cursor_x, cursor_y)) = kvm_platform::capture::current_cursor_position()
-        .ok()
-        .flatten()
-    else {
-        return;
+    #[cfg(target_os = "windows")]
+    let selection = {
+        let cursor = kvm_platform::capture::current_cursor_position()
+            .ok()
+            .flatten();
+        cursor.and_then(|(cursor_x, cursor_y)| {
+            kvm_platform::drag_source::explorer_selection_at(cursor_x as i32, cursor_y as i32)
+        })
     };
-    let Some(paths) =
-        kvm_platform::drag_source::explorer_selection_at(cursor_x as i32, cursor_y as i32)
-    else {
+    #[cfg(target_os = "linux")]
+    let selection = kvm_platform::xdnd::drag_selection_uris();
+    let Some(paths) = selection else {
         return;
     };
     if paths.is_empty() || paths.len() > 64 {
@@ -8355,7 +8361,7 @@ async fn maybe_begin_bridge_drag(session: &mut TopologySession, max_bytes: u64) 
 /// DragFileStart/Chunks(base64)/End (clipboard-file shaped, bounded
 /// by the same per-link cap), then DragFilesEnd. The receiver stages
 /// fail-closed; a mismatch there refuses the whole drag.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn send_drag_payload(
     send: &mut quinn::SendStream,
     transfer_id: u64,
@@ -9750,11 +9756,12 @@ async fn handle_topology_event(
                 adopt_peer_geometry(router, target_geometry_fp.as_deref(), session.peer_geometry);
                 router.set_overshoot_entry(session.peer_overshoot_entry);
                 *active = Some(session);
-                // Held-button crossing on Windows: if the user is
-                // dragging Explorer files, begin the bridge drag now
-                // (payload rides before positions; plain drive on any
-                // miss). See maybe_begin_bridge_drag.
-                #[cfg(target_os = "windows")]
+                // Held-button crossing: if the user is dragging files
+                // (Explorer on Windows, a GTK/Qt XDND drag on Linux),
+                // begin the bridge drag now (payload rides before
+                // positions; plain drive on any miss). See
+                // maybe_begin_bridge_drag.
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 if left_held {
                     if let Some(session) = active.as_mut() {
                         maybe_begin_bridge_drag(session, clipboard_max_bytes).await;

@@ -156,6 +156,128 @@ fn server_timestamp(offset: u32) -> u32 {
     monotonic_ms().wrapping_add(offset)
 }
 
+/// Driver-side drag payload (live-probe verified): while a local
+/// XDND drag is in progress its source owns `XdndSelection`, and a
+/// third-party client may convert `text/uri-list` from it mid-drag —
+/// GTK (and Qt) serve the payload to any requestor. Returns the
+/// dragged paths, or `None` when no drag is active, the source
+/// refuses, or anything times out. Bounded end-to-end (~1s worst
+/// case, milliseconds when a drag is live) so the driving loop can
+/// call it at the crossing moment without stalling input.
+pub fn drag_selection_uris() -> Option<Vec<PathBuf>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, EventMask, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let display_owned: String = std::env::var("DISPLAY")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| ":0".to_string());
+    let (connection, screen) = x11rb::connect(Some(&display_owned)).ok()?;
+    let root = connection.setup().roots.get(screen)?.root;
+    let intern = |name: &[u8]| -> Option<u32> {
+        Some(connection.intern_atom(false, name).ok()?.reply().ok()?.atom)
+    };
+    let xdnd_selection = intern(b"XdndSelection")?;
+    let uri_list = intern(b"text/uri-list")?;
+    let prop = intern(b"THEKVM_XDND_DRIVER")?;
+    let clock_prop = intern(b"THEKVM_XDND_CLOCK")?;
+    let string_atom = intern(b"STRING")?;
+
+    // No live drag → no owner → bail after one round-trip.
+    let owner = connection
+        .get_selection_owner(xdnd_selection)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner;
+    if owner == 0 {
+        return None;
+    }
+
+    let window = connection.generate_id().ok()?;
+    connection
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            10,
+            10,
+            16,
+            16,
+            0,
+            x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .ok()?
+        .check()
+        .ok()?;
+
+    // Server-clock offset for the conversion timestamp (GTK checks
+    // it against the drag's event time): same PropertyNotify trick
+    // the impersonation thread uses, short budget.
+    let mut offset = 0u32;
+    let _ = connection.change_property8(PropMode::REPLACE, window, clock_prop, string_atom, &[0]);
+    let _ = connection.flush();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < deadline {
+        match connection.poll_for_event() {
+            Ok(Some(x11rb::protocol::Event::PropertyNotify(event)))
+                if event.window == window && event.atom == clock_prop =>
+            {
+                offset = event.time.wrapping_sub(monotonic_ms());
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => break,
+        }
+    }
+
+    let result = (|| -> Option<Vec<PathBuf>> {
+        connection
+            .convert_selection(window, xdnd_selection, uri_list, prop, server_timestamp(offset))
+            .ok()?
+            .check()
+            .ok()?;
+        connection.flush().ok()?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut notified = false;
+        while Instant::now() < deadline {
+            match connection.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::SelectionNotify(event))) => {
+                    if event.property == 0 {
+                        return None;
+                    }
+                    notified = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return None,
+            }
+        }
+        if !notified {
+            return None;
+        }
+        let reply = connection
+            .get_property(true, window, prop, 0u32, 0, 65536)
+            .ok()?
+            .reply()
+            .ok()?;
+        let text = String::from_utf8_lossy(&reply.value).into_owned();
+        let paths = crate::clipboard::uri_list_paths(&text);
+        if paths.is_empty() {
+            None
+        } else {
+            Some(paths)
+        }
+    })();
+    let _ = connection.destroy_window(window);
+    result
+}
+
 /// Start an XDND impersonation for `paths` on `display` (None →
 /// $DISPLAY, then ":0"). Setup (connect, atoms, window, selection
 /// ownership) runs synchronously; `None` means no drag will happen
@@ -1357,5 +1479,160 @@ mod tests {
         let _ = connection.flush();
         drop(child);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Driver-side probe: during a held local GTK drag (script holds
+    /// the button via xdotool), can a third-party client read the drag
+    /// payload by owning nothing and converting XDND_SELECTION? This
+    /// is what Linux bridge initiation needs at the crossing moment.
+    #[test]
+    #[ignore = "live XDND driver sniff; run explicitly with a held xdotool drag"]
+    fn live_xdnd_driver_sniff() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, EventMask, PropMode};
+        use x11rb::wrapper::ConnectionExt as _;
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let (connection, screen) = x11rb::connect(None).expect("driver sniff X connection");
+        let root = connection.setup().roots.get(screen).unwrap().root;
+        let intern = |name: &[u8]| -> u32 {
+            connection
+                .intern_atom(false, name)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let xdnd_selection = intern(b"XdndSelection");
+        let uri_list = intern(b"text/uri-list");
+        let targets = intern(b"TARGETS");
+        let prop = intern(b"THEKVM_XDND_DRIVER_PROBE");
+        let clock_prop = intern(b"THEKVM_XDND_CLOCK");
+        let string_atom = intern(b"STRING");
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                10,
+                10,
+                16,
+                16,
+                0,
+                x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        connection.flush().unwrap();
+        // Server-clock offset (same PropertyNotify trick as the thread).
+        let mut offset = 0u32;
+        let _ = connection.change_property8(PropMode::REPLACE, window, clock_prop, string_atom, &[0]);
+        let _ = connection.flush();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            match connection.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::PropertyNotify(event)))
+                    if event.window == window && event.atom == clock_prop =>
+                {
+                    offset = event.time.wrapping_sub(monotonic_ms());
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        eprintln!("DRIVER_READY window={window:#x} offset={offset}");
+        // Poll for a drag owner to appear (script holds the drag).
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut owner = 0u32;
+        while Instant::now() < deadline {
+            owner = connection
+                .get_selection_owner(xdnd_selection)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner;
+            if owner != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("DRIVER_OWNER owner={owner:#x}");
+        if owner == 0 {
+            eprintln!("DRIVER_DONE no_owner");
+            return;
+        }
+        for (label, target) in [("uri-list", uri_list), ("TARGETS", targets)] {
+            let ts = server_timestamp(offset);
+            connection
+                .convert_selection(window, xdnd_selection, target, prop, ts)
+                .unwrap()
+                .check()
+                .unwrap();
+            connection.flush().unwrap();
+            let notify_deadline = Instant::now() + Duration::from_secs(5);
+            let mut got: Option<u32> = None;
+            while Instant::now() < notify_deadline {
+                match connection.poll_for_event() {
+                    Ok(Some(x11rb::protocol::Event::SelectionNotify(event))) => {
+                        eprintln!(
+                            "DRIVER_NOTIFY {label} property={:#x} type={:#x}",
+                            event.property, event.target
+                        );
+                        got = Some(event.property);
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => {
+                        eprintln!("DRIVER poll error: {e}");
+                        break;
+                    }
+                }
+            }
+            match got {
+                Some(p) if p != 0 => {
+                    let reply = connection
+                        .get_property(true, window, prop, 0u32, 0, 65536)
+                        .unwrap()
+                        .reply()
+                        .unwrap();
+                    let text = String::from_utf8_lossy(&reply.value).into_owned();
+                    eprintln!("DRIVER_DATA {label} type={:#x} len={} text={text:?}", reply.type_, text.len());
+                }
+                _ => eprintln!("DRIVER_DATA {label} refused_or_timeout"),
+            }
+        }
+        eprintln!("DRIVER_DONE");
+        let _ = connection.destroy_window(window);
+    }
+
+    /// Production-path probe: during a held local GTK drag (script
+    /// holds the button via xdotool), `drag_selection_uris()` must
+    /// return the dragged paths.
+    #[test]
+    #[ignore = "live drag_selection_uris probe; run explicitly with a held xdotool drag"]
+    fn live_drag_selection_uris_during_drag() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        eprintln!("URIS_READY");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut result: Option<Vec<PathBuf>> = None;
+        while Instant::now() < deadline {
+            if let Some(paths) = drag_selection_uris() {
+                result = Some(paths);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("URIS_RESULT {result:?}");
+        eprintln!("URIS_DONE");
     }
 }
