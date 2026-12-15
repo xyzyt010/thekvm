@@ -121,6 +121,176 @@ pub(crate) fn bump_config_revision() {
     CONFIG_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Bumped whenever any peer's pointer/scroll speeds change in this
+/// process (control-plane write or a driver PointerSettings adoption),
+/// so live receiver episodes re-read the peer book only on change —
+/// the per-event input path stays lock-free in the common case.
+pub(crate) static SPEEDS_GLOBAL_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn bump_speeds_global() {
+    SPEEDS_GLOBAL_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Wall-clock revision stamp for a fresh speeds write (last-writer-wins
+/// arbiter between the two machines; monotonicity is enforced by the
+/// peer book's strictly-greater comparison).
+pub(crate) fn speeds_now_revision() -> u64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    ms.max(1)
+}
+
+/// Receiver-side per-peer pointer/scroll scaling (sliders 1..=10,
+/// factor = step/5). Applied at the top of `process_remote_input` —
+/// after dedup/barrier, before tracking — so the tracked cursor,
+/// hop logic and the injected cursor all integrate the SAME scaled
+/// deltas. Fixed-point remainders keep sub-step motion exact at
+/// factors below 1.0 (no truncation-to-zero dead zone).
+#[derive(Debug, Clone)]
+pub(crate) struct PeerSpeedScale {
+    pointer_step: i64,
+    scroll_step: i64,
+    revision: u64,
+    /// Last revision received FROM the driver (Hello/PointerSettings):
+    /// a book revision equal to it originated on the driver side and
+    /// must not be echoed straight back as a "local" change.
+    last_driver_revision: u64,
+    global_seen: u64,
+    rem_x: i64,
+    rem_y: i64,
+    smooth_rem_x: i64,
+    smooth_rem_y: i64,
+    wheel_rem_x: i64,
+    wheel_rem_y: i64,
+}
+
+const SPEED_DENOM: i64 = kvm_protocol::pairing::SPEED_STEP_NEUTRAL as i64;
+
+impl PeerSpeedScale {
+    fn new(pointer: u8, scroll: u8, revision: u64) -> Self {
+        Self {
+            pointer_step: i64::from(kvm_protocol::pairing::clamped_speed_step(pointer)),
+            scroll_step: i64::from(kvm_protocol::pairing::clamped_speed_step(scroll)),
+            revision,
+            last_driver_revision: 0,
+            global_seen: SPEEDS_GLOBAL_REVISION.load(std::sync::atomic::Ordering::Acquire),
+            rem_x: 0,
+            rem_y: 0,
+            smooth_rem_x: 0,
+            smooth_rem_y: 0,
+            wheel_rem_x: 0,
+            wheel_rem_y: 0,
+        }
+    }
+
+    fn apply(&mut self, pointer: u8, scroll: u8, revision: u64) {
+        self.pointer_step = i64::from(kvm_protocol::pairing::clamped_speed_step(pointer));
+        self.scroll_step = i64::from(kvm_protocol::pairing::clamped_speed_step(scroll));
+        self.revision = revision;
+        // Fractional carry belongs to the old factor; restart clean.
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.smooth_rem_x = 0;
+        self.smooth_rem_y = 0;
+        self.wheel_rem_x = 0;
+        self.wheel_rem_y = 0;
+    }
+
+    fn scale_axis(value: i64, step: i64, rem: &mut i64) -> i64 {
+        let total = value.saturating_mul(step).saturating_add(*rem);
+        let out = total / SPEED_DENOM;
+        *rem = total % SPEED_DENOM;
+        out
+    }
+
+    fn scale_wheel_axis(detents: i64, step: i64, rem: &mut i64) -> i64 {
+        // rem carries OUTPUT-domain 120ths (0..120 magnitude): fold
+        // it back into the numerator so sub-detent travel accumulates
+        // across events until it completes a whole detent.
+        let total = detents
+            .saturating_mul(120)
+            .saturating_mul(step)
+            .saturating_add((*rem).saturating_mul(SPEED_DENOM));
+        let out120 = total / SPEED_DENOM;
+        let out = out120 / 120;
+        *rem = out120 - out * 120;
+        out
+    }
+
+    fn scale_event(&mut self, event: InputEvent) -> InputEvent {
+        match event {
+            InputEvent::MouseMove { dx, dy } => InputEvent::MouseMove {
+                dx: Self::scale_axis(i64::from(dx), self.pointer_step, &mut self.rem_x)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                dy: Self::scale_axis(i64::from(dy), self.pointer_step, &mut self.rem_y)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            },
+            InputEvent::SmoothWheel { x, y } => InputEvent::SmoothWheel {
+                x: Self::scale_axis(i64::from(x), self.scroll_step, &mut self.smooth_rem_x)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                y: Self::scale_axis(i64::from(y), self.scroll_step, &mut self.smooth_rem_y)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            },
+            InputEvent::Wheel(delta) => InputEvent::Wheel(WheelDelta {
+                x: Self::scale_wheel_axis(i64::from(delta.x), self.scroll_step, &mut self.wheel_rem_x)
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                y: Self::scale_wheel_axis(i64::from(delta.y), self.scroll_step, &mut self.wheel_rem_y)
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+            }),
+            other => other,
+        }
+    }
+}
+
+/// Re-read the peer book when the global speeds revision moved;
+/// apply newer values and, for locally-originated changes, mirror
+/// them to the driver mid-episode. Called beside
+/// `refresh_live_edge_config` at every receiver lane.
+async fn refresh_peer_speeds(
+    peers: &std::sync::Arc<tokio::sync::RwLock<PeerBook>>,
+    fingerprint: &str,
+    scale: &mut PeerSpeedScale,
+    send: &mut quinn::SendStream,
+) {
+    let global = SPEEDS_GLOBAL_REVISION.load(std::sync::atomic::Ordering::Acquire);
+    if scale.global_seen == global {
+        return;
+    }
+    scale.global_seen = global;
+    let speeds = {
+        let book = peers.read().await;
+        book.peer_speeds(fingerprint)
+    };
+    let Some((pointer, scroll, revision)) = speeds else {
+        return;
+    };
+    if revision <= scale.revision {
+        return;
+    }
+    scale.apply(pointer, scroll, revision);
+    tracing::info!(
+        pointer,
+        scroll,
+        revision,
+        "peer speed scale updated"
+    );
+    if revision != scale.last_driver_revision {
+        let _ = write_frame_bounded(
+            send,
+            &WireMessage::PointerSettings {
+                pointer,
+                scroll,
+                revision,
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+    }
+}
+
 /// UDP fast-path motion keys: derived from the authenticated QUIC verify
 /// (both fingerprints + link epoch) when a Hello negotiates `udp_motion`.
 /// The UDP listener decrypts motion with these; each entry also carries the
@@ -5202,6 +5372,55 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                             }
                         }
                     }
+                    Some(RemoteSignal::PointerSettings {
+                        pointer,
+                        scroll,
+                        revision,
+                    }) => {
+                        if let Some(session) =
+                            signal_session(from_active, &mut active, &mut parked)
+                        {
+                            if revision > session.speeds_revision {
+                                session.peer_pointer_speed = pointer;
+                                session.peer_scroll_speed = scroll;
+                                session.speeds_revision = revision;
+                                session.speeds_sent_revision =
+                                    session.speeds_sent_revision.max(revision);
+                                tracing::info!(
+                                    pointer,
+                                    scroll,
+                                    revision,
+                                    "peer speed scale set by receiver"
+                                );
+                            }
+                        }
+                        // Persist the winner into our peer book so the
+                        // next episode opens converged (bounded spawn).
+                        if let Some(link) = link.as_ref() {
+                            let fp = link.fingerprint.clone();
+                            let candidates = daemon_control_candidates(&dir);
+                            tokio::spawn(async move {
+                                for candidate_dir in candidates {
+                                    let applied = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        crate::control::request(
+                                            candidate_dir,
+                                            kvm_protocol::control::ControlRequest::SetPeerSpeeds {
+                                                fingerprint_hex: fp.clone(),
+                                                pointer: Some(pointer),
+                                                scroll: Some(scroll),
+                                                revision: Some(revision),
+                                            },
+                                        ),
+                                    )
+                                    .await;
+                                    if matches!(applied, Ok(Ok(_))) {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
                     Some(RemoteSignal::Progress) => {
                         // Peer-app heartbeat: the episode stream is alive
                         // end-to-end. The only signal separating a healthy
@@ -5995,6 +6214,38 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         &mut pending_layout,
                     );
                 }
+                // Live per-peer speed push: a slider change on THIS
+                // side (UI -> daemon peer book) reaches the receiver
+                // as a PointerSettings frame; stored revision decides.
+                if let Some(session) = active.as_mut() {
+                    let fp = router
+                        .screen(session.target)
+                        .and_then(|screen| screen.peer_fingerprint.clone());
+                    if let Some(fp) = fp {
+                        if let Some((p, s, r)) =
+                            load_merged_peer_book(&dir).peer_speeds(&fp)
+                        {
+                            if r > session.speeds_sent_revision {
+                                session.peer_pointer_speed = p;
+                                session.peer_scroll_speed = s;
+                                session.speeds_revision = r;
+                                let sent = write_frame_bounded(
+                                    &mut session.send,
+                                    &WireMessage::PointerSettings {
+                                        pointer: p,
+                                        scroll: s,
+                                        revision: r,
+                                    },
+                                    Duration::from_millis(500),
+                                )
+                                .await;
+                                if sent.unwrap_or(false) {
+                                    session.speeds_sent_revision = r;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             _ = yield_probe.tick(), if active.is_some() => {
                 // Drive-task heartbeat (see TASK_HEARTBEAT_MS): this probe
@@ -6466,6 +6717,14 @@ struct TopologySession {
     /// Last DragPosition sent (receiver logical coords + stamp) for
     /// the motion throttle in the Forward arm.
     drag_last_position_sent: Option<(i32, i32, std::time::Instant)>,
+    /// Winning per-peer speed sliders for this session (receiver
+    /// applies them; tracked here for display/adoption bookkeeping).
+    peer_pointer_speed: u8,
+    peer_scroll_speed: u8,
+    /// Revision of the winning speeds; live changes detected by the
+    /// config-watch poll compare against `speeds_sent_revision`.
+    speeds_revision: u64,
+    speeds_sent_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -6561,6 +6820,13 @@ enum RemoteSignal {
     /// Receiver aborted our outgoing drag (timeout/link hygiene).
     DragCancel {
         transfer_id: u64,
+    },
+    /// Receiver-side slider change pushed mid-episode (last-writer-wins
+    /// by revision): adopt locally so both UIs converge.
+    PointerSettings {
+        pointer: u8,
+        scroll: u8,
+        revision: u64,
     },
     Closed,
     /// The peer app answered a keep-alive Ping: the episode stream is
@@ -10361,6 +10627,10 @@ fn spawn_episode_driver(
         drag_session: crate::drag::DragSession::default(),
         drag_next_id: 1,
         drag_last_position_sent: None,
+        peer_pointer_speed: capabilities.pointer_speed,
+        peer_scroll_speed: capabilities.scroll_speed,
+        speeds_revision: capabilities.speeds_revision,
+        speeds_sent_revision: capabilities.speeds_revision,
         pinch_held: false,
         peer_geometry: capabilities.screen_geometry,
         handed_off: false,
@@ -10596,6 +10866,17 @@ async fn drain_peer_responses(
             }
             WireMessage::DragCancel { transfer_id } => {
                 let _ = signal.send(RemoteSignal::DragCancel { transfer_id });
+            }
+            WireMessage::PointerSettings {
+                pointer,
+                scroll,
+                revision,
+            } => {
+                let _ = signal.send(RemoteSignal::PointerSettings {
+                    pointer,
+                    scroll,
+                    revision,
+                });
             }
             WireMessage::Pong { .. } => {
                 let _ = signal.send(RemoteSignal::Progress);
@@ -15236,6 +15517,37 @@ async fn handle_connection(
             // Accepted advertisement must already carry interactive-desktop
             // truth, never session-0 fantasy.
             let local_geometry = truthful_local_geometry(&config.layout);
+            // Per-peer pointer/scroll speed arbitration (episode open):
+            // the driver's Hello values adopt only when STRICTLY newer
+            // than ours (last-writer-wins); the winner rides Accepted
+            // and seeds this episode's scaler.
+            let mut session_speeds: (u8, u8, u64) = {
+                let book = peers.read().await;
+                book.peer_speeds(&peer_fingerprint).unwrap_or((
+                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                    0,
+                ))
+            };
+            if let (Some(hello_pointer), Some(hello_scroll)) =
+                (hello.pointer_speed, hello.scroll_speed)
+            {
+                if hello.speeds_revision > session_speeds.2 {
+                    let mut book = peers.write().await;
+                    if book
+                        .set_peer_speeds(
+                            &peer_fingerprint,
+                            hello_pointer,
+                            hello_scroll,
+                            hello.speeds_revision,
+                        )
+                        .unwrap_or(false)
+                    {
+                        session_speeds = (hello_pointer, hello_scroll, hello.speeds_revision);
+                        bump_speeds_global();
+                    }
+                }
+            }
             write_frame(
                 &mut send,
             &WireMessage::Accepted {
@@ -15262,6 +15574,10 @@ async fn handle_connection(
                 // receiver enforces timeouts/cancel safety now; the
                 // OS drop target (phase 2) decides `accepted`.
                 drag_bridge: hello.drag_bridge,
+                // Winning per-peer speeds after open arbitration.
+                pointer_speed: Some(session_speeds.0),
+                scroll_speed: Some(session_speeds.1),
+                speeds_revision: session_speeds.2,
             },
             )
             .await?;
@@ -15508,6 +15824,15 @@ async fn handle_connection(
             let mut udp_frames = 0u64;
             let mut remote_screen = None;
             let mut remote_cursor = None;
+            // Per-peer pointer/scroll scaler for this episode (winner
+            // from the open arbitration above; live changes arrive via
+            // refresh_peer_speeds / PointerSettings below).
+            let mut speed_scale = PeerSpeedScale::new(
+                session_speeds.0,
+                session_speeds.1,
+                session_speeds.2,
+            );
+            speed_scale.last_driver_revision = hello.speeds_revision;
             // Push-through run for the stateless receiver hop (same
             // EDGE_PUSH_PX the stateful router demands): one stray motion
             // datagram must never end the episode — sustained outward
@@ -15602,6 +15927,11 @@ async fn handle_connection(
             let mut drag_staging: Option<crate::drag::DragStaging> = None;
             let mut drag_loop_id: Option<u64> = None;
             let mut drag_accepted_id: Option<u64> = None;
+            // Linux XDND impersonation handle (phase 2d): the X
+            // thread self-drives ENTER/POSITION/DROP from pointer
+            // polls; the tick arm below reaps it by effect.
+            #[cfg(target_os = "linux")]
+            let mut drag_xdnd: Option<(u64, kvm_platform::xdnd::XdndDrag)> = None;
             // Hot-path stall detector for the receiver: a blocking injector
             // write or a wedged clipboard apply shows up as a gap between
             // loop iterations, logged with its size instead of being felt
@@ -15646,6 +15976,36 @@ async fn handle_connection(
                                 // a pinned peer, so this is trusted config.
                                 if let Err(error) = apply_mesh_config(&mesh, &config_shared).await {
                                     tracing::warn!(%error, "mesh configuration from controller rejected");
+                                }
+                            }
+                            WireMessage::PointerSettings {
+                                pointer,
+                                scroll,
+                                revision,
+                            } => {
+                                // Driver-side slider change: last-writer-wins
+                                // against the peer book; strictly newer
+                                // revisions apply to THIS episode at once
+                                // and persist for the next one.
+                                let applied = {
+                                    let mut book = peers.write().await;
+                                    book.set_peer_speeds(
+                                        &peer_fingerprint,
+                                        pointer,
+                                        scroll,
+                                        revision,
+                                    )
+                                    .unwrap_or(false)
+                                };
+                                speed_scale.last_driver_revision =
+                                    speed_scale.last_driver_revision.max(revision);
+                                if applied {
+                                    bump_speeds_global();
+                                    speed_scale.apply(pointer, scroll, revision);
+                                    tracing::info!(
+                                        pointer, scroll, revision,
+                                        "peer speed scale set by driver"
+                                    );
                                 }
                             }
                             WireMessage::StateSync(state) => {
@@ -15862,6 +16222,13 @@ async fn handle_connection(
                                     &mut config_revision_seen,
                                 )
                                 .await;
+                                refresh_peer_speeds(
+                                    &peers,
+                                    &peer_fingerprint,
+                                    &mut speed_scale,
+                                    &mut send,
+                                )
+                                .await;
                                 if !matches!(
                                     packet.event,
                                     InputEvent::MouseMove { .. }
@@ -15893,6 +16260,7 @@ async fn handle_connection(
                                     &mut dropped_stale,
                                     &mut applied_motion,
                                     lock_screen_enabled,
+                                    &mut speed_scale,
                                 )
                                 .await?
                                 {
@@ -16181,6 +16549,12 @@ async fn handle_connection(
                                             ?outcome,
                                             "drag bridge: peer cancelled the drag; releasing held buttons"
                                         );
+                                        #[cfg(target_os = "linux")]
+                                        if let Some((xdnd_id, drag)) = &drag_xdnd {
+                                            if *xdnd_id == transfer_id {
+                                                drag.request_cancel();
+                                            }
+                                        }
                                         if drag_loop_id == Some(transfer_id) {
                                             injector.drag_cancel(transfer_id);
                                             drag_loop_id = None;
@@ -16256,8 +16630,29 @@ async fn handle_connection(
                                                 }
                                             }
                                         }
-                                        #[cfg(not(target_os = "windows"))]
-                                        let _ = transfer_id;
+                                        #[cfg(target_os = "linux")]
+                                        if drag_loop_id.is_none() {
+                                            if let Some(st) = &drag_staging {
+                                                let paths = st.paths();
+                                                let display = receiver_display()
+                                                    .or_else(|| recv_display.clone());
+                                                match kvm_platform::xdnd::spawn_xdnd_drag(
+                                                    display.as_deref(),
+                                                    paths,
+                                                ) {
+                                                    Some(drag) => {
+                                                        drag_xdnd =
+                                                            Some((transfer_id, drag));
+                                                        drag_loop_id = Some(transfer_id);
+                                                        drag_accepted_id = Some(transfer_id);
+                                                        tracing::info!(transfer_id, "drag bridge: XDND impersonation started");
+                                                    }
+                                                    None => {
+                                                        tracing::warn!(transfer_id, "drag bridge: XDND start failed; positions stay unaccepted");
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     Some(Ok(false)) => {}
                                     Some(Err(error)) => tracing::warn!(
@@ -16597,6 +16992,13 @@ async fn handle_connection(
                             &mut config_revision_seen,
                         )
                         .await;
+                        refresh_peer_speeds(
+                            &peers,
+                            &peer_fingerprint,
+                            &mut speed_scale,
+                            &mut send,
+                        )
+                        .await;
                         if process_remote_input(
                             packet,
                             &config,
@@ -16616,6 +17018,7 @@ async fn handle_connection(
                             &mut dropped_stale,
                             &mut applied_motion,
                             lock_screen_enabled,
+                            &mut speed_scale,
                         )
                         .await?
                         {
@@ -16677,6 +17080,13 @@ async fn handle_connection(
                             &mut config_revision_seen,
                         )
                         .await;
+                        refresh_peer_speeds(
+                            &peers,
+                            &peer_fingerprint,
+                            &mut speed_scale,
+                            &mut send,
+                        )
+                        .await;
                         if process_remote_input(
                             DatagramInput {
                                 sequence: frame.sequence,
@@ -16702,6 +17112,7 @@ async fn handle_connection(
                             &mut dropped_stale,
                             &mut applied_motion,
                             lock_screen_enabled,
+                            &mut speed_scale,
                         )
                         .await?
                         {
@@ -17065,6 +17476,13 @@ async fn handle_connection(
                                     &mut config_revision_seen,
                                 )
                                 .await;
+                                refresh_peer_speeds(
+                                    &peers,
+                                    &peer_fingerprint,
+                                    &mut speed_scale,
+                                    &mut send,
+                                )
+                                .await;
                                 if process_remote_input(
                                     DatagramInput {
                                         sequence: packet.sequence,
@@ -17087,6 +17505,7 @@ async fn handle_connection(
                                     &mut dropped_stale,
                                     &mut applied_motion,
                                     lock_screen_enabled,
+                                    &mut speed_scale,
                                 )
                                 .await?
                                 {
@@ -17121,6 +17540,30 @@ async fn handle_connection(
                         }
                     }
                     _ = drag_tick.tick() => {
+                        // Reap a finished Linux XDND impersonation
+                        // (drop performed or aborted locally).
+                        #[cfg(target_os = "linux")]
+                        if drag_xdnd.as_ref().is_some_and(|(_, d)| d.is_finished()) {
+                            let (finished_id, drag) =
+                                drag_xdnd.take().expect("checked above");
+                            let effect = drag.join();
+                            drag_loop_id = None;
+                            drag_accepted_id = None;
+                            tracing::info!(
+                                transfer_id = finished_id, effect,
+                                "drag bridge: XDND impersonation finished"
+                            );
+                            if drag_session.transfer_id() == Some(finished_id) {
+                                if effect == 1 {
+                                    let _ = drag_session.drop(finished_id);
+                                } else {
+                                    let _ = drag_session.cancel(finished_id);
+                                }
+                                if let Err(error) = injector.release_all() {
+                                    tracing::warn!(%error, "drag bridge: button release after XDND end failed");
+                                }
+                            }
+                        }
                         // Reap a finished DoDragDrop loop (drop or cancel
                         // completed locally by OLE): poll the loop owner
                         // (helper/native) only while one is running.
@@ -17162,6 +17605,12 @@ async fn handle_connection(
                             .await;
                             if let Err(error) = injector.release_all() {
                                 tracing::warn!(%error, "drag bridge: button release after timeout failed");
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some((xdnd_id, drag)) = &drag_xdnd {
+                                if *xdnd_id == transfer_id {
+                                    drag.request_cancel();
+                                }
                             }
                             if drag_loop_id == Some(transfer_id) {
                                 injector.drag_cancel(transfer_id);
@@ -17250,6 +17699,10 @@ async fn handle_connection(
             );
             if let Some(id) = drag_loop_id {
                 injector.drag_cancel(id);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some((_, drag)) = &drag_xdnd {
+                drag.request_cancel();
             }
             if let Some(outcome) = drag_session.connection_lost() {
                 tracing::info!(
@@ -17723,7 +18176,7 @@ async fn refresh_live_edge_config(
 
 #[allow(clippy::too_many_arguments)]
 async fn process_remote_input(
-    packet: DatagramInput,
+    mut packet: DatagramInput,
     config: &Config,
     injector: &mut ReceiverInjector,
     send: &mut quinn::SendStream,
@@ -17744,6 +18197,7 @@ async fn process_remote_input(
     dropped_stale: &mut u64,
     applied: &mut AppliedMotion,
     lock_screen_requested: bool,
+    scale: &mut PeerSpeedScale,
 ) -> Result<bool> {
     if !seen_sequences.insert(packet.sequence) {
         *dropped_duplicate += 1;
@@ -17783,6 +18237,12 @@ async fn process_remote_input(
         };
         seen_sequences.remove(&oldest);
     }
+    // Per-peer pointer/scroll speed scaling (controlled side decides;
+    // the driver may have pushed a newer revision mid-episode).
+    // Applied here — after dedup/barrier, before ALL tracking — so
+    // the virtual cursor, hop credit and the injected cursor move
+    // by the same scaled deltas.
+    packet.event = scale.scale_event(packet.event);
     if let (Some(screen_id), Some((x, y)), InputEvent::MouseMove { dx, dy }) =
         (*remote_screen, *remote_cursor, packet.event)
     {
@@ -18469,8 +18929,9 @@ impl ReceiverInjector {
         }
     }
 
-    /// Linux has no OLE loop to start (XDND end pending): drags stage
-    /// and time out cleanly, positions never claim acceptance.
+    /// Linux drag loops run as XDND impersonation threads owned by
+    /// the receiver loop itself (see `drag_xdnd` there), not through
+    /// the injector: these stubs stay inert on Linux.
     #[cfg(not(target_os = "windows"))]
     fn drag_start(&mut self, _transfer_id: u64, _paths: Vec<std::path::PathBuf>) -> bool {
         false
@@ -18670,6 +19131,9 @@ async fn handle_pairing(
             udp_motion: false,
             overshoot_entry: false,
             drag_bridge: false,
+            pointer_speed: None,
+            scroll_speed: None,
+            speeds_revision: 0,
         },
     )
     .await?;
@@ -19322,6 +19786,14 @@ async fn open_episode_stream_inner(
     // the per-episode caps line below.)
     let offer_clipboard = clipboard_enabled;
     let want_udp_motion = udp_motion && link_id.is_some();
+    // Our last-set per-peer speeds for this receiver (last-writer-wins
+    // arbitration happens receiver-side; absent entry = neutral).
+    let (offer_pointer_speed, offer_scroll_speed, offer_speeds_revision) =
+        peer_fingerprint(conn)
+            .ok()
+            .and_then(|fp| load_merged_peer_book(&data_dir()).peer_speeds(&fp))
+            .map(|(p, s, r)| (Some(p), Some(s), r))
+            .unwrap_or((None, None, 0));
     write_frame(
         &mut send,
         &WireMessage::Hello(Hello {
@@ -19347,6 +19819,9 @@ async fn open_episode_stream_inner(
             // the OS impersonation (phase 2) is what eventually
             // initiates drags and answers drops on the receiver.
             drag_bridge: true,
+            pointer_speed: offer_pointer_speed,
+            scroll_speed: offer_scroll_speed,
+            speeds_revision: offer_speeds_revision,
         }),
     )
     .await?;
@@ -19363,6 +19838,9 @@ async fn open_episode_stream_inner(
             udp_motion: peer_udp_motion,
             overshoot_entry: peer_overshoot_entry,
             drag_bridge: peer_drag_bridge,
+            pointer_speed: peer_pointer_speed,
+            scroll_speed: peer_scroll_speed,
+            speeds_revision: peer_speeds_revision,
             ..
         } => {
             let capabilities = SessionCapabilities {
@@ -19373,7 +19851,45 @@ async fn open_episode_stream_inner(
                 udp_motion: want_udp_motion && peer_udp_motion,
                 overshoot_entry: peer_overshoot_entry,
                 drag_bridge: peer_drag_bridge,
+                pointer_speed: peer_pointer_speed.unwrap_or(
+                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                ),
+                scroll_speed: peer_scroll_speed.unwrap_or(
+                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                ),
+                speeds_revision: peer_speeds_revision,
             };
+            // Adopt the winning speeds into our peer book (bounded,
+            // fire-and-forget so the handshake never waits on it):
+            // the receiver's revision arbitration may have picked
+            // values newer than ours.
+            if let (Some(p), Some(s)) = (peer_pointer_speed, peer_scroll_speed) {
+                if peer_speeds_revision > 0 {
+                    if let Ok(fp) = peer_fingerprint(conn) {
+                        let candidates = daemon_control_candidates(&data_dir());
+                        tokio::spawn(async move {
+                            for candidate_dir in candidates {
+                                let applied = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    crate::control::request(
+                                        candidate_dir,
+                                        kvm_protocol::control::ControlRequest::SetPeerSpeeds {
+                                            fingerprint_hex: fp.clone(),
+                                            pointer: Some(p),
+                                            scroll: Some(s),
+                                            revision: Some(peer_speeds_revision),
+                                        },
+                                    ),
+                                )
+                                .await;
+                                if matches!(applied, Ok(Ok(_))) {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             // One line per episode naming the negotiated caps: the journal
             // proves what each crossing offered/accepted instead of
             // guessing (UDP fallback? clipboard poisoned by a headless
@@ -19457,6 +19973,13 @@ struct SessionCapabilities {
     overshoot_entry: bool,
     /// Peer negotiated the drag-and-drop bridge (see Hello/Accepted).
     drag_bridge: bool,
+    /// Winning per-peer pointer-speed slider (1..=10) after open
+    /// arbitration; the receiver applies it.
+    pointer_speed: u8,
+    /// Winning per-peer scroll-speed slider (1..=10).
+    scroll_speed: u8,
+    /// Revision of the winning speed values.
+    speeds_revision: u64,
 }
 
 fn local_screen_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> {
@@ -21553,6 +22076,65 @@ mod tests {
     }
 
     #[test]
+    fn peer_speed_scale_math_factors_and_remainders() {
+        // Neutral 5: identity.
+        let mut scale = PeerSpeedScale::new(5, 5, 1);
+        assert_eq!(
+            scale.scale_event(InputEvent::MouseMove { dx: 7, dy: -3 }),
+            InputEvent::MouseMove { dx: 7, dy: -3 }
+        );
+        // Step 10: exactly 2.0x.
+        let mut scale = PeerSpeedScale::new(10, 10, 1);
+        assert_eq!(
+            scale.scale_event(InputEvent::MouseMove { dx: 7, dy: -3 }),
+            InputEvent::MouseMove { dx: 14, dy: -6 }
+        );
+        // Step 1 (0.2x): small deltas accumulate instead of truncating
+        // to zero — five 1px moves must total exactly 1px.
+        let mut scale = PeerSpeedScale::new(1, 1, 1);
+        let mut total = 0;
+        for _ in 0..5 {
+            match scale.scale_event(InputEvent::MouseMove { dx: 1, dy: 0 }) {
+                InputEvent::MouseMove { dx, .. } => total += dx,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(total, 1);
+        // Step 3 (0.6x): 5+5 -> 3+3 with remainder carried exactly.
+        let mut scale = PeerSpeedScale::new(3, 3, 1);
+        let first = scale.scale_event(InputEvent::MouseMove { dx: 5, dy: 0 });
+        let second = scale.scale_event(InputEvent::MouseMove { dx: 5, dy: 0 });
+        assert_eq!(
+            (first, second),
+            (
+                InputEvent::MouseMove { dx: 3, dy: 0 },
+                InputEvent::MouseMove { dx: 3, dy: 0 }
+            )
+        );
+        // Wheel detents scale in the 120ths domain with carry:
+        // step 3 over five +1 detents totals exactly 3 detents.
+        let mut scale = PeerSpeedScale::new(5, 3, 1);
+        let mut wheel_total = 0i32;
+        for _ in 0..5 {
+            match scale.scale_event(InputEvent::Wheel(WheelDelta { x: 0, y: 1 })) {
+                InputEvent::Wheel(d) => wheel_total += i32::from(d.y),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(wheel_total, 3);
+        // SmoothWheel at step 10 doubles exactly.
+        let mut scale = PeerSpeedScale::new(5, 10, 1);
+        assert_eq!(
+            scale.scale_event(InputEvent::SmoothWheel { x: 30, y: -15 }),
+            InputEvent::SmoothWheel { x: 60, y: -30 }
+        );
+        // Out-of-range steps clamp (never zero, never past 2.0x).
+        let mut scale = PeerSpeedScale::new(0, 99, 1);
+        assert_eq!(scale.pointer_step, 1);
+        assert_eq!(scale.scroll_step, 10);
+    }
+
+    #[test]
     fn failed_handoff_pins_the_cursor_on_the_border_and_cools_down() {
         use kvm_core::{InputEvent, RoutedEvent};
         let mut router = EdgeRouter::new(kvm_core::Layout::pair_default(
@@ -22500,6 +23082,9 @@ mod tests {
             fingerprint_hex: fp.clone(),
             address: Some("192.168.1.6:42110".into()),
             kind: kvm_core::ClientKind::Desktop,
+            pointer_speed: 5,
+            scroll_speed: 5,
+            speeds_revision: 0,
         });
         assert_eq!(
             dialable_peer_address(&book, &fp, "mint", inbound),
@@ -22513,6 +23098,9 @@ mod tests {
             fingerprint_hex: "bb".repeat(32),
             address: Some("192.168.1.6:42110".into()),
             kind: kvm_core::ClientKind::Desktop,
+            pointer_speed: 5,
+            scroll_speed: 5,
+            speeds_revision: 0,
         });
         assert_eq!(
             dialable_peer_address(&book, &fp, "mint", inbound),
@@ -22532,6 +23120,9 @@ mod tests {
             fingerprint_hex: fp.clone(),
             address: Some("192.168.1.7:42110".into()),
             kind: kvm_core::ClientKind::Desktop,
+            pointer_speed: 5,
+            scroll_speed: 5,
+            speeds_revision: 0,
         });
         assert_eq!(
             dialable_peer_address(&book, &fp, "mint", inbound),

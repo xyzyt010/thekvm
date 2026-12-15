@@ -627,7 +627,9 @@ static void build_allowed_row(lv_obj_t *parent, int idx, const backend_peer_t *p
                            th_font(17, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
     lv_label_set_long_mode(r->name_lbl, LV_LABEL_LONG_CLIP);
 
-    small_rect(row, 0, 0, 2, 22, 0x5B6675, 0);
+    /* SET-04 revised: centred dash between name and IP (plain
+     * hyphen-minus: the LVGL font set lacks U+2013 — tofu box). */
+    th_label(row, "-", th_font(17, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
 
     lv_obj_t *ipwrap = th_flat(row);
     lv_obj_set_height(ipwrap, 48);
@@ -894,7 +896,7 @@ static void disc_populate(void)
         lv_obj_add_event_cb(row, disc_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), row);
         char buf[128];
-        snprintf(buf, sizeof(buf), "%s | %s", nearby[i].name, nearby[i].address);
+        snprintf(buf, sizeof(buf), "%s - %s", nearby[i].name, nearby[i].address);
         lv_obj_t *lbl = th_label(row, buf, th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
         lv_obj_set_width(lbl, lv_pct(100));
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);

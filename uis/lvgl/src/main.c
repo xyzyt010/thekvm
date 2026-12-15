@@ -118,6 +118,9 @@ int main(int argc, char **argv)
         ui_app_show_page(UI_PAGE_DEVICES);
     } else if(strcmp(screen, "settings") == 0) {
         ui_app_show_page(UI_PAGE_SETTINGS);
+    } else if(strcmp(screen, "settingsmouse") == 0) {
+        ui_app_show_page(UI_PAGE_SETTINGS);
+        ui_settings_scroll_to_mouse();
     } else if(strcmp(screen, "guide") == 0) {
         ui_app_show_page(UI_PAGE_GUIDE);
     } else if(strcmp(screen, "pairing") == 0) {

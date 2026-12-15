@@ -222,6 +222,19 @@ pub struct Hello {
     /// by replying with `drag_bridge` in Accepted.
     #[serde(default)]
     pub drag_bridge: bool,
+    /// Per-peer pointer-speed slider (1..=10) this sender last set for
+    /// the peer, with its last-writer-wins revision. Absent on older
+    /// peers (neutral 5 implied). The receiver adopts the newer
+    /// revision; Accepted echoes the winner back.
+    #[serde(default)]
+    pub pointer_speed: Option<u8>,
+    /// Per-peer scroll-speed slider (1..=10); see `pointer_speed`.
+    #[serde(default)]
+    pub scroll_speed: Option<u8>,
+    /// Revision of the speed values above (wall-clock ms of the last
+    /// change on whichever machine made it). 0 = never set.
+    #[serde(default)]
+    pub speeds_revision: u64,
 }
 
 /// One machine placed in the multi-node grid. `col`/`row` are 0-based
@@ -339,6 +352,16 @@ pub enum WireMessage {
         /// while the bridge is control-plane-only (phase 1).
         #[serde(default)]
         drag_bridge: bool,
+        /// Winning per-peer pointer-speed slider after episode-open
+        /// revision arbitration (see Hello). Absent on older peers.
+        #[serde(default)]
+        pointer_speed: Option<u8>,
+        /// Winning per-peer scroll-speed slider; see `pointer_speed`.
+        #[serde(default)]
+        scroll_speed: Option<u8>,
+        /// Revision of the winning speed values.
+        #[serde(default)]
+        speeds_revision: u64,
     },
     Input(InputPacket),
     /// Arbitrary Unicode text from a controller-only client (the Android
@@ -503,6 +526,17 @@ pub enum WireMessage {
     /// Receivers must end the drag and force-release held buttons.
     DragCancel {
         transfer_id: u64,
+    },
+    /// Live per-peer pointer/scroll speed change (either side may
+    /// send; sliders are 1..=10, 5 = 1.0x). Last-writer-wins by
+    /// `revision` (wall-clock ms of the change): the receiver
+    /// applies strictly newer revisions and persists them into its
+    /// peer book, so a change made on the controller side reaches
+    /// the controlled side mid-episode and vice versa.
+    PointerSettings {
+        pointer: u8,
+        scroll: u8,
+        revision: u64,
     },
     /// One file of the drag payload, announced before its chunks
     /// (mirrors ClipboardFileStart). `name` is a bare basename —
@@ -783,6 +817,36 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
                 std::io::ErrorKind::InvalidInput,
                 "screen geometry exceeds maximum dimension",
             ));
+        }
+    }
+    // Speed sliders ride Hello/Accepted as options and live changes
+    // as PointerSettings: anything outside 1..=10 is malformed.
+    let speed_values: [(Option<u8>, &str); 2] = match message {
+        WireMessage::Hello(hello) => [
+            (hello.pointer_speed, "pointer speed"),
+            (hello.scroll_speed, "scroll speed"),
+        ],
+        WireMessage::Accepted {
+            pointer_speed,
+            scroll_speed,
+            ..
+        } => [
+            (*pointer_speed, "pointer speed"),
+            (*scroll_speed, "scroll speed"),
+        ],
+        WireMessage::PointerSettings {
+            pointer, scroll, ..
+        } => [(Some(*pointer), "pointer speed"), (Some(*scroll), "scroll speed")],
+        _ => [(None, ""), (None, "")],
+    };
+    for (value, label) in speed_values {
+        if let Some(step) = value {
+            if !(crate::pairing::SPEED_STEP_MIN..=crate::pairing::SPEED_STEP_MAX).contains(&step) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{label} slider step out of range"),
+                ));
+            }
         }
     }
     if let WireMessage::TextInput { text, .. } = message {
@@ -1584,6 +1648,9 @@ mod tests {
             udp_motion: false,
             overshoot_entry: false,
             drag_bridge: false,
+            pointer_speed: None,
+            scroll_speed: None,
+            speeds_revision: 0,
         }))
         .is_err());
     }
@@ -1604,6 +1671,9 @@ mod tests {
             udp_motion: false,
             overshoot_entry: false,
             drag_bridge: false,
+            pointer_speed: None,
+            scroll_speed: None,
+            speeds_revision: 0,
         }))
         .is_err());
         assert!(validate_message(&WireMessage::PairRequest {

@@ -28,6 +28,8 @@ pub mod process;
 pub mod wayland_capture;
 #[cfg(target_os = "linux")]
 pub mod x11_capture;
+#[cfg(target_os = "linux")]
+pub mod xdnd;
 
 use thiserror::Error;
 

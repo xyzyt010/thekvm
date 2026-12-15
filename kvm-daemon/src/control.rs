@@ -1459,6 +1459,53 @@ where
                 }
             }
         }
+        ControlRequest::SetPeerSpeeds {
+            fingerprint_hex,
+            pointer,
+            scroll,
+            revision,
+        } => {
+            if !is_fingerprint(&fingerprint_hex) {
+                ControlResponse::Error {
+                    message: "peer fingerprint must contain 64 hexadecimal characters".into(),
+                }
+            } else {
+                let fingerprint_hex = fingerprint_hex.to_ascii_lowercase();
+                let mut book = peers.write().await;
+                let (cur_pointer, cur_scroll, cur_revision) =
+                    book.peer_speeds(&fingerprint_hex).unwrap_or((
+                        kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                        kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                        0,
+                    ));
+                let effective_revision = revision
+                    .unwrap_or_else(|| crate::service::speeds_now_revision().max(cur_revision + 1));
+                match book.set_peer_speeds(
+                    &fingerprint_hex,
+                    pointer.unwrap_or(cur_pointer),
+                    scroll.unwrap_or(cur_scroll),
+                    effective_revision,
+                ) {
+                    Ok(applied) => {
+                        if applied {
+                            crate::service::bump_speeds_global();
+                            crate::service::audit_event(
+                                &data_dir,
+                                &format!(
+                                    "peer-speeds fingerprint={fingerprint_hex} pointer={} scroll={} revision={effective_revision}",
+                                    pointer.unwrap_or(cur_pointer),
+                                    scroll.unwrap_or(cur_scroll),
+                                ),
+                            );
+                        }
+                        ControlResponse::Peers(book.peers.clone())
+                    }
+                    Err(error) => ControlResponse::Error {
+                        message: format!("setting peer speeds failed: {error}"),
+                    },
+                }
+            }
+        }
         ControlRequest::SetConfig {
             device_name,
             mode,

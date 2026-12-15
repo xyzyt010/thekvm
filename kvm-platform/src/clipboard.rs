@@ -495,7 +495,7 @@ pub fn content_fingerprint(files: &[(String, Vec<u8>)]) -> Vec<(String, u64, u64
 /// the Linux X11 file-selection path uses this in production; the
 /// round-trip test exercises it on every platform.
 #[cfg(any(target_os = "linux", test))]
-fn file_uri_encode(path: &std::path::Path) -> String {
+pub(crate) fn file_uri_encode(path: &std::path::Path) -> String {
     let mut out = String::with_capacity(path.as_os_str().len() + 8);
     for &b in path.as_os_str().as_encoded_bytes() {
         match char::from(b) {

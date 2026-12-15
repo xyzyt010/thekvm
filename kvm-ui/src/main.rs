@@ -1103,7 +1103,14 @@ fn main() -> Result<()> {
                                 let found: RosterRows = found_full
                                     .into_iter()
                                     .map(|(label, address, fingerprint, _, android)| {
-                                        (label, address, fingerprint, android)
+                                        (
+                                            label,
+                                            address,
+                                            fingerprint,
+                                            android,
+                                            kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                                            kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                                        )
                                     })
                                     .collect();
                                 // Publish EVERY scan result, including an
@@ -1126,7 +1133,7 @@ fn main() -> Result<()> {
                                         .unwrap_or_default();
                                     let mut new_addrs: Vec<String> = found
                                         .iter()
-                                        .map(|(_, addr, _, _)| addr.clone())
+                                        .map(|(_, addr, _, _, _, _)| addr.clone())
                                         .collect();
                                     new_addrs.sort();
                                     let old_fps = roster_discovered_slot()
@@ -1134,7 +1141,7 @@ fn main() -> Result<()> {
                                         .map(|rows| {
                                             let mut fps: Vec<String> = rows
                                                 .iter()
-                                                .map(|(_, _, fp, _)| fp.clone())
+                                                .map(|(_, _, fp, _, _, _)| fp.clone())
                                                 .collect();
                                             fps.sort();
                                             fps
@@ -1142,7 +1149,7 @@ fn main() -> Result<()> {
                                         .unwrap_or_default();
                                     let mut new_fps: Vec<String> = found
                                         .iter()
-                                        .map(|(_, _, fp, _)| fp.clone())
+                                        .map(|(_, _, fp, _, _, _)| fp.clone())
                                         .collect();
                                     new_fps.sort();
                                     old_addrs != new_addrs || old_fps != new_fps
@@ -1158,7 +1165,7 @@ fn main() -> Result<()> {
                                             found.len(),
                                             found
                                                 .iter()
-                                                .map(|(label, _, _, _)| label.clone())
+                                                .map(|(label, _, _, _, _, _)| label.clone())
                                                 .collect::<Vec<_>>()
                                                 .join("; ")
                                         ));
@@ -1736,6 +1743,35 @@ fn main() -> Result<()> {
                 Ok(ControlResponse::Error { message }) => set_status(&weak, message),
                 Ok(other) => set_status(&weak, format!("Unexpected daemon response: {other:?}")),
                 Err(error) => set_status(&weak, format!("Cannot set scroll direction: {error}")),
+            }
+        });
+    });
+
+    // Per-peer pointer/scroll speed sliders (1..=10). The daemon
+    // stamps a fresh revision (last-writer-wins against the peer's
+    // own changes) and pushes it to the controlled side mid-episode;
+    // no relink needed — receivers pick it up live.
+    let weak = ui.as_weak();
+    ui.on_set_peer_speeds(move |fingerprint, pointer_f, scroll_f| {
+        let weak = weak.clone();
+        let fp = slint::SharedString::from(fingerprint.clone()).to_string();
+        let pointer = pointer_f.round().clamp(1.0, 10.0) as u8;
+        let scroll = scroll_f.round().clamp(1.0, 10.0) as u8;
+        std::thread::spawn(move || {
+            match control_request(ControlRequest::SetPeerSpeeds {
+                fingerprint_hex: fp.clone(),
+                pointer: Some(pointer),
+                scroll: Some(scroll),
+                revision: None,
+            }) {
+                Ok(_) => {
+                    ui_log(&format!(
+                        "peer speeds {} pointer={pointer} scroll={scroll}",
+                        &fp[..8.min(fp.len())]
+                    ));
+                    refresh_roster(&weak);
+                }
+                Err(error) => set_status(&weak, format!("Cannot set speeds: {error}")),
             }
         });
     });
@@ -2325,25 +2361,27 @@ fn main() -> Result<()> {
                 .and_then(|peers| {
                     peers
                         .iter()
-                        .find(|(_, _, fp, _)| *fp == fingerprint)
+                        .find(|(_, _, fp, _, _, _)| *fp == fingerprint)
                         .cloned()
                 })
                 .or_else(|| {
                     // Discovered (unpaired) device: show what the scan saw.
                     roster_discovered_slot().lock().ok().and_then(|found| {
-                        found.iter().find(|(_, _, fp, _)| *fp == fingerprint).map(
-                            |(label, addr, fp, _)| {
+                        found.iter().find(|(_, _, fp, _, _, _)| *fp == fingerprint).map(
+                            |(label, addr, fp, _, _, _)| {
                                 (
                                     label.split(" | ").next().unwrap_or(label).trim().to_owned(),
                                     addr.clone(),
                                     fp.clone(),
                                     false,
+                                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
                                 )
                             },
                         )
                     })
                 });
-            let (name, address, fp, _) = entry.unwrap_or_default();
+            let (name, address, fp, ..) = entry.unwrap_or_default();
             let _ = slint::invoke_from_event_loop({
                 let weak = weak.clone();
                 move || {
@@ -2374,10 +2412,10 @@ fn main() -> Result<()> {
             let entry = roster_peers_slot().lock().ok().and_then(|peers| {
                 peers
                     .iter()
-                    .find(|(_, _, fp, _)| *fp == fingerprint)
+                    .find(|(_, _, fp, ..)| *fp == fingerprint)
                     .cloned()
             });
-            if let Some((name, address, fp, _)) = entry {
+            if let Some((name, address, fp, ..)) = entry {
                 let _ = slint::invoke_from_event_loop({
                     let weak = weak.clone();
                     move || {
@@ -2402,8 +2440,8 @@ fn main() -> Result<()> {
                 .and_then(|peers| {
                     peers
                         .iter()
-                        .find(|(_, _, fp, _)| *fp == fingerprint)
-                        .map(|(_, addr, _, _)| addr.clone())
+                        .find(|(_, _, fp, ..)| *fp == fingerprint)
+                        .map(|(_, addr, ..)| addr.clone())
                 })
                 .unwrap_or_default();
             let weak = weak.clone();
@@ -4122,6 +4160,8 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             peer.address.clone().unwrap_or_default(),
             peer.fingerprint_hex.clone(),
             peer.kind == kvm_core::ClientKind::Android,
+            peer.pointer_speed,
+            peer.scroll_speed,
         ));
         structured.push(TrustedPeer {
             name: SharedString::from(name),
@@ -4132,6 +4172,8 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             // after this and on every link change.
             connected: false,
             active: false,
+            pointer_speed: i32::from(peer.pointer_speed),
+            scroll_speed: i32::from(peer.scroll_speed),
         });
     }
     set_roster_peers(&roster_cache);
@@ -7467,7 +7509,8 @@ static LINK_CONNECTING_UI: std::sync::atomic::AtomicBool =
 static SESSION_PEER_ADDR: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
 /// One roster row: (display name, address, fingerprint, is-Android).
-type RosterRows = Vec<(String, String, String, bool)>;
+/// (name, address, fingerprint, is-android, pointer-speed step, scroll-speed step)
+type RosterRows = Vec<(String, String, String, bool, u8, u8)>;
 static ROSTER_PEERS: std::sync::OnceLock<std::sync::Mutex<RosterRows>> = std::sync::OnceLock::new();
 static ROSTER_DISCOVERED: std::sync::OnceLock<std::sync::Mutex<RosterRows>> =
     std::sync::OnceLock::new();
@@ -7508,12 +7551,12 @@ fn session_peer_fp() -> Option<String> {
     let guard = slot.lock().ok()?;
     guard.clone()
 }
-fn set_roster_discovered(found: &[(String, String, String, bool)]) {
+fn set_roster_discovered(found: &[(String, String, String, bool, u8, u8)]) {
     if let Ok(mut guard) = roster_discovered_slot().lock() {
         *guard = found.to_vec();
     }
 }
-fn set_roster_peers(peers: &[(String, String, String, bool)]) {
+fn set_roster_peers(peers: &[(String, String, String, bool, u8, u8)]) {
     if let Ok(mut guard) = roster_peers_slot().lock() {
         *guard = peers.to_vec();
     }
@@ -7578,15 +7621,15 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     let mut addresses: Vec<String> = Vec::new();
     let mut states: Vec<String> = Vec::new();
     let mut fps: Vec<String> = Vec::new();
-    for (name, addr, fp, android) in &trusted {
+    for (name, addr, fp, android, ..) in &trusted {
         let linked = is_linked(addr, fp);
         names.push(name.clone());
         addresses.push(addr.clone());
         states.push(roster_state(linked, verified, connecting, true, *android));
         fps.push(fp.clone());
     }
-    for (label, addr, fp, android) in &discovered {
-        if trusted.iter().any(|(_, a, f, _)| a == addr || f == fp) {
+    for (label, addr, fp, android, ..) in &discovered {
+        if trusted.iter().any(|(_, a, f, ..)| a == addr || f == fp) {
             continue;
         }
         let name = label.split(" | ").next().unwrap_or(label).trim().to_owned();
@@ -7604,8 +7647,8 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     let connected_peers: Vec<ConnectedPeer> = trusted
         .iter()
         .enumerate()
-        .filter(|(_, (_, addr, fp, android))| !*android && verified && is_linked(addr, fp))
-        .map(|(index, (name, addr, fp, _))| ConnectedPeer {
+        .filter(|(_, (_, addr, fp, android, ..))| !*android && verified && is_linked(addr, fp))
+        .map(|(index, (name, addr, fp, ..))| ConnectedPeer {
             name: SharedString::from(name.clone()),
             address: SharedString::from(addr.clone()),
             number: (index + 1) as i32,
@@ -7628,7 +7671,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     // changes (see the call sites), never per frame.
     let trusted_models: Vec<TrustedPeer> = trusted
         .iter()
-        .map(|(name, addr, fp, android)| TrustedPeer {
+        .map(|(name, addr, fp, android, pointer, scroll)| TrustedPeer {
             name: SharedString::from(name.clone()),
             address: SharedString::from(addr.clone()),
             fingerprint: SharedString::from(fp.clone()),
@@ -7637,6 +7680,8 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
             // The cursor light: bullseye only while driving THIS peer now.
             active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
                 && is_linked(addr, fp),
+            pointer_speed: i32::from(*pointer),
+            scroll_speed: i32::from(*scroll),
         })
         .collect();
     let _ = slint::invoke_from_event_loop({
@@ -9394,8 +9439,8 @@ fn set_driving(weak: &slint::Weak<AppWindow>, text: String) {
                     .and_then(|peers| {
                         peers
                             .iter()
-                            .find(|(_, peer_address, _, _)| *peer_address == address)
-                            .map(|(_, _, fingerprint, _)| fingerprint.clone())
+                            .find(|(_, peer_address, ..)| *peer_address == address)
+                            .map(|(_, _, fingerprint, ..)| fingerprint.clone())
                     })
                     .or_else(|| fingerprint_for_address(&data_dir(), &address))
                     .unwrap_or_default()
@@ -9488,7 +9533,16 @@ fn set_discovery(weak: &slint::Weak<AppWindow>, text: String, address: Option<St
 fn scan_lan_devices() -> RosterRows {
     scan_lan_devices_full()
         .into_iter()
-        .map(|(label, address, fingerprint, _, android)| (label, address, fingerprint, android))
+        .map(|(label, address, fingerprint, _, android)| {
+            (
+                label,
+                address,
+                fingerprint,
+                android,
+                kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+            )
+        })
         .collect()
 }
 
@@ -9562,7 +9616,7 @@ fn store_discovered(
     // Feed the complete roster (CON-03): trusted peers + discovered.
     set_roster_discovered(&found);
     refresh_roster(weak);
-    let addrs: Vec<String> = found.iter().map(|(_, addr, _, _)| addr.clone()).collect();
+    let addrs: Vec<String> = found.iter().map(|(_, addr, ..)| addr.clone()).collect();
     if let Ok(mut slot) = discovered.lock() {
         *slot = addrs.clone();
     }
@@ -9580,7 +9634,7 @@ fn store_discovered(
     // labels after a newer scan (e.g. an empty one proving a peer gone)
     // had already cleared the list.
     let generation = DISCOVERY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let labels: Vec<String> = found.into_iter().map(|(label, _, _, _)| label).collect();
+    let labels: Vec<String> = found.into_iter().map(|(label, ..)| label).collect();
     let first_labels: Vec<String> = labels.iter().take(1).cloned().collect();
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();

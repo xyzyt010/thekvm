@@ -49,6 +49,22 @@ pub enum ControlRequest {
         #[serde(default)]
         address: Option<String>,
     },
+    /// Set one peer's pointer/scroll speed sliders (1..=10 each;
+    /// omitted fields keep their current values). Applies
+    /// last-writer-wins against the peer book and, for a live
+    /// episode, is forwarded to the other machine by the daemon.
+    SetPeerSpeeds {
+        fingerprint_hex: String,
+        #[serde(default)]
+        pointer: Option<u8>,
+        #[serde(default)]
+        scroll: Option<u8>,
+        /// Explicit revision for adoption writes (the other machine's
+        /// winning values); omitted for a fresh local slider change,
+        /// which stamps wall-clock-now.
+        #[serde(default)]
+        revision: Option<u64>,
+    },
     /// Return incoming network pairing requests waiting for local approval.
     ListPendingPairings,
     /// Approve one incoming pairing request by certificate fingerprint.

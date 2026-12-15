@@ -370,7 +370,7 @@
   XDND source sniffing remains the harder end (proxy-target design
   in the sketch).
 
-## Drag-and-drop bridge design (phases 1-2c done; XDND end + physical drag proof pending)
+## Drag-and-drop bridge design (phases 1-2d done; Linux driver initiation + physical drag proof pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:
@@ -410,18 +410,50 @@ regress. Sketch, to build in phases after physical-test sign-off:
   (recommend files-only v1); staging-dir retention/cleanup policy;
   behaviour when the pointer crosses back mid-drag (drag returns
   home and cancels remotely, local drag continues).
+- **Linux XDND receiver end (round 12)**: `kvm-platform/src/xdnd.rs`
+  impersonates an XDND source on the Linux receiver: hidden aware
+  window (XdndAware/XdndTypeList/XdndActionList), selection
+  ownership, pointer-poll ENTER/POSITION/DROP, uri-list serving.
+  Message layouts were captured from a real GTK source with a
+  sniff-target probe (POSITION packs `(x<<16)|y` in l[2] with the
+  timestamp in l[3]; DROP is `[src, 0, timestamp, 0, 0]`; FINISHED
+  success is flags bit0 with the chosen action in l[2]). Timestamps
+  use a live-measured X-server-clock offset (PropertyNotify). Live
+  proof on Mint: impersonation dropped a staged file into a real
+  Thunar window (STATUS accept, selection served, FINISHED=1;
+  ignored test `live_xdnd_drop_copies_file_into_thunar`). ENTER
+  addresses the HIGHEST aware ancestor (toplevel): intermediate
+  widget windows draw STATUS rejects. Linux *driver* initiation
+  (sniffing a local GTK drag's XDND_SELECTION) remains pending.
+- **Per-peer pointer/scroll speed sliders (round 12)**: one virtual
+  adapter per connection, listed per computer under Settings ›
+  Mouse & trackpad (Slint + LVGL mock). Sliders 1..=10 (5 = native
+  1.0x, factor = step/5). Stored per-peer in the peer book
+  (`pointer_speed`/`scroll_speed`/`speeds_revision`); either machine
+  may change them — last-writer-wins by revision (episode-open
+  Hello/Accepted arbitration + live `PointerSettings` frames both
+  directions). The controlled side applies them at the top of
+  `process_remote_input` with fixed-point remainders, so tracked
+  and visible cursors stay identical. New control request
+  `SetPeerSpeeds`.
+- **Devices dash separator (round 12)**: name–IP separator in
+  Devices lists (and the identical Connect/settings rosters) is now
+  a centred dash instead of the vertical rule (user direction
+  superseding the earlier bar choice; LVGL uses hyphen-minus — its
+  font set lacks U+2013). Screenshot-verified both UIs.
 
 ## Deploys this round
-- Final (round 11): Windows daemon `286AAF35…`, UI `047139B1…`
-  (setup-verified installed hashes). Mint daemon `ad472f4d…`, UI
-  `e183aa6f…` (deploy-script verified). Carries everything below
-  including bridge initiation + helper placement; Mint→Windows
-  file copy re-verified end-to-end on these binaries (file11,
-  byte-exact); the drag-source readback is live-probe verified
-  (ignored test `live_explorer_selection_readback`). (Round 9
-  finals were Windows `0DA1C6A0…`, Mint `35208d2e…`.)
-- Assets refreshed under tag `v0.9.99`: zip `4873dd6d…`, setup
-  `d03bd20e…`, tarball `6b218ba8…`, deb `c7863d4d…`, APK unchanged
+- Final (round 12): Windows daemon `0985312F…`, UI `0ABCB12C…`
+  (setup-verified installed hashes). Mint daemon `421e107d…`, UI
+  `1ec0e366…` (deploy-script verified). Carries everything below
+  including the XDND receiver end, per-peer speed sliders and the
+  Devices dash; Mint→Windows file copy re-verified end-to-end on
+  these binaries (file12, byte-exact); the XDND drop is live-probe
+  verified against real Thunar (ignored test
+  `live_xdnd_drop_copies_file_into_thunar`). (Round 11 finals were
+  Windows `286AAF35…`, Mint `ad472f4d…`.)
+- Assets refreshed under tag `v0.9.99`: zip `931bceb6…`, setup
+  `da7d8923…`, tarball `9de1a324…`, deb `8c230b5f…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only

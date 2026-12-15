@@ -22,6 +22,17 @@ static void toggle_changed(void *user_data, const char *label, int checked)
     ui_app_set_status(buf);
 }
 
+/* Speed slider: echo the step into its value label (mock; the real
+ * app writes the per-peer speed through the daemon control plane). */
+static void speed_slider_changed(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    lv_obj_t *val = (lv_obj_t *)lv_event_get_user_data(e);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", (int)lv_slider_get_value(slider));
+    lv_label_set_text(val, buf);
+}
+
 static void save_name_clicked(lv_event_t *e)
 {
     (void)e;
@@ -77,6 +88,13 @@ static void more_clicked(lv_event_t *e)
 static void section_title(lv_obj_t *page, const char *text)
 {
     th_label(page, text, th_font(18, TH_FONT_BOLD), TH_HEX_TEXT);
+}
+
+/* Screenshot harness: scroll the settings page to the mouse card. */
+static lv_obj_t *mouse_card;
+void ui_settings_scroll_to_mouse(void)
+{
+    if(mouse_card) lv_obj_scroll_to_view(mouse_card, LV_ANIM_OFF);
 }
 
 lv_obj_t *ui_settings_create(lv_obj_t *parent)
@@ -140,6 +158,54 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_t *clip_save = th_button(clip_row, "Save", TH_BTN_SECONDARY, 80, 36);
     lv_obj_add_event_cb(clip_save, save_clip_clicked, LV_EVENT_CLICKED, NULL);
 
+    /* ---- Mouse & trackpad: one virtual adapter per connection --------- */
+    section_title(page, "Mouse & trackpad");
+    {
+        int nn = 0;
+        const backend_peer_t *nearby2 = backend_stub_nearby(&nn);
+        mouse_card = th_card(page);
+        lv_obj_set_width(mouse_card, lv_pct(100));
+        lv_obj_set_height(mouse_card, 64 + nn * 104);
+        lv_obj_set_style_pad_row(mouse_card, 6, 0);
+        lv_obj_t *note = th_label(
+            mouse_card,
+            "One virtual adapter per connection. Speeds apply on the controlled computer; change them here or there - the last change wins.",
+            th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
+        lv_obj_set_width(note, lv_pct(100));
+        lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+        for(int i = 0; i < nn; i++) {
+            char hdr[128];
+            snprintf(hdr, sizeof(hdr), "%s - %s", nearby2[i].name, nearby2[i].address);
+            th_label(mouse_card, hdr, th_font(16, TH_FONT_SEMIBOLD), TH_HEX_TEXT_2);
+            const char *labels[2] = { "Pointer speed", "Scroll speed" };
+            const int defaults[2] = { 4 + i, 5 };
+            for(int k = 0; k < 2; k++) {
+                lv_obj_t *srow = th_flat(mouse_card);
+                lv_obj_set_width(srow, lv_pct(100));
+                lv_obj_set_height(srow, 32);
+                lv_obj_set_style_pad_column(srow, 10, 0);
+                lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_clear_flag(srow, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_t *cap = th_label(srow, labels[k], th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+                lv_obj_set_width(cap, 118);
+                lv_obj_t *slider = lv_slider_create(srow);
+                lv_obj_set_flex_grow(slider, 1);
+                lv_obj_set_height(slider, 20);
+                lv_slider_set_range(slider, 1, 10);
+                lv_slider_set_value(slider, defaults[k], LV_ANIM_OFF);
+                lv_obj_set_style_bg_color(slider, th_color(TH_HEX_GREEN), LV_PART_INDICATOR);
+                lv_obj_set_style_bg_color(slider, th_color(TH_HEX_BORDER_STRONG), LV_PART_MAIN);
+                lv_obj_set_style_bg_color(slider, th_color(0xFFFFFF), LV_PART_KNOB);
+                lv_obj_set_style_radius(slider, 10, LV_PART_KNOB);
+                char vbuf[8];
+                snprintf(vbuf, sizeof(vbuf), "%d", defaults[k]);
+                lv_obj_t *val = th_label(srow, vbuf, th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+                lv_obj_set_width(val, 34);
+                lv_obj_add_event_cb(slider, speed_slider_changed, LV_EVENT_VALUE_CHANGED, val);
+            }
+        }
+    }
+
     /* ---- Allowed devices -------------------------------------------- */
     section_title(page, "Allowed devices");
     lv_obj_t *allowed = th_card(page);
@@ -161,12 +227,8 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
         lv_obj_t *nm = th_label(row, nearby[i].name, th_font(17, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
         lv_obj_set_width(nm, 220);
         lv_label_set_long_mode(nm, LV_LABEL_LONG_CLIP);
-        /* 1px vertical separator, Slint SET-04 style */
-        lv_obj_t *sep = lv_obj_create(row);
-        th_apply_flat(sep);
-        lv_obj_set_style_bg_color(sep, th_color(0x5B6675), 0);
-        lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
-        lv_obj_set_size(sep, 2, 22);
+        /* SET-04 revised: centred dash between name and IP. */
+        th_label(row, "-", th_font(17, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
         lv_obj_t *ad = th_label(row, nearby[i].address, th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
         lv_obj_set_flex_grow(ad, 1);
         ui_widgets_dot_state(row, nearby[i].driving, 10);

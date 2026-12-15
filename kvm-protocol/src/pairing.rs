@@ -364,6 +364,24 @@ pub struct PeerBook {
     pub peers: Vec<Peer>,
 }
 
+/// Pointer/scroll speed slider range (1..=10) and neutral step:
+/// factor = step / SPEED_STEP_NEUTRAL, so the default 5 is exactly
+/// 1.0x and every step is a clean 0.2x increment.
+pub const SPEED_STEP_MIN: u8 = 1;
+pub const SPEED_STEP_MAX: u8 = 10;
+pub const SPEED_STEP_NEUTRAL: u8 = 5;
+
+fn default_speed_step() -> u8 {
+    SPEED_STEP_NEUTRAL
+}
+
+/// Clamp a slider value into the valid 1..=10 range (0/out-of-range
+/// from old books or hostile wire values land on neutral-adjacent
+/// bounds, never zero — a zero factor would freeze the pointer).
+pub fn clamped_speed_step(value: u8) -> u8 {
+    value.clamp(SPEED_STEP_MIN, SPEED_STEP_MAX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub name: String,
@@ -375,6 +393,19 @@ pub struct Peer {
     /// yellow dot + platform label in every roster.
     #[serde(default)]
     pub kind: kvm_core::ClientKind,
+    /// Per-peer pointer speed slider (1..=10, default 5 = 1.0x). The
+    /// controlled side applies it to incoming motion for THIS peer;
+    /// either side may change it and the last writer (by
+    /// `speeds_revision`) wins on both machines.
+    #[serde(default = "default_speed_step")]
+    pub pointer_speed: u8,
+    /// Per-peer scroll speed slider (1..=10, default 5 = 1.0x).
+    #[serde(default = "default_speed_step")]
+    pub scroll_speed: u8,
+    /// Monotonic-ish revision (wall-clock ms of last change) used
+    /// for last-writer-wins convergence between the two machines.
+    #[serde(default)]
+    pub speeds_revision: u64,
 }
 
 impl PeerBook {
@@ -449,6 +480,9 @@ impl PeerBook {
                 fingerprint_hex,
                 address,
                 kind,
+                pointer_speed: SPEED_STEP_NEUTRAL,
+                scroll_speed: SPEED_STEP_NEUTRAL,
+                speeds_revision: 0,
             });
             self.save()?;
         } else if let Some(peer) = self
@@ -474,6 +508,44 @@ impl PeerBook {
             }
         }
         Ok(())
+    }
+
+    /// Current (pointer, scroll, revision) speeds for a peer.
+    pub fn peer_speeds(&self, fingerprint_hex: &str) -> Option<(u8, u8, u64)> {
+        let wanted = fingerprint_hex.trim().to_ascii_lowercase();
+        self.peers
+            .iter()
+            .find(|peer| peer.fingerprint_hex == wanted)
+            .map(|peer| (peer.pointer_speed, peer.scroll_speed, peer.speeds_revision))
+    }
+
+    /// Apply a speeds write under last-writer-wins: only a strictly
+    /// newer revision than the stored one replaces the values.
+    /// Returns true when applied (and persisted). Values clamp into
+    /// the 1..=10 slider range.
+    pub fn set_peer_speeds(
+        &mut self,
+        fingerprint_hex: &str,
+        pointer: u8,
+        scroll: u8,
+        revision: u64,
+    ) -> std::io::Result<bool> {
+        let wanted = fingerprint_hex.trim().to_ascii_lowercase();
+        let Some(peer) = self
+            .peers
+            .iter_mut()
+            .find(|peer| peer.fingerprint_hex == wanted)
+        else {
+            return Ok(false);
+        };
+        if revision <= peer.speeds_revision {
+            return Ok(false);
+        }
+        peer.pointer_speed = clamped_speed_step(pointer);
+        peer.scroll_speed = clamped_speed_step(scroll);
+        peer.speeds_revision = revision;
+        self.save()?;
+        Ok(true)
     }
 
     /// Remove a previously trusted peer. Revocation is deliberately explicit;
@@ -516,6 +588,8 @@ fn normalize_and_validate_peers(
         peer.name = peer.name.trim().to_owned();
         peer.fingerprint_hex = peer.fingerprint_hex.to_ascii_lowercase();
         peer.address = peer.address.take().map(|address| address.trim().to_owned());
+        peer.pointer_speed = clamped_speed_step(peer.pointer_speed);
+        peer.scroll_speed = clamped_speed_step(peer.scroll_speed);
         validate_peer_fields(
             &peer.name,
             &peer.fingerprint_hex,
@@ -710,6 +784,22 @@ mod identity_adopt_tests {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+    #[test]
+    fn peer_speeds_default_neutral_and_clamp() {
+        // Old books (no speed fields) decode to neutral 5/5 rev 0.
+        let peer: super::Peer = serde_json::from_str(
+            r#"{"name":"old","fingerprint_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        assert_eq!(peer.pointer_speed, 5);
+        assert_eq!(peer.scroll_speed, 5);
+        assert_eq!(peer.speeds_revision, 0);
+        // Clamp bounds: never 0 (frozen pointer), never past 2.0x.
+        assert_eq!(super::clamped_speed_step(0), 1);
+        assert_eq!(super::clamped_speed_step(11), 10);
+        assert_eq!(super::clamped_speed_step(7), 7);
+    }
+
     #[test]
     fn dpapi_round_trips_identity_key_bytes() {
         let original = b"thekvm-test-private-key";

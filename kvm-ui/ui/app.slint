@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, Palette } from "std-widgets.slint";
+import { CheckBox, LineEdit, Palette, Slider } from "std-widgets.slint";
 
 // ---------------------------------------------------------------------
 // One loading language: a full faint ring with a single bright comet arc
@@ -187,6 +187,10 @@ struct TrustedPeer {
     // True while THIS computer is driving that peer right now: the only
     // state that lights its dot green. Linked-but-idle stays grey.
     active: bool,
+    // Per-peer speed sliders (1..=10; 5 = native 1.0x). Either machine
+    // may change them; the last change wins on both sides.
+    pointer-speed: int,
+    scroll-speed: int,
 }
 
 // One CONNECTED desktop computer for the Connect list: only live,
@@ -2113,6 +2117,7 @@ export component AppWindow inherits Window {
     callback set-role(int /* 0 both, 1 controller, 2 receiver */);
     callback set-edge-mode(int /* 0 single facing edge, 1 double horizontal edges */);
     callback set-reverse-scroll(bool /* true reverses outbound wheel */);
+    callback set-peer-speeds(string /* fingerprint */, float /* pointer step */, float /* scroll step */);
     callback pair-from-invite(string /* invite */);
     callback discover-lan();
     callback hide-discovery();
@@ -2673,7 +2678,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             height: parent.height;
-                            text: "This computer | " + (root.device-name == "" ? "…" : root.device-name) + " | " + (root.local-address == "" ? "…" : root.local-address);
+                            text: "This computer – " + (root.device-name == "" ? "…" : root.device-name) + " – " + (root.local-address == "" ? "…" : root.local-address);
                             color: Theme.text-2;
                             font-size: 16px;
                             font-weight: 400;
@@ -3206,7 +3211,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             height: parent.height;
-                            text: "This computer | " + (root.device-name == "" ? "…" : root.device-name) + " | " + (root.local-address == "" ? "…" : root.local-address);
+                            text: "This computer – " + (root.device-name == "" ? "…" : root.device-name) + " – " + (root.local-address == "" ? "…" : root.local-address);
                             color: Theme.text-2;
                             font-size: 16px;
                             font-weight: 400;
@@ -3313,20 +3318,16 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // SET-04: one 2px VERTICAL rule, 22px tall,
-                            // centred on the row's middle line (a fixed
-                            // 24px child was top-aligned and read as a
-                            // stub hanging from the top). 2px survives
-                            // the software renderer's pixel snapping.
-                            Rectangle {
-                                width: 2px;
+                            // SET-04 (revised): a centred DASH between
+                            // name and IP (user direction supersedes the
+                            // earlier vertical-rule choice).
+                            Text {
                                 height: parent.height;
-                                Rectangle {
-                                    y: (parent.height - 22px) / 2;
-                                    width: parent.width;
-                                    height: 22px;
-                                    background: #5b6675;
-                                }
+                                text: "–";
+                                color: Theme.muted;
+                                font-size: 17px;
+                                font-weight: 600;
+                                vertical-alignment: center;
                             }
                             HorizontalLayout {
                                 horizontal-stretch: 1;
@@ -4030,6 +4031,97 @@ export component AppWindow inherits Window {
                             toggled => { root.set-reverse-scroll(root.reverse-scroll); }
                         }
                     }
+                    // Mouse & trackpad: ONE virtual adapter per connection,
+                    // listed once per computer. Sliders are per-peer
+                    // (1..=10, 5 = this machine's native speed); either
+                    // machine may move them — the last change wins on both.
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text {
+                            text: "Mouse & trackpad";
+                            color: Theme.text;
+                            font-size: 17px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "One virtual adapter per connection. Speeds apply on the controlled computer; change them here or there — the last change wins.";
+                            color: Theme.faint;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        for peer[i] in root.trusted-peers : VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: 4px;
+                            Text {
+                                text: peer.name + " – " + (peer.address == "" ? "…" : peer.address);
+                                color: Theme.text-2;
+                                font-size: 16px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                vertical-stretch: 0;
+                                spacing: 10px;
+                                height: 32px;
+                                Text {
+                                    width: 118px;
+                                    text: "Pointer speed";
+                                    color: Theme.text-2;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                }
+                                pointer-slider := Slider {
+                                    horizontal-stretch: 1;
+                                    minimum: 1;
+                                    maximum: 10;
+                                    step: 1;
+                                    value: peer.pointer-speed;
+                                    changed => {
+                                        root.set-peer-speeds(peer.fingerprint, self.value, peer.scroll-speed);
+                                    }
+                                }
+                                Text {
+                                    width: 34px;
+                                    text: peer.pointer-speed;
+                                    color: Theme.text-2;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            HorizontalLayout {
+                                vertical-stretch: 0;
+                                spacing: 10px;
+                                height: 32px;
+                                Text {
+                                    width: 118px;
+                                    text: "Scroll speed";
+                                    color: Theme.text-2;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                }
+                                scroll-slider := Slider {
+                                    horizontal-stretch: 1;
+                                    minimum: 1;
+                                    maximum: 10;
+                                    step: 1;
+                                    value: peer.scroll-speed;
+                                    changed => {
+                                        root.set-peer-speeds(peer.fingerprint, peer.pointer-speed, self.value);
+                                    }
+                                }
+                                Text {
+                                    width: 34px;
+                                    text: peer.scroll-speed;
+                                    color: Theme.text-2;
+                                    font-size: 15px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
                     HorizontalLayout {
                         vertical-stretch: 0;
                         spacing: 10px;
@@ -4267,20 +4359,16 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: left;
                                 vertical-alignment: center;
                             }
-                            // SET-04: one 2px VERTICAL rule, 22px tall,
-                            // centred on the row's middle line (a fixed
-                            // 24px child was top-aligned and read as a
-                            // stub hanging from the top). 2px survives
-                            // the software renderer's pixel snapping.
-                            Rectangle {
-                                width: 2px;
+                            // SET-04 (revised): a centred DASH between
+                            // name and IP (user direction supersedes the
+                            // earlier vertical-rule choice).
+                            Text {
                                 height: parent.height;
-                                Rectangle {
-                                    y: (parent.height - 22px) / 2;
-                                    width: parent.width;
-                                    height: 22px;
-                                    background: #5b6675;
-                                }
+                                text: "–";
+                                color: Theme.muted;
+                                font-size: 17px;
+                                font-weight: 600;
+                                vertical-alignment: center;
                             }
                             HorizontalLayout {
                                 horizontal-stretch: 1;

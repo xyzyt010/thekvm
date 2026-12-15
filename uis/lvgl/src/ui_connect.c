@@ -726,7 +726,7 @@ void ui_connect_on_pairing_denied(void)
 void ui_connect_set_self_name(const char *name)
 {
     char buf[160];
-    snprintf(buf, sizeof(buf), "This computer | %s | %s", name, backend_stub_self_address());
+    snprintf(buf, sizeof(buf), "This computer - %s - %s", name, backend_stub_self_address());
     lv_label_set_text(st.self_lbl, buf);
 }
 
@@ -780,7 +780,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     size_t used = 0;
     opts[0] = '\0';
     for(int i = 0; i < n; i++) {
-        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s | %s",
+        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s - %s",
                          i ? "\n" : "", nearby[i].name, nearby[i].address);
         if(w > 0) used += (size_t)w;
         st.peer_connected[i] = nearby[i].connected;
@@ -876,7 +876,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_t *one = th_label(self_row, "0.", th_font(18, TH_FONT_BOLD), TH_HEX_MUTED);
     lv_obj_set_width(one, 28);
     char selfbuf[160];
-    snprintf(selfbuf, sizeof(selfbuf), "This computer | %s | %s",
+    snprintf(selfbuf, sizeof(selfbuf), "This computer - %s - %s",
              backend_stub_self_name(), backend_stub_self_address());
     st.self_lbl = th_label(self_row, selfbuf, th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
 
