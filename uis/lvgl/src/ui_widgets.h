@@ -7,6 +7,9 @@
 
 /* Small round status dot. */
 lv_obj_t *ui_widgets_dot(lv_obj_t *parent, uint32_t color_hex, int32_t size);
+/* Filled-white (active) / hollow grey ring (idle) status dot. */
+lv_obj_t *ui_widgets_dot_state(lv_obj_t *parent, int active, int32_t size);
+void ui_widgets_dot_set(lv_obj_t *o, int active);
 
 /* Label + switch row. The callback fires on VALUE_CHANGED with the row
  * label attached, so screens can report "X: on/off (mock)" uniformly.

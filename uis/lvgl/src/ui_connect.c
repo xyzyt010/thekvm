@@ -20,6 +20,9 @@ typedef struct {
     lv_obj_t *session_lbl;
     lv_obj_t *connect_btn;
     lv_obj_t *connect_btn_lbl;
+    lv_obj_t *scan_btn;
+    lv_timer_t *scan_timer;
+    int scan_phase;
     lv_obj_t *self_lbl;
     lv_obj_t *self_dot;
     lv_obj_t *list_box;          /* Connected Computers rows */
@@ -79,15 +82,43 @@ static void remove_connected_row(int idx)
 
 /* --- events ------------------------------------------------------------ */
 
+static void scan_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    st.scan_phase++;
+    const char *dots = st.scan_phase % 3 == 0 ? "..." : (st.scan_phase % 3 == 1 ? "." : "..");
+    char buf[160];
+    if(st.scan_phase >= 4) {
+        lv_timer_del(st.scan_timer);
+        st.scan_timer = NULL;
+        int n = 0;
+        backend_stub_nearby(&n);
+        snprintf(buf, sizeof(buf), "-> %s", backend_stub_scan_text(n));
+        lv_label_set_text(st.scan_status_lbl, buf);
+        if(st.scan_btn) {
+            lv_obj_t *lbl = lv_obj_get_child(st.scan_btn, 0);
+            if(lbl) lv_label_set_text(lbl, "Scan");
+            lv_obj_clear_state(st.scan_btn, LV_STATE_DISABLED);
+        }
+        ui_app_set_status("Scan complete (mock): nearby computers refreshed");
+        return;
+    }
+    snprintf(buf, sizeof(buf), "Scanning your network%s", dots);
+    lv_label_set_text(st.scan_status_lbl, buf);
+}
+
 static void scan_clicked(lv_event_t *e)
 {
     (void)e;
-    int n = 0;
-    backend_stub_nearby(&n);
-    char buf[128];
-    snprintf(buf, sizeof(buf), "-> %s", backend_stub_scan_text(n));
-    lv_label_set_text(st.scan_status_lbl, buf);
-    ui_app_set_status("Scan complete (mock): nearby computers refreshed");
+    if(st.scan_timer) return;
+    st.scan_phase = 0;
+    if(st.scan_btn) {
+        lv_obj_t *lbl = lv_obj_get_child(st.scan_btn, 0);
+        if(lbl) lv_label_set_text(lbl, "Scanning");
+        lv_obj_add_state(st.scan_btn, LV_STATE_DISABLED);
+    }
+    lv_label_set_text(st.scan_status_lbl, "Scanning your network.");
+    st.scan_timer = lv_timer_create(scan_timer_cb, 450, NULL);
 }
 
 static void device_changed(lv_event_t *e)
@@ -97,7 +128,7 @@ static void device_changed(lv_event_t *e)
     set_connect_button(st.peer_connected[idx] ? 1 : 0);
     refresh_session_label("");
     /* Self dot goes grey while we drive the selected peer. */
-    lv_obj_set_style_bg_color(st.self_dot, th_color(st.peer_connected[idx] ? TH_HEX_DOT_IDLE : TH_HEX_GREEN), 0);
+    ui_widgets_dot_set(st.self_dot, !st.peer_connected[idx]);
 }
 
 static void role_changed(lv_event_t *e)
@@ -122,7 +153,7 @@ static void connect_clicked(lv_event_t *e)
         st.peer_connected[idx] = 0;
         remove_connected_row(idx);
         set_connect_button(0);
-        lv_obj_set_style_bg_color(st.self_dot, th_color(TH_HEX_GREEN), 0);
+        ui_widgets_dot_set(st.self_dot, 1);
         refresh_session_label("(disconnected)");
         ui_app_set_status("Disconnected from mock peer");
         return;
@@ -132,13 +163,13 @@ static void connect_clicked(lv_event_t *e)
     ui_pairing_show(p->name, p->address, 0);
 }
 
-static void demo_pairing_clicked(lv_event_t *e)
+/* Pairing approved -> the button reads "Connecting…" (never a premature
+ * "Disconnect") until the mock link settles, mirroring production. */
+static void connect_settle_cb(lv_timer_t *t)
 {
-    (void)e;
-    int idx = (int)lv_dropdown_get_selected(st.device_dd);
-    const backend_peer_t *p = nearby_at(idx, NULL);
-    st.pending_connect = idx;
-    ui_pairing_show(p ? p->name : "Studio-PC", p ? p->address : "", 1);
+    lv_timer_del(t);
+    set_connect_button(1);
+    refresh_session_label("");
 }
 
 /* --- pairing outcomes (from ui_pairing) -------------------------------- */
@@ -150,9 +181,15 @@ void ui_connect_on_pairing_allowed(void)
     if(!p) return;
     st.peer_connected[idx] = 1;
     add_connected_row(idx);
-    set_connect_button(1);
-    lv_obj_set_style_bg_color(st.self_dot, th_color(TH_HEX_DOT_IDLE), 0);
-    refresh_session_label("");
+    lv_label_set_text(st.connect_btn_lbl, "Connecting\xE2\x80\xA6");
+    th_apply_button(st.connect_btn, TH_BTN_SECONDARY);
+    {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "Connecting to %s\xE2\x80\xA6", p->name);
+        lv_label_set_text(st.session_lbl, buf);
+    }
+    ui_widgets_dot_set(st.self_dot, 0);
+    lv_timer_create(connect_settle_cb, 900, NULL);
 }
 
 void ui_connect_on_pairing_denied(void)
@@ -177,14 +214,14 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
 {
     memset(&st, 0, sizeof(st));
     st.pending_connect = -1;
-    st.connect_seq = 2; /* "1." is This computer; book order follows */
+    st.connect_seq = 1; /* "0." is This computer; peers follow 1, 2 … */
 
     lv_obj_t *page = lv_obj_create(parent);
     lv_obj_set_style_bg_opa(page, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(page, 0, 0);
     lv_obj_set_size(page, lv_pct(100), lv_pct(100));
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_all(page, 12, 0);
     lv_obj_set_style_pad_row(page, 10, 0);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
 
@@ -195,18 +232,19 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
      * children wrap (labels at pct width), which clipped the dropdowns.
      * Children also get explicit heights for the same reason (the header
      * row otherwise measures ~90px tall and pushes everything down). */
-    lv_obj_set_height(card, 322);
+    lv_obj_set_height(card, 240);
 
     lv_obj_t *head = th_flat(card);
     lv_obj_set_width(head, lv_pct(100));
-    lv_obj_set_height(head, 40);
-    th_label(head, "Nearby devices", &lv_font_montserrat_20, TH_HEX_TEXT);
+    lv_obj_set_height(head, 36);
+    th_label(head, "Nearby devices", th_font(20, TH_FONT_XBOLD), TH_HEX_TEXT);
     th_spacer(head);
-    lv_obj_t *scan = th_button(head, "Scan", TH_BTN_SECONDARY, 104, 40);
+    lv_obj_t *scan = th_button(head, "Scan", TH_BTN_SECONDARY, 86, 36);
+    st.scan_btn = scan;
     lv_obj_add_event_cb(scan, scan_clicked, LV_EVENT_CLICKED, NULL);
 
     st.scan_status_lbl = th_label(card, "-> 2 computers found | pick one, then Connect",
-                                  &lv_font_montserrat_14, TH_HEX_FAINT);
+                                  th_font(13, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(st.scan_status_lbl, lv_pct(100));
     lv_obj_set_height(st.scan_status_lbl, 20);
     lv_label_set_long_mode(st.scan_status_lbl, LV_LABEL_LONG_WRAP);
@@ -227,42 +265,48 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_dropdown_set_options(st.device_dd, opts);
     lv_dropdown_set_selected(st.device_dd, 0);
     lv_obj_set_width(st.device_dd, lv_pct(100));
-    lv_obj_set_height(st.device_dd, 44);
+    lv_obj_set_height(st.device_dd, 36);
     th_apply_dropdown(st.device_dd);
     lv_obj_add_event_cb(st.device_dd, device_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
     /* Role dropdown + Connect/Disconnect on one row */
     lv_obj_t *row = th_flat(card);
     lv_obj_set_width(row, lv_pct(100));
-    lv_obj_set_height(row, 44);
+    lv_obj_set_height(row, 36);
     lv_obj_set_style_pad_column(row, 12, 0);
 
     st.role_dd = lv_dropdown_create(row);
     lv_dropdown_set_options(st.role_dd, "Both ways\nServer\nClient");
     lv_dropdown_set_selected(st.role_dd, 0);
-    lv_obj_set_size(st.role_dd, 230, 44);
+    lv_obj_set_size(st.role_dd, 140, 36);
     th_apply_dropdown(st.role_dd);
     lv_obj_add_event_cb(st.role_dd, role_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
     th_spacer(row);
-    st.connect_btn = th_button(row, "Connect", TH_BTN_PRIMARY, 160, 44);
+    st.connect_btn = th_button(row, "Connect", TH_BTN_PRIMARY, 118, 36);
     st.connect_btn_lbl = lv_obj_get_child(st.connect_btn, 0);
     lv_obj_add_event_cb(st.connect_btn, connect_clicked, LV_EVENT_CLICKED, NULL);
 
     st.role_note_lbl = th_label(card, backend_stub_role_explainer(0),
-                                &lv_font_montserrat_14, TH_HEX_FAINT);
+                                th_font(13, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(st.role_note_lbl, lv_pct(100));
     lv_obj_set_height(st.role_note_lbl, 40);
     lv_label_set_long_mode(st.role_note_lbl, LV_LABEL_LONG_WRAP);
 
-    /* Demo entry to the incoming-pairing dialog (mock affordance). */
-    lv_obj_t *demo_row = th_flat(card);
-    lv_obj_set_width(demo_row, lv_pct(100));
-    lv_obj_set_height(demo_row, 38);
-    lv_obj_t *demo = th_button(demo_row, "Simulate incoming pairing request",
-                               TH_BTN_SECONDARY, 300, 38);
-    lv_obj_add_event_cb(demo, demo_pairing_clicked, LV_EVENT_CLICKED, NULL);
-    th_spacer(demo_row);
+    lv_obj_t *head_box = lv_obj_create(page);
+    th_apply_flat(head_box);
+    lv_obj_set_width(head_box, lv_pct(100));
+    lv_obj_set_height(head_box, 34);
+    lv_obj_set_flex_flow(head_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(head_box, 2, 0);
+    lv_obj_clear_flag(head_box, LV_OBJ_FLAG_SCROLLABLE);
+    th_label(head_box, "Devices", th_font(20, TH_FONT_REGULAR), TH_HEX_TEXT);
+    lv_obj_t *uline = lv_obj_create(head_box);
+    th_apply_flat(uline);
+    lv_obj_set_style_bg_color(uline, th_color(TH_HEX_GREEN), 0);
+    lv_obj_set_style_bg_opa(uline, LV_OPA_COVER, 0);
+    lv_obj_set_size(uline, 92, 2);
+    lv_obj_clear_flag(uline, LV_OBJ_FLAG_SCROLLABLE);
 
     /* ---- This computer ---------------------------------------------- */
     lv_obj_t *self_row = th_flat(page);
@@ -271,30 +315,15 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_set_style_pad_column(self_row, 8, 0);
     lv_obj_set_style_align(self_row, LV_ALIGN_CENTER, 0);
 
-    st.self_dot = ui_widgets_dot(self_row, TH_HEX_GREEN, 12);
-    lv_obj_t *one = th_label(self_row, "1.", &lv_font_montserrat_18, TH_HEX_MUTED);
-    lv_obj_set_width(one, 30);
+    st.self_dot = ui_widgets_dot_state(self_row, 1, 10);
+    lv_obj_t *one = th_label(self_row, "0.", th_font(18, TH_FONT_BOLD), TH_HEX_MUTED);
+    lv_obj_set_width(one, 28);
     char selfbuf[160];
     snprintf(selfbuf, sizeof(selfbuf), "This computer | %s | %s",
              backend_stub_self_name(), backend_stub_self_address());
-    st.self_lbl = th_label(self_row, selfbuf, &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    st.self_lbl = th_label(self_row, selfbuf, th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
 
-    /* ---- Connected Computers ---------------------------------------- */
-    lv_obj_t *head_box = lv_obj_create(page);
-    th_apply_flat(head_box);
-    lv_obj_set_width(head_box, lv_pct(100));
-    lv_obj_set_height(head_box, 42);
-    lv_obj_set_flex_flow(head_box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(head_box, 6, 0);
-    lv_obj_clear_flag(head_box, LV_OBJ_FLAG_SCROLLABLE);
-    th_label(head_box, "Connected Computers", &lv_font_montserrat_20, TH_HEX_TEXT);
-    lv_obj_t *uline = lv_obj_create(head_box);
-    th_apply_flat(uline);
-    lv_obj_set_style_bg_color(uline, th_color(TH_HEX_GREEN), 0);
-    lv_obj_set_style_bg_opa(uline, LV_OPA_COVER, 0);
-    lv_obj_set_size(uline, 190, 2);
-    lv_obj_clear_flag(uline, LV_OBJ_FLAG_SCROLLABLE);
-
+    /* ---- Devices ---------------------------------------------------- */
     st.list_box = lv_obj_create(page);
     th_apply_flat(st.list_box);
     lv_obj_set_flex_flow(st.list_box, LV_FLEX_FLOW_COLUMN);
@@ -316,12 +345,12 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     }
     if(cn == 0) {
         /* Keep the list from collapsing while empty, as in the real app. */
-        th_label(st.list_box, "No computers connected yet", &lv_font_montserrat_14, TH_HEX_FAINT);
+        th_label(st.list_box, "No computers connected yet", th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     }
 
     /* Session line + this computer's (mock) pairing code */
     st.session_lbl = th_label(page, "Not connected | selected: Studio-PC",
-                              &lv_font_montserrat_16, TH_HEX_TEXT_2);
+                              th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_width(st.session_lbl, lv_pct(100));
     lv_label_set_long_mode(st.session_lbl, LV_LABEL_LONG_WRAP);
 

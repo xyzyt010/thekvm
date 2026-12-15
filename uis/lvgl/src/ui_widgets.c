@@ -20,6 +20,44 @@ static void rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
     lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+/* Status dot, no green: bullseye = grey outline ring + inner white
+ * dot with a clear gap (active); hollow ring alone (idle). The ring
+ * is the dot object itself; child 0 is the inner dot. */
+void ui_widgets_dot_set(lv_obj_t *o, int active)
+{
+    if(!o) return;
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(o, th_color(TH_HEX_DOT_IDLE), 0);
+    lv_obj_set_style_border_width(o, 2, 0);
+    lv_obj_t *inner = lv_obj_get_child(o, 0);
+    if(inner) {
+        if(active) lv_obj_clear_flag(inner, LV_OBJ_FLAG_HIDDEN);
+        else       lv_obj_add_flag(inner, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+lv_obj_t *ui_widgets_dot_state(lv_obj_t *parent, int active, int32_t size)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    th_apply_flat(o);
+    lv_obj_set_style_radius(o, size / 2, 0);
+    lv_obj_set_size(o, size, size);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    /* Inner bullseye dot: centred, ~42% of the ring, white. */
+    lv_obj_t *inner = lv_obj_create(o);
+    th_apply_flat(inner);
+    int32_t isz = size * 42 / 100;
+    if(isz < 2) isz = 2;
+    lv_obj_set_style_bg_color(inner, th_color(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(inner, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(inner, isz / 2, 0);
+    lv_obj_set_size(inner, isz, isz);
+    lv_obj_align(inner, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_clear_flag(inner, LV_OBJ_FLAG_SCROLLABLE);
+    ui_widgets_dot_set(o, active);
+    return o;
+}
+
 lv_obj_t *ui_widgets_dot(lv_obj_t *parent, uint32_t color_hex, int32_t size)
 {
     lv_obj_t *o = lv_obj_create(parent);
@@ -55,12 +93,11 @@ lv_obj_t *ui_widgets_toggle_row(lv_obj_t *parent, const char *label, int checked
     th_apply_flat(row);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_width(row, lv_pct(100));
-    lv_obj_set_height(row, 44);
-    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_height(row, 36);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_align(row, LV_ALIGN_CENTER, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    lv_obj_t *lbl = th_label(row, label, &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    lv_obj_t *lbl = th_label(row, label, th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_flex_grow(lbl, 1);
 
     lv_obj_t *sw = lv_switch_create(row);
@@ -82,27 +119,34 @@ lv_obj_t *ui_widgets_toggle_row(lv_obj_t *parent, const char *label, int checked
 lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,
                                   const ui_monitor_opts_t *opts)
 {
-    /* Tile is 190x134: bezel+screen on top, neck+base below (like the
-     * Slint MonitorCard: bezel, screen, neck, base). */
+    /* Slint MonitorCard anatomy (160x118): body 160x98 radius 9 bg
+     * #17171a for local and peer alike; screen 146x80 at (7,7) radius 4
+     * (local gradient approximated by its deep-green stop #0e2a1c,
+     * peer #141414); 3px edge bars with chevrons; 11/800 title +
+     * 15/700 name left-aligned on the screen; bottom-centre LED;
+     * neck 16x9 at (72,100), base 48x4 at (56,109). Dimmed = whole
+     * card at 55% opacity. */
     lv_obj_t *tile = lv_obj_create(parent);
     th_apply_flat(tile);
-    lv_obj_set_size(tile, 190, 134);
+    lv_obj_set_size(tile, 160, 118);
     lv_obj_clear_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+    if(opts->dimmed) lv_obj_set_style_opa(tile, 140, 0);
 
-    uint32_t bezel = opts->is_self ? TH_HEX_NAVY : 0x17171A;
-    uint32_t screen = opts->dimmed ? 0x0A0A0A : (opts->is_self ? 0x0E2A1C : 0x101318);
-    uint32_t stand  = opts->dimmed ? 0x1C1C1F : 0x26262A;
+    uint32_t screen = opts->dimmed ? 0x0A0A0A : (opts->is_self ? 0x0E2A1C : 0x141414);
+    uint32_t stand  = 0x26262A;
+    uint32_t title_col = opts->dimmed ? TH_HEX_FAINT
+                                      : (opts->is_self ? 0x6EE7B7 : 0x78716C);
 
-    /* Bezel */
+    /* Bezel/body */
     lv_obj_t *bz = lv_obj_create(tile);
     th_apply_flat(bz);
-    lv_obj_set_style_bg_color(bz, th_color(bezel), 0);
+    lv_obj_set_style_bg_color(bz, th_color(0x17171A), 0);
     lv_obj_set_style_bg_opa(bz, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(bz, th_color(TH_HEX_BORDER_STRONG), 0);
-    lv_obj_set_style_border_width(bz, 1, 0);
+    lv_obj_set_style_border_width(bz, 2, 0);
     lv_obj_set_style_radius(bz, 9, 0);
-    lv_obj_set_size(bz, 172, 100);
-    lv_obj_set_pos(bz, 9, 2);
+    lv_obj_set_size(bz, 160, 98);
+    lv_obj_set_pos(bz, 0, 0);
     lv_obj_clear_flag(bz, LV_OBJ_FLAG_SCROLLABLE);
 
     /* Screen (inside bezel) */
@@ -111,40 +155,43 @@ lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,
     lv_obj_set_style_bg_color(sc, th_color(screen), 0);
     lv_obj_set_style_bg_opa(sc, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(sc, 4, 0);
-    lv_obj_set_size(sc, 156, 82);
-    lv_obj_set_pos(sc, 8, 8);
+    lv_obj_set_size(sc, 146, 80);
+    lv_obj_set_pos(sc, 7, 7);
     lv_obj_clear_flag(sc, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Lit edge bars on the screen, Slint-style: green exits, teal entries. */
-    if(opts->exit_right)   rect(sc, 152, 15, 4, 52, TH_HEX_GREEN, 2);
-    if(opts->enter_left)   rect(sc, 0,   15, 4, 52, TH_HEX_TEAL, 2);
-    if(opts->exit_top)     rect(sc, 52,  0,  52, 4, TH_HEX_GREEN, 2);
-    if(opts->enter_bottom) rect(sc, 52,  78, 52, 4, TH_HEX_TEAL, 2);
-
-    /* Computer name centred on the screen (+ "this computer" caption). */
-    lv_obj_t *nm = th_label(sc, name, &lv_font_montserrat_16,
-                            opts->dimmed ? TH_HEX_FAINT : TH_HEX_TEXT);
-    lv_obj_set_width(nm, 150);
-    lv_obj_set_style_text_align(nm, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(nm, LV_ALIGN_CENTER, 0, opts->is_self ? -8 : 0);
-    if(opts->is_self) {
-        lv_obj_t *cap = th_label(sc, "THIS PC", &lv_font_montserrat_14, TH_HEX_BLUE);
-        lv_obj_align(cap, LV_ALIGN_CENTER, 0, 14);
+    /* Lit edge bars (3px): green exits, teal entries, with chevrons. */
+    if(opts->exit_right) {
+        rect(sc, 143, 14, 3, 52, TH_HEX_GREEN, 1);
+        lv_obj_t *ch = th_label(sc, ">", th_font(10, TH_FONT_BOLD), TH_HEX_GREEN);
+        lv_obj_set_pos(ch, 131, 34);
     }
+    if(opts->enter_left) {
+        rect(sc, 0, 14, 3, 52, TH_HEX_TEAL, 1);
+        lv_obj_t *ch = th_label(sc, ">", th_font(10, TH_FONT_BOLD), TH_HEX_TEAL);
+        lv_obj_set_pos(ch, 6, 34);
+    }
+    if(opts->exit_top)     rect(sc, 47, 0, 52, 3, TH_HEX_GREEN, 1);
+    if(opts->enter_bottom) rect(sc, 47, 77, 52, 3, TH_HEX_TEAL, 1);
 
-    /* Power LED, top-right of the bezel. */
-    lv_obj_t *led = ui_widgets_dot(bz, opts->led_green ? TH_HEX_GREEN : TH_HEX_DOT_IDLE, 8);
-    lv_obj_set_pos(led, 158, 6);
+    /* Title (11/800, letter-spaced) + name (15/700), left-aligned. */
+    lv_obj_t *tt = th_label(sc, opts->is_self ? "THIS PC" : "LINKED",
+                            th_font(11, TH_FONT_XBOLD), title_col);
+    lv_obj_set_style_text_letter_space(tt, 1, 0);
+    lv_obj_set_pos(tt, 8, 5);
+    lv_obj_t *nm = th_label(sc, name, th_font(15, TH_FONT_BOLD),
+                            opts->dimmed ? TH_HEX_FAINT : TH_HEX_TEXT);
+    lv_obj_set_width(nm, 128);
+    lv_label_set_long_mode(nm, LV_LABEL_LONG_CLIP);
+    lv_obj_set_pos(nm, 8, 19);
+
+    /* Power LED: bottom-centre of the bezel, bullseye when holding
+     * the cursor, hollow ring otherwise. */
+    lv_obj_t *led = ui_widgets_dot_state(bz, opts->led_green, 6);
+    lv_obj_set_pos(led, 77, 90);
 
     /* Neck + base. */
-    rect(tile, 87, 104, 16, 10, stand, 2);
-    rect(tile, 62, 116, 66, 5, stand, 2);
-
-    /* Brand-blue corner chip on this computer's bezel (canonical mark
-     * colours navy #1d2b3a + blue #4a6cff, also used in the tab bar). */
-    if(opts->is_self) {
-        rect(bz, 8, 6, 12, 8, TH_HEX_BLUE, 2);
-    }
+    rect(tile, 72, 100, 16, 9, stand, 1);
+    rect(tile, 56, 109, 48, 4, stand, 1);
     return tile;
 }
 
@@ -162,16 +209,17 @@ lv_obj_t *ui_widgets_peer_row(lv_obj_t *parent, int number, const char *name,
     lv_obj_set_style_align(row, LV_ALIGN_CENTER, 0);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-    ui_widgets_dot(row, driving ? TH_HEX_GREEN : TH_HEX_DOT_IDLE, 11);
+    ui_widgets_dot_state(row, driving, 10);
 
     char num[16];
     snprintf(num, sizeof(num), "%d.", number);
-    lv_obj_t *n = th_label(row, num, &lv_font_montserrat_18, TH_HEX_MUTED);
-    lv_obj_set_width(n, 30);
+    lv_obj_t *n = th_label(row, num, th_font(18, TH_FONT_BOLD), TH_HEX_MUTED);
+    lv_obj_set_width(n, 28);
 
-    th_label(row, name, &lv_font_montserrat_16, TH_HEX_TEXT);
-    lv_obj_t *ad = th_label(row, address, &lv_font_montserrat_16, TH_HEX_FAINT);
-    lv_obj_set_flex_grow(ad, 1);
-    lv_obj_set_style_text_align(ad, LV_TEXT_ALIGN_RIGHT, 0);
+    th_label(row, name, th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT);
+    /* Address left-packed right after the name (Slint parity), not
+     * pinned to the far edge. */
+    lv_obj_t *ad = th_label(row, address, th_font(16, TH_FONT_REGULAR), TH_HEX_FAINT);
+    lv_obj_set_style_pad_left(ad, 10, 0);
     return row;
 }

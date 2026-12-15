@@ -342,16 +342,14 @@ mod linux_uinput {
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let code = button_code(button);
-                    // De-duplicate against held state, exactly like keys
-                    // below: a press re-emitted while the button is
-                    // already down reads as a second click edge to X (a
-                    // lost release + re-press manufactures a phantom
-                    // double-click), and a release for a button that is
-                    // not down is likewise a no-op. StateSync reconciles
-                    // any real divergence on the next episode.
-                    if pressed == self.pressed_buttons.contains(&code) {
-                        return Ok(());
-                    }
+                    // Always emit the transition (mirrors the sender,
+                    // which forwards every press/release): de-duplicating
+                    // against held state here deterministically EATS the
+                    // second press of a double-click whenever a release
+                    // was lost upstream — the user sees one click.
+                    // StateSync/release_all heals any divergence at
+                    // episode boundaries, which is where a phantom edge
+                    // would otherwise come from.
                     Self::emit(&mut self.mouse, EV_KEY, code, i32::from(pressed))
                         .map_err(io_error)?;
                     if pressed {

@@ -43,12 +43,12 @@ static const char *guide_bodies[GUIDE_PAGES] = {
     "On the Devices page, the lit green/teal bars on each screen show exactly which edges cross.",
     /* 4 spatial */
     "Turn on Multi-node grid (Devices page) and place every computer where it really is | left, right, above, below. The pointer crosses through whichever edge faces that neighbour, exactly like monitors on one desk. Ideal with four computers in a 2 x 2 grid; three in an L-shape works the same way.\n\n"
-    "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4... jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1).\n\n"
+    "Ctrl+Shift+0 returns control to this computer instantly. Ctrl+Shift+1, 2, 3... jump straight to the 1st, 2nd, 3rd connected computer (This computer is always 0).\n\n"
     "An Android phone can also drive a computer: connect it like any other device and use its trackpad.",
     /* 5 tips */
     "Clipboard | text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings.\n\n"
     "Lock & login screens | the \"Control login, lock and startup screens\" switch in Settings lets a linked computer reach this one even at the login screen. Off by default.\n\n"
-    "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > Advanced > Logs.\n\n"
+    "Stuck feeling? Ctrl+Shift+0 always brings control home. Logs for any problem are in Settings > Advanced > Logs.\n\n"
     "That is everything. Press Start | the screens are already connected the moment both apps are open.",
 };
 
@@ -56,8 +56,13 @@ static lv_obj_t *title_lbl;
 static lv_obj_t *body_lbl;
 static lv_obj_t *indicator_lbl;
 static lv_obj_t *radar_box;
+static lv_obj_t *radar_arm;
+static lv_obj_t *radar_b1;
+static lv_obj_t *radar_b2;
+static int radar_angle; /* tenths of a degree, 0..3599 */
 static lv_obj_t *next_btn;
 static lv_obj_t *next_btn_lbl;
+static lv_obj_t *guide_back_btn;
 static int page_index;
 
 static void ring(lv_obj_t *parent, int32_t size, uint32_t border_hex, int32_t border_opa)
@@ -86,6 +91,24 @@ static void crosshair(lv_obj_t *parent, int horizontal)
     lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+static int blip_flash(int bearing_tenths)
+{
+    int diff = (radar_angle - bearing_tenths) % 1800;
+    if(diff < 0) diff += 1800;
+    if(diff > 900) diff = 1800 - diff;
+    return diff < 140 ? 255 : 120;
+}
+
+static void radar_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    if(!radar_arm || page_index != 0) return; /* radar lives on page 0 only */
+    radar_angle = (radar_angle + 50) % 3600;
+    lv_obj_set_style_transform_rotation(radar_arm, radar_angle, 0);
+    if(radar_b1) lv_obj_set_style_bg_opa(radar_b1, (lv_opa_t)blip_flash(3410), 0);
+    if(radar_b2) lv_obj_set_style_bg_opa(radar_b2, (lv_opa_t)blip_flash(1600), 0);
+}
+
 static void build_radar(lv_obj_t *parent)
 {
     /* Plain (non-flex) canvas: rings/blips are absolutely aligned to the
@@ -104,10 +127,11 @@ static void build_radar(lv_obj_t *parent)
     ring(radar_box, 102, TH_HEX_GREEN, 120);
     ring(radar_box, 60, TH_HEX_GREEN, 160);
 
-    /* Static sweep arm (35 degrees off horizontal), drawn as a thin
+    /* Sweep arm (animated by radar_tick_cb below), drawn as a thin
      * rotated rectangle through the centre. Rotation unit in LVGL 9
      * style properties is 1/10 degree, pivot centred. */
     lv_obj_t *arm = lv_obj_create(radar_box);
+    radar_arm = arm;
     th_apply_flat(arm);
     lv_obj_set_style_bg_color(arm, th_color(TH_HEX_GREEN), 0);
     lv_obj_set_style_bg_opa(arm, LV_OPA_COVER, 0);
@@ -117,21 +141,25 @@ static void build_radar(lv_obj_t *parent)
     lv_obj_clear_flag(arm, LV_OBJ_FLAG_SCROLLABLE);
 
     /* Center dot + labels */
-    lv_obj_t *dot = ui_widgets_dot(radar_box, TH_HEX_GREEN, 12);
+    lv_obj_t *dot = ui_widgets_dot_state(radar_box, 1, 12);
     lv_obj_align(dot, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_t *self = th_label(radar_box, backend_stub_self_name(), &lv_font_montserrat_14, TH_HEX_TEXT_2);
+    lv_obj_t *self = th_label(radar_box, backend_stub_self_name(), th_font(14, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_align(self, LV_ALIGN_CENTER, 0, 22);
 
     /* Blips for the mock nearby computers */
     lv_obj_t *b1 = ui_widgets_dot(radar_box, TH_HEX_GREEN, 10);
+    radar_b1 = b1;
     lv_obj_align(b1, LV_ALIGN_CENTER, 104, -36);
-    lv_obj_t *l1 = th_label(radar_box, "Studio-PC", &lv_font_montserrat_14, TH_HEX_GREEN);
+    lv_obj_t *l1 = th_label(radar_box, "Studio-PC", th_font(14, TH_FONT_REGULAR), TH_HEX_GREEN);
     lv_obj_align(l1, LV_ALIGN_CENTER, 104, -56);
 
     lv_obj_t *b2 = ui_widgets_dot(radar_box, TH_HEX_BLUE, 10);
+    radar_b2 = b2;
     lv_obj_align(b2, LV_ALIGN_CENTER, -86, 32);
-    lv_obj_t *l2 = th_label(radar_box, "Living-room-PC", &lv_font_montserrat_14, TH_HEX_BLUE);
+    lv_obj_t *l2 = th_label(radar_box, "Living-room-PC", th_font(14, TH_FONT_REGULAR), TH_HEX_BLUE);
     lv_obj_align(l2, LV_ALIGN_CENTER, -86, 52);
+
+    lv_timer_create(radar_tick_cb, 40, NULL);
 }
 
 static void show_guide_page(int idx)
@@ -145,6 +173,11 @@ static void show_guide_page(int idx)
     snprintf(ind, sizeof(ind), "%d / %d", idx + 1, GUIDE_PAGES);
     lv_label_set_text(indicator_lbl, ind);
     lv_label_set_text(next_btn_lbl, idx == GUIDE_PAGES - 1 ? "Start using TheKVM" : "Next");
+    lv_obj_set_width(next_btn, idx == GUIDE_PAGES - 1 ? 150 : 84);
+    if(guide_back_btn) {
+        if(idx == 0) lv_obj_add_state(guide_back_btn, LV_STATE_DISABLED);
+        else         lv_obj_clear_state(guide_back_btn, LV_STATE_DISABLED);
+    }
     if(idx == 0) lv_obj_clear_flag(radar_box, LV_OBJ_FLAG_HIDDEN);
     else         lv_obj_add_flag(radar_box, LV_OBJ_FLAG_HIDDEN);
 }
@@ -159,19 +192,27 @@ static void back_clicked(lv_event_t *e)
 static void skip_clicked(lv_event_t *e)
 {
     (void)e;
-    ui_app_show_page(UI_PAGE_CONNECT);
-    ui_app_set_status("Guide skipped (mock) | back on Connect");
+    ui_app_guide_back();
+    ui_app_set_status("Guide skipped (mock)");
 }
 
 static void next_clicked(lv_event_t *e)
 {
     (void)e;
     if(page_index >= GUIDE_PAGES - 1) {
-        ui_app_show_page(UI_PAGE_CONNECT);
-        ui_app_set_status("Guide finished (mock) | back on Connect");
+        ui_app_guide_back();
+        ui_app_set_status("Guide finished (mock)");
     } else {
         show_guide_page(page_index + 1);
     }
+}
+
+/* Header chevron: leave the guide entirely (footer Back above only
+ * steps one page back). */
+static void guide_back_clicked(lv_event_t *e)
+{
+    (void)e;
+    ui_app_guide_back();
 }
 
 lv_obj_t *ui_guide_create(lv_obj_t *parent)
@@ -181,23 +222,39 @@ lv_obj_t *ui_guide_create(lv_obj_t *parent)
     lv_obj_set_style_border_width(page, 0, 0);
     lv_obj_set_size(page, lv_pct(100), lv_pct(100));
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_all(page, 16, 0);
     lv_obj_set_style_pad_row(page, 10, 0);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
 
     lv_obj_t *head = th_flat(page);
     lv_obj_set_width(head, lv_pct(100));
+    lv_obj_set_height(head, 40);
     lv_obj_set_style_pad_column(head, 12, 0);
-    th_label(head, "Guide", &lv_font_montserrat_24, TH_HEX_TEXT);
+    lv_obj_set_flex_align(head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    /* Back chevron (Slint guide header parity): exits to wherever the
+     * guide was opened from (main or Settings). */
+    lv_obj_t *head_back = lv_button_create(head);
+    lv_obj_set_size(head_back, 36, 36);
+    lv_obj_set_style_bg_opa(head_back, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_color(head_back, th_color(TH_HEX_HOVER), LV_STATE_HOVERED);
+    lv_obj_set_style_border_width(head_back, 0, 0);
+    lv_obj_set_style_radius(head_back, 8, 0);
+    lv_obj_set_style_shadow_width(head_back, 0, 0);
+    lv_obj_set_style_pad_all(head_back, 0, 0);
+    lv_obj_clear_flag(head_back, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *head_back_lbl = th_label(head_back, "<", th_font(22, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
+    lv_obj_align(head_back_lbl, LV_ALIGN_CENTER, 0, -1);
+    lv_obj_add_event_cb(head_back, guide_back_clicked, LV_EVENT_CLICKED, NULL);
+    th_label(head, "Guide", th_font(25, TH_FONT_XBOLD), TH_HEX_TEXT);
     th_spacer(head);
-    indicator_lbl = th_label(head, "1 / 6", &lv_font_montserrat_16, TH_HEX_MUTED);
+    indicator_lbl = th_label(head, "1 / 6", th_font(15, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
 
     build_radar(page);
 
-    title_lbl = th_label(page, guide_titles[0], &lv_font_montserrat_24, TH_HEX_TEXT);
+    title_lbl = th_label(page, guide_titles[0], th_font(27, TH_FONT_XBOLD), TH_HEX_TEXT);
     lv_obj_set_width(title_lbl, lv_pct(100));
 
-    body_lbl = th_label(page, guide_bodies[0], &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    body_lbl = th_label(page, guide_bodies[0], th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_width(body_lbl, lv_pct(100));
     lv_label_set_long_mode(body_lbl, LV_LABEL_LONG_WRAP);
 
@@ -212,12 +269,13 @@ lv_obj_t *ui_guide_create(lv_obj_t *parent)
     lv_obj_t *nav = th_flat(page);
     lv_obj_set_width(nav, lv_pct(100));
     lv_obj_set_style_pad_column(nav, 12, 0);
-    lv_obj_t *back = th_button(nav, "Back", TH_BTN_SECONDARY, 104, 44);
+    lv_obj_t *back = th_button(nav, "Back", TH_BTN_SECONDARY, 84, 36);
     lv_obj_add_event_cb(back, back_clicked, LV_EVENT_CLICKED, NULL);
+    guide_back_btn = back;
     th_spacer(nav);
-    lv_obj_t *skip = th_button(nav, "Skip tour", TH_BTN_SECONDARY, 120, 44);
+    lv_obj_t *skip = th_button(nav, "Skip tour", TH_BTN_SECONDARY, 92, 36);
     lv_obj_add_event_cb(skip, skip_clicked, LV_EVENT_CLICKED, NULL);
-    next_btn = th_button(nav, "Next", TH_BTN_PRIMARY, 150, 44);
+    next_btn = th_button(nav, "Next", TH_BTN_PRIMARY, 84, 36);
     next_btn_lbl = lv_obj_get_child(next_btn, 0);
     lv_obj_add_event_cb(next_btn, next_clicked, LV_EVENT_CLICKED, NULL);
 

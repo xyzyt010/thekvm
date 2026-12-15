@@ -37,7 +37,9 @@
 
 #define LV_USE_LOG 0
 
-/* Built-in Montserrat fonts (no asset downloads). All sizes >= 14. */
+/* Built-in Montserrat (fallback only; primary text is TinyTTF Segoe UI
+ * via th_font() so sizes/weights match production Slint exactly). */
+#define LV_FONT_MONTSERRAT_12 1
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_16 1
 #define LV_FONT_MONTSERRAT_18 1
@@ -46,6 +48,14 @@
 #define LV_FONT_MONTSERRAT_28 1
 #define LV_FONT_MONTSERRAT_32 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_14
+
+/* TinyTTF: vector TTF at exact px sizes/weights (system Segoe UI on
+ * Windows). File support loads the OS font files at startup. */
+#define LV_USE_TINY_TTF 1
+#if LV_USE_TINY_TTF
+    #define LV_TINY_TTF_FILE_SUPPORT 1
+    #define LV_TINY_TTF_CACHE_GLYPH_CNT 512
+#endif
 
 /* No LVGL-provided OS display drivers: ours live in src/driver_*.c. */
 #define LV_USE_SDL         0

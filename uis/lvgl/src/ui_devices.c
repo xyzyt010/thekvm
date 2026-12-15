@@ -89,8 +89,8 @@ static void slot_events(lv_event_t *e)
         slot_swap(idx, idx ^ 1);
     } else if(code == LV_EVENT_CLICKED) {
         if(drag_moved) { drag_moved = 0; return; } /* the drag already moved it */
-        lv_obj_t *bezel = lv_obj_get_child(tile, 0);
-        if(bezel) lv_obj_set_style_border_color(bezel, th_color(TH_HEX_GREEN), 0);
+        /* No sticky highlight: Slint borders accent only on hover/drag/
+         * cursor-active, never as a persistent selection paint. */
         char buf[128];
         snprintf(buf, sizeof(buf), "Selected %s | drag sideways to move it, double-click to swap",
                  slots[idx].name[0] ? slots[idx].name : "(empty)");
@@ -131,7 +131,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_style_border_width(page, 0, 0);
     lv_obj_set_size(page, lv_pct(100), lv_pct(100));
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_all(page, 12, 0);
     lv_obj_set_style_pad_row(page, 14, 0);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
 
@@ -140,13 +140,13 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_width(head, lv_pct(100));
     lv_obj_set_height(head, 28);
     lv_obj_set_style_pad_column(head, 12, 0);
-    th_label(head, "Screen arrangement", &lv_font_montserrat_20, TH_HEX_TEXT);
+    th_label(head, "Screen arrangement", th_font(17, TH_FONT_BOLD), TH_HEX_TEXT);
     th_spacer(head);
 
     lv_obj_t *sub = th_label(page,
         "Lit edges show where the pointer crosses: green bars are this computer's exits, "
         "teal bars are entries on the linked computer. (Mock layout | drag a screen sideways to move it, double-click to swap.)",
-        &lv_font_montserrat_14, TH_HEX_FAINT);
+        th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_width(sub, lv_pct(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
@@ -156,7 +156,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     th_apply_card(grid);
     lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_width(grid, lv_pct(100));
-    lv_obj_set_height(grid, 310);
+    lv_obj_set_height(grid, 292);
     lv_obj_set_style_pad_all(grid, 18, 0);
     lv_obj_set_style_pad_row(grid, 14, 0);
     lv_obj_set_style_align(grid, LV_ALIGN_CENTER, 0);
@@ -175,8 +175,8 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_style_border_color(empty, th_color(TH_HEX_BORDER_STRONG), 0);
     lv_obj_set_style_border_width(empty, 1, 0);
     lv_obj_set_style_radius(empty, 9, 0);
-    lv_obj_set_size(empty, 190, 126);
-    lv_obj_t *el = th_label(empty, "empty", &lv_font_montserrat_14, TH_HEX_FAINT);
+    lv_obj_set_size(empty, 160, 118);
+    lv_obj_t *el = th_label(empty, "empty", th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_align(el, LV_ALIGN_CENTER, 0, 0);
     tile_register(1, empty, "");
 
@@ -196,14 +196,14 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_set_width(chead, lv_pct(100));
     lv_obj_set_height(chead, 28);
     lv_obj_set_style_pad_column(chead, 12, 0);
-    th_label(chead, "Crossing edges", &lv_font_montserrat_20, TH_HEX_TEXT);
+    th_label(chead, "Crossing edges", th_font(17, TH_FONT_BOLD), TH_HEX_TEXT);
     th_spacer(chead);
 
     /* Both-edges (wraparound) is the only switching discipline; the
      * Guide page explains how switching works. */
     lv_obj_t *enote = th_label(page,
         "Both horizontal edges cross | push past either edge and control wraps to the other screen. Push back the same way to return.",
-        &lv_font_montserrat_14, TH_HEX_FAINT);
+        th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_width(enote, lv_pct(100));
     lv_label_set_long_mode(enote, LV_LABEL_LONG_WRAP);
 
@@ -219,21 +219,21 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     lv_obj_t *mnote = th_label(mcard,
         "Wrap on: push off a bare outer edge and the pointer re-enters the opposite edge of that "
         "row/column. Wrap off: outer edges clamp, like a real desk edge. (Mock toggles)",
-        &lv_font_montserrat_14, TH_HEX_FAINT);
+        th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(mnote, lv_pct(100));
     lv_label_set_long_mode(mnote, LV_LABEL_LONG_WRAP);
 
-    /* ---- Allowed connections (read-only mirror of the book) ---------- */
+    /* ---- Allowed devices (read-only mirror of the book) -------------- */
     lv_obj_t *ahead = th_flat(page);
     lv_obj_set_width(ahead, lv_pct(100));
     lv_obj_set_height(ahead, 26);
-    th_label(ahead, "Allowed connections", &lv_font_montserrat_18, TH_HEX_TEXT_2);
+    th_label(ahead, "Allowed devices", th_font(18, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(ahead);
 
     int n = 0;
     const backend_peer_t *nearby = backend_stub_nearby(&n);
     for(int i = 0; i < n; i++) {
-        ui_widgets_peer_row(page, i + 2, nearby[i].name, nearby[i].address,
+        ui_widgets_peer_row(page, i + 1, nearby[i].name, nearby[i].address,
                             nearby[i].connected && nearby[i].driving);
     }
 

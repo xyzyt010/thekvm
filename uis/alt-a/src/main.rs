@@ -112,6 +112,14 @@ fn apply_models(ui: &AppWindow, state: &State) {
     ui.set_trusted_peers(ModelRc::new(VecModel::from(state.trusted.clone())));
     ui.set_grid_peers(ModelRc::new(VecModel::from(state.grid.clone())));
     ui.set_connected_peers(ModelRc::new(VecModel::from(connected_rows(state))));
+    // Android controllers: unnumbered dash rows ("name | address").
+    let androids: Vec<SharedString> = state
+        .trusted
+        .iter()
+        .filter(|peer| peer.is_android && peer.connected)
+        .map(|peer| s(format!("{} | {}", peer.name, peer.address)))
+        .collect();
+    ui.set_connected_androids(ModelRc::new(VecModel::from(androids)));
     let advanced = state
         .trusted
         .iter()
@@ -128,8 +136,8 @@ fn apply_models(ui: &AppWindow, state: &State) {
     ui.set_trusted_advanced_text(s(advanced));
 }
 
-/// Connected-computers rows derived from the trusted book: desktops with a
-/// live link, numbered in book order (This computer is always 1).
+/// Connected-device rows derived from the trusted book: desktops with a
+/// live link, numbered in book order (This computer is 0, peers 1, 2 …).
 fn connected_rows(state: &State) -> Vec<ConnectedPeer> {
     let mut rows = Vec::new();
     for (index, peer) in state.trusted.iter().enumerate() {
@@ -137,7 +145,7 @@ fn connected_rows(state: &State) -> Vec<ConnectedPeer> {
             rows.push(ConnectedPeer {
                 name: peer.name.clone(),
                 address: peer.address.clone(),
-                number: (index + 2) as i32,
+                number: (index + 1) as i32,
                 fingerprint: peer.fingerprint.clone(),
                 driving: peer.active,
             });
@@ -476,10 +484,10 @@ fn main() {
             },
             TrustedPeer {
                 name: s("Pixel 8".to_string()),
-                address: s("Android controller".to_string()),
+                address: s("192.168.1.64:42112".to_string()),
                 fingerprint: s(PIXEL_FP.to_string()),
                 is_android: true,
-                connected: false,
+                connected: true,
                 active: false,
             },
         ],

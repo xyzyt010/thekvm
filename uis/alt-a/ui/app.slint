@@ -45,7 +45,7 @@ export global Theme {
     out property <color> amber: #d97706;
     out property <color> amber-bg: #fffbeb;
     out property <color> amber-border: #fcd34d;
-    out property <color> dot-active: #22c55e;
+    out property <color> dot-active: #4b5563;
     out property <color> dot-idle: #c4c9d1;
     out property <color> navy: #14263c;
 }
@@ -157,14 +157,26 @@ component ChevronGlyph inherits Rectangle {
     }
 }
 
-// Cursor-presence dot: green on the computer holding the pointer.
+// Cursor-presence dot: bullseye (grey ring + inner dot with a gap)
+// on the computer holding the pointer, hollow ring everywhere else.
 component StatusDot inherits Rectangle {
     in property <bool> active: false;
     in property <length> dot-size: 10px;
     width: dot-size;
     height: dot-size;
     border-radius: dot-size / 2;
-    background: active ? Theme.dot-active : Theme.dot-idle;
+    background: transparent;
+    border-color: Theme.dot-idle;
+    border-width: 1.5px;
+    Rectangle {
+        width: parent.width * 0.42;
+        height: parent.width * 0.42;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: Theme.dot-active;
+        visible: root.active;
+    }
 }
 
 // Small index chip ("1", "2", …) used by every numbered list.
@@ -1381,7 +1393,9 @@ export component AppWindow inherits Window {
                                 width: 8px;
                                 height: 8px;
                                 border-radius: 4px;
-                                background: connected ? Theme.dot-active : Theme.dot-idle;
+                                background: connected ? Theme.dot-active : transparent;
+                                border-color: Theme.dot-idle;
+                                border-width: connected ? 0px : 1.5px;
                             }
                         }
                         Text {
@@ -1497,7 +1511,9 @@ export component AppWindow inherits Window {
                                                 width: 10px;
                                                 height: 10px;
                                                 border-radius: 5px;
-                                                background: scanning || nearby-devices.length > 0 ? Theme.dot-active : Theme.dot-idle;
+                                                background: scanning || nearby-devices.length > 0 ? Theme.dot-active : transparent;
+                                                border-color: Theme.dot-idle;
+                                                border-width: scanning || nearby-devices.length > 0 ? 0px : 1.5px;
                                             }
                                         }
                                         Text {
@@ -1673,13 +1689,13 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Computers";
+                                    text: "Devices";
                                     color: Theme.text;
                                     font-size: 19px;
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: "This computer is always 1. Connected computers join as 2, 3, … | Ctrl+Shift+<number> jumps between them.";
+                                    text: "This computer is 0. Connected devices join as 1, 2, 3, … | Ctrl+Shift+<number> jumps between them (0 = this computer).";
                                     color: Theme.muted;
                                     font-size: 13px;
                                     wrap: word-wrap;
@@ -1694,7 +1710,7 @@ export component AppWindow inherits Window {
                                         spacing: 0px;
                                         padding-top: 4px;
                                         padding-bottom: 4px;
-                                        // This computer (number 1).
+                                        // This computer (number 0).
                                         Rectangle {
                                             height: 54px;
                                             HorizontalLayout {
@@ -1704,7 +1720,7 @@ export component AppWindow inherits Window {
                                                 Rectangle {
                                                     width: 26px;
                                                     height: parent.height;
-                                                    NumberChip { y: (parent.height - 26px) / 2; label: "1"; accent: true; }
+                                                    NumberChip { y: (parent.height - 26px) / 2; label: "0"; accent: true; }
                                                 }
                                                 Rectangle {
                                                     width: 10px;
@@ -1801,53 +1817,36 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Android controllers (only while connected, as in kvm-ui).
+                            // Android controllers: separate dash rows (unnumbered, no dots).
                             if connected-androids.length > 0 : VerticalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "Android controllers";
-                                    color: Theme.text;
-                                    font-size: 17px;
-                                    font-weight: 600;
-                                }
-                                for name in connected-androids : Rectangle {
-                                    height: 40px;
-                                    border-radius: 12px;
-                                    background: Theme.surface;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    HorizontalLayout {
-                                        padding-left: 16px;
-                                        padding-right: 16px;
-                                        spacing: 12px;
-                                        Rectangle {
-                                            width: 10px;
-                                            height: parent.height;
-                                            Rectangle {
-                                                y: (parent.height - 10px) / 2;
-                                                width: 10px;
-                                                height: 10px;
-                                                border-radius: 5px;
-                                                background: #94a3b8;
-                                            }
-                                        }
-                                        Text {
-                                            height: parent.height;
-                                            text: name;
-                                            color: Theme.text;
-                                            font-size: 15px;
-                                            font-weight: 500;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            height: parent.height;
-                                            text: "Android controller";
-                                            color: Theme.muted;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
+                                spacing: 4px;
+                                padding-top: 6px;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                for row in connected-androids : HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: "-";
+                                        color: Theme.faint;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: row;
+                                        color: Theme.text-2;
+                                        font-size: 15px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: "Android controller";
+                                        color: Theme.muted;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -2072,7 +2071,7 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 1px; background: Theme.border; }
                                     SettingRow {
-                                        label: "Allowed connections";
+                                        label: "Allowed devices";
                                         description: "Saved computers, rename / remove, and add-by-scan live in Settings > Devices.";
                                         ActionButton {
                                             text: "Manage";
@@ -2457,7 +2456,7 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     Text {
                                         height: 36px;
-                                        text: "Allowed connections";
+                                        text: "Allowed devices";
                                         color: Theme.text;
                                         font-size: 19px;
                                         font-weight: 600;
@@ -3190,7 +3189,7 @@ export component AppWindow inherits Window {
                                         description: "On: pushing off a bare outer edge re-enters the opposite edge of that row or column. Off: outer edges clamp, like a real desk.";
                                         ToggleSwitch { checked: true; enabled: false; }
                                     }
-                                    Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4… jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Ctrl+Shift+0 returns control to this computer instantly. Ctrl+Shift+1, 2, 3… jump straight to the 1st, 2nd, 3rd connected computer (This computer is always 0)."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
                                 }
 
@@ -3201,7 +3200,7 @@ export component AppWindow inherits Window {
                                     Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 28px; font-weight: 700; wrap: word-wrap; }
                                     Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General > Clipboard."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     Text { text: "Lock & login screens: the “Control login, lock and startup screens” switch (Settings > General) lets a linked computer reach this one even at the login screen | off by default."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
-                                    Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Stuck feeling? Ctrl+Shift+0 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                     Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
                                     Text { text: "That is everything. Press Start | the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
                                 }

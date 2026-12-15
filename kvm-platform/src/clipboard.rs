@@ -94,15 +94,19 @@ impl SystemClipboard {
             }
             return Ok(None);
         }
+        // Baseline is consumed by the first POLL, not the first sighting:
+        // prime polls run at spawn when the clipboard is often empty
+        // (Linux get_text errors with no owner), and eating the first
+        // real user copy as "baseline" dropped it forever (its content
+        // then matched itself on every later poll). CB-01 intent kept:
+        // whatever was there AT the prime poll never syncs.
+        let first_poll = !self.observed_any;
+        self.observed_any = true;
         let text = match self.clipboard.get_text() {
             Ok(text) => text,
             Err(_) => return Ok(None),
         };
-        // Unseen-before baseline: record it, emit nothing (CB-01). Only the
-        // very first sighting baselines; a later copy of a different flavor
-        // must still emit (CB-02), so the flag is shared, not per-flavor.
-        if !self.observed_any {
-            self.observed_any = true;
+        if first_poll {
             self.last_text = Some(text);
             self.last_image_hash = None;
             return Ok(None);
@@ -141,15 +145,16 @@ impl SystemClipboard {
             }
             return Ok(None);
         }
+        let first_poll = !self.observed_any;
+        self.observed_any = true;
         let image = match self.clipboard.get_image() {
             Ok(image) => image,
             Err(_) => return Ok(None),
         };
         let rgba = image.bytes.to_vec();
         let fingerprint = Self::image_fingerprint(image.width, image.height, &rgba);
-        if !self.observed_any {
-            // First sighting of any flavor: baseline only (CB-01).
-            self.observed_any = true;
+        if first_poll {
+            // First poll of any flavor: baseline only (CB-01).
             self.last_image_hash = Some(fingerprint);
             return Ok(None);
         }
@@ -361,13 +366,14 @@ impl SystemClipboard {
             }
             return Ok(None);
         }
+        let first_poll = !self.observed_any;
+        self.observed_any = true;
         let paths = match read_file_list_os() {
             Some(paths) if !paths.is_empty() => paths,
             _ => return Ok(None),
         };
         let fingerprint = files_fingerprint(&paths);
-        if !self.observed_any {
-            self.observed_any = true;
+        if first_poll {
             self.last_files_fingerprint = Some(fingerprint);
             return Ok(None);
         }
@@ -721,6 +727,31 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// MIT-SCREEN-SAVER state query for the lock-screen detector: the
+/// system service has no session D-Bus (light-locker queries fail as
+/// the `thekvm` user and logind LockedHint is never set by
+/// light-locker), but the X server itself reports saver state to any
+/// client it accepts — the session UI grants the service user with
+/// `xhost +SI:localuser:thekvm` at startup. `None` = no display /
+/// extension / permission; `Some(true)` = saver ON (blanked/locked
+/// console). Callers treat None as "unknown", never as locked.
+#[cfg(target_os = "linux")]
+pub fn x11_screensaver_active() -> Option<bool> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::screensaver::ConnectionExt as _;
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
+    let (connection, screen) = x11rb::connect(Some(&display)).ok()?;
+    let root = connection.setup().roots.get(screen)?.root;
+    let reply = connection.screensaver_query_info(root).ok()?.reply().ok()?;
+    // MIT-SCREEN-SAVER state: 0 Off, 1 On, 2 Disabled.
+    Some(reply.state == 1)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn x11_screensaver_active() -> Option<bool> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     use x11rb::connection::Connection;
@@ -789,10 +820,16 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
         let mut converted = false;
         while std::time::Instant::now() < deadline {
             match connection.poll_for_event() {
+                // A refused conversion notifies with property == None(0)
+                // (X11 spec): matching only property == our atom meant
+                // gnome-only owners (Thunar) burned the full 400 ms
+                // deadline before the GNOME target was even tried, and
+                // the copy timed out in the agent loop. Any notify for
+                // our window+selection settles this target now.
                 Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
-                    if event.requestor == window && event.property == property =>
+                    if event.requestor == window && event.selection == clipboard =>
                 {
-                    converted = event.selection == clipboard;
+                    converted = event.property == property;
                     break;
                 }
                 Ok(Some(_)) => {}

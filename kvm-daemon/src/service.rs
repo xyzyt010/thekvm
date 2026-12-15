@@ -1976,6 +1976,17 @@ pub(crate) fn screen_locked() -> bool {
             return true;
         }
     }
+    // Last signal: the X server's own MIT-SCREEN-SAVER state. This is
+    // the only one that works for light-locker from the service user
+    // (no session bus, no LockedHint): the session UI grants this user
+    // X access at startup (`xhost +SI:localuser:thekvm`), after which
+    // the query answers even with the UI closed and after sleep/resume
+    // (same X server). Saver ON (blanked) reads as locked here: at a
+    // blanked console nobody is present to approve a link, which is
+    // the safety property the pre-login gate actually needs.
+    if kvm_platform::clipboard::x11_screensaver_active() == Some(true) {
+        return true;
+    }
     false
 }
 
@@ -2025,10 +2036,19 @@ fn linux_desktop_locker_reports_locked() -> bool {
             continue;
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        if text
-            .lines()
-            .any(|line| line.to_ascii_lowercase().contains(locked_word))
-        {
+        // Exact-phrase match, never bare substrings: light-locker prints
+        // "The screensaver is inactive" while UNLOCKED, and a bare
+        // contains("active") reads that as locked forever (the unlock
+        // state contains the locked word). xscreensaver's "locked" gets
+        // the same negative guard against "unlocked".
+        if text.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            if *locked_word == "active" {
+                lower.contains("is active") && !lower.contains("is inactive")
+            } else {
+                lower.contains(locked_word) && !lower.contains("unlocked")
+            }
+        }) {
             return true;
         }
     }
@@ -7972,7 +7992,7 @@ async fn handle_topology_event(
     // Ctrl+Shift+number instant switching (user request): the chord is
     // consumed here, in the daemon's capture path, so it works while
     // this machine is driving another computer (the peer OS never sees
-    // it) and while it is local. Number 1 returns here; 2..N drives the
+    // it) and while it is local. Number 0 returns here; 1..N drives the
     // Nth *placed* trusted computer in Devices order. It is a
     // controller-side action: a machine that may not drive (ClientOnly)
     // opens nothing, exactly like an edge crossing; in bidirectional
@@ -7987,10 +8007,10 @@ async fn handle_topology_event(
             .then(|| hotkey_switch_number(&captured.event, &capture_control.snapshot().state));
         if let Some(Some(number)) = hotkey_hit {
             let local = router.local_screen();
-            let target = if number == 1 {
+            let target = if number == 0 {
                 local
             } else {
-                let mut seen = 1usize;
+                let mut seen = 0usize;
                 let mut found = None;
                 for peer in &peers.peers {
                     let placed = router
@@ -8019,7 +8039,7 @@ async fn handle_topology_event(
                 }
             };
             if target == local {
-                // 1 = This computer: park the drive and come home now.
+                // 0 = This computer: park the drive and come home now.
                 if let Some(session) = active.take() {
                     let from = session.target;
                     release_suppression(capture_control, Some(&mut *suppression_requested));
@@ -10790,6 +10810,13 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                 // changes or a short cadence (see the loop), never per tick.
                 let mut last_image_poll: Option<std::time::Instant> = None;
                 let mut last_text_poll = std::time::Instant::now();
+                // A suppressed URI-list text whose files leg has not yet
+                // confirmed: while pending, the files leg polls every
+                // tick instead of its 600 ms cadence, so a slow/refused
+                // first conversion retries inside the same copy instead
+                // of losing it (the text dedup already recorded last_text,
+                // so suppression is otherwise irreversible).
+                let mut pending_file_copy: Option<std::time::Instant> = None;
                 let mut first_pass = true;
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
                     while let Ok(change) = command_rx.try_recv() {
@@ -10819,7 +10846,21 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                 }
                             }
                             ClipboardChanged::ApplyFiles(paths) => {
-                                if let Err(error) = clipboard.set_files(&paths) {
+                                if SUPERVISED_BY_UI.load(std::sync::atomic::Ordering::Relaxed) {
+                                    // Single-applier election (supervised
+                                    // child): the UI relay applies this same
+                                    // paste from the serve stash. Applying
+                                    // here too spawned a second selection
+                                    // owner in this process; the rival
+                                    // owners killed each other on
+                                    // SelectionClear and the relay then
+                                    // re-offered the peer's own files back
+                                    // as a fresh local copy (the echo).
+                                    tracing::debug!(
+                                        files = paths.len(),
+                                        "supervised child: inbound files left to the UI relay applier"
+                                    );
+                                } else if let Err(error) = clipboard.set_files(&paths) {
                                     tracing::debug!(%error, "cannot apply remote clipboard files");
                                 }
                             }
@@ -10879,6 +10920,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                 let is_file_list = !uri_paths.is_empty()
                                     && uri_paths.iter().all(|path| path.exists());
                                 if is_file_list {
+                                    pending_file_copy = Some(std::time::Instant::now());
                                     tracing::debug!(
                                         files = uri_paths.len(),
                                         "clipboard text is a file URI list; suppressing text leg, files leg follows"
@@ -10898,6 +10940,7 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                     // per-notice, never per tick.
                     let mut files_emitted = false;
                     if notice
+                        || pending_file_copy.is_some()
                         || last_image_poll.is_none_or(|when: std::time::Instant| {
                             when.elapsed() >= Duration::from_millis(600)
                         })
@@ -10926,9 +10969,40 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                                 "file clipboard over 64 entries; not offered"
                                             );
                                         }
+                                        Ok(files) if files.is_empty() => {
+                                            // Folder-only copy (or only
+                                            // unreadable entries): clear the
+                                            // pending suppression loudly
+                                            // instead of silently changing
+                                            // nothing on the peer.
+                                            files_emitted = true;
+                                            tracing::warn!(
+                                                "copied paths produced no transferable files (folders are not sent as files); peer clipboard unchanged"
+                                            );
+                                        }
                                         Ok(files) => {
                                             files_emitted = true;
-                                            let _ = change_tx.send(ClipboardChanged::Files(files));
+                                            if SUPERVISED_BY_UI
+                                                .load(std::sync::atomic::Ordering::Relaxed)
+                                            {
+                                                // Single-sender election for
+                                                // the files leg: when the UI
+                                                // supervises this child, the
+                                                // UI relay is the only file
+                                                // sender (its staging paths
+                                                // differ from this agent's,
+                                                // and both legs offering made
+                                                // Mint re-offer the peer's
+                                                // own files). Text keeps both
+                                                // legs — identical content
+                                                // dedups on the wire.
+                                                tracing::debug!(
+                                                    "supervised child: local files left to the UI relay sender"
+                                                );
+                                            } else {
+                                                let _ =
+                                                    change_tx.send(ClipboardChanged::Files(files));
+                                            }
                                         }
                                         Err(error) => {
                                             tracing::debug!(%error, "cannot load copied files");
@@ -10940,6 +11014,16 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                             Err(error) => {
                                 tracing::debug!(%error, "cannot poll system file clipboard");
                             }
+                        }
+                    }
+                    if files_emitted {
+                        pending_file_copy = None;
+                    } else if let Some(since) = pending_file_copy {
+                        if since.elapsed() >= Duration::from_secs(3) {
+                            pending_file_copy = None;
+                            tracing::warn!(
+                                "file copy: files leg never read the suppressed URI copy within 3 s; dropping it (peer clipboard unchanged)"
+                            );
                         }
                     }
                     // Image polling is gated, not per-tick: reading pixels
@@ -12537,7 +12621,24 @@ async fn forward_local_clipboard_offer(
             );
             Ok(true)
         }
-        None => Ok(false),
+        None => {
+            // Loud, always: a published local offer that returns None
+            // here (oversized for this session's cap, empty files,
+            // notify-only) used to vanish silently — the user copied on
+            // this machine, the journal said "offer published", and the
+            // peer simply never got it, with no evidence anywhere.
+            tracing::warn!(
+                generation = offer.generation,
+                kind = match offer.kind {
+                    kvm_protocol::control::ClipboardKind::Text => "text",
+                    kvm_protocol::control::ClipboardKind::ImagePng => "image",
+                    kvm_protocol::control::ClipboardKind::Files => "files",
+                },
+                max_bytes,
+                "local clipboard offer NOT forwarded to the peer (oversized for the session cap or empty)"
+            );
+            Ok(false)
+        }
     }
 }
 
@@ -13916,13 +14017,35 @@ pub async fn run() -> Result<()> {
                             .env("THEKVM_KEEP_EPOCH", "1")
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null());
+                            // NOT /dev/null: a greeter child that dies at
+                            // boot (input permission race, backend failure)
+                            // used to respawn every 2 s with zero journal
+                            // evidence. Forward stderr to the journal.
+                            .stderr(std::process::Stdio::piped());
                         if let Some(addr) =
                             target_address.as_deref().filter(|a| !a.trim().is_empty())
                         {
                             cmd.arg(addr);
                         }
-                        if let Ok(spawned) = cmd.spawn() {
+                        if let Ok(mut spawned) = cmd.spawn() {
+                            if let Some(child_stderr) = spawned.stderr.take() {
+                                std::thread::spawn(move || {
+                                    use std::io::BufRead as _;
+                                    for line in
+                                        std::io::BufReader::new(child_stderr).lines()
+                                    {
+                                        if let Ok(line) = line {
+                                            let line = line.trim();
+                                            if !line.is_empty() {
+                                                tracing::warn!(
+                                                    prelogin_child = %line,
+                                                    "pre-login child stderr"
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                             tracing::info!("started pre-login lockscreen auto-connect child");
                             child_proc = Some(spawned);
                             prelogin_epoch = Some(epoch);
@@ -17839,20 +17962,25 @@ fn is_scroll_lock_press(event: &kvm_core::InputEvent) -> bool {
 /// USB HID usages for the Ctrl+Shift+number switch chord. The Fn layer
 /// never reaches the OS reliably (Ctrl+Shift+number was the first request
 /// and does not work on the user's keyboards), so the chord is the
-/// literal one the user asked for: Ctrl+Shift+1..9. Digit row usages are
-/// 0x1e..0x26 (1..9); the numpad digits 0x59..0x61 count too.
+/// literal one the user asked for: Ctrl+Shift+0..9 where 0 is THIS
+/// computer and 1..9 are the connected computers in Devices order.
+/// Digit row usages are 0x1e..0x26 (1..9) and 0x27 (0); the numpad
+/// digits 0x59..0x61 (1..9) and 0x62 (0) count too.
 const HOTKEY_DIGIT1_USAGE: u16 = 0x1e;
 const HOTKEY_DIGIT9_USAGE: u16 = 0x26;
+const HOTKEY_DIGIT0_USAGE: u16 = 0x27;
 const HOTKEY_NUMPAD1_USAGE: u16 = 0x59;
 const HOTKEY_NUMPAD9_USAGE: u16 = 0x61;
+const HOTKEY_NUMPAD0_USAGE: u16 = 0x62;
 const HID_LEFT_CTRL_USAGE: u16 = 0xe0;
 const HID_RIGHT_CTRL_USAGE: u16 = 0xe4;
 const HID_LEFT_SHIFT_USAGE: u16 = 0xe1;
 const HID_RIGHT_SHIFT_USAGE: u16 = 0xe5;
 
-/// Return the requested one-based computer number when this event is a
-/// fresh Ctrl+Shift+1..9 press. Releases and auto-repeats are not
-/// switches, and neither modifier alone ever switches.
+/// Return the requested computer number (0 = this computer, 1..9 =
+/// connected computers in Devices order) when this event is a fresh
+/// Ctrl+Shift+0..9 press. Releases and auto-repeats are not switches,
+/// and neither modifier alone ever switches.
 fn hotkey_switch_number(
     event: &kvm_core::InputEvent,
     state: &kvm_core::InputState,
@@ -17863,7 +17991,9 @@ fn hotkey_switch_number(
     if !key.pressed || key.repeat {
         return None;
     }
-    let number = if (HOTKEY_DIGIT1_USAGE..=HOTKEY_DIGIT9_USAGE).contains(&key.usage) {
+    let number = if key.usage == HOTKEY_DIGIT0_USAGE || key.usage == HOTKEY_NUMPAD0_USAGE {
+        0
+    } else if (HOTKEY_DIGIT1_USAGE..=HOTKEY_DIGIT9_USAGE).contains(&key.usage) {
         usize::from(key.usage - HOTKEY_DIGIT1_USAGE) + 1
     } else if (HOTKEY_NUMPAD1_USAGE..=HOTKEY_NUMPAD9_USAGE).contains(&key.usage) {
         usize::from(key.usage - HOTKEY_NUMPAD1_USAGE) + 1
@@ -18370,6 +18500,31 @@ async fn connect_input(
 /// so the receiver's dedup/stale sets keep working unchanged. `None` for
 /// older peers (everything rides the episode stream, as before).
 async fn open_episode_stream(
+    conn: &quinn::Connection,
+    policy: ConnectPolicy<'_>,
+) -> Result<(
+    quinn::SendStream,
+    quinn::RecvStream,
+    Option<quinn::SendStream>,
+    SessionCapabilities,
+)> {
+    // Bounded handshake: open_bi + Hello + Accepted-read must complete
+    // in 3 s on a LAN. Unbounded, a peer queueing link approval (or a
+    // wedged receiver) hung the dial forever with no retry — the
+    // "connecting forever at startup" shape. Timeout = ordinary dial
+    // failure; the existing backoff/heal cycle takes over.
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        open_episode_stream_inner(conn, policy),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => bail!("peer did not accept the session within 3 s"),
+    }
+}
+
+async fn open_episode_stream_inner(
     conn: &quinn::Connection,
     policy: ConnectPolicy<'_>,
 ) -> Result<(
@@ -20561,7 +20716,10 @@ mod tests {
         ));
         let target = router.active_remote().unwrap();
         let mut updated = config.clone();
-        updated.edge_mode = EdgeMode::Single;
+        // Double-only discipline (config load forces Double/Mirror): the
+        // mode is a constant now, so the mid-drive edit under test is the
+        // placement; mode application is asserted to stay Double.
+        updated.edge_mode = EdgeMode::Double;
         updated.layout.place_peer(&peer, Edge::Left).unwrap();
         updated.save(&dir.join("config.json")).unwrap();
         apply_live_topology_config(
@@ -20573,7 +20731,7 @@ mod tests {
         );
         assert!(pending.is_some(), "placement waits for the active drive");
         // Mode applied at once even mid-drive (it gates the next crossing).
-        assert_eq!(config.edge_mode, EdgeMode::Single);
+        assert_eq!(config.edge_mode, EdgeMode::Double);
         router.restore_local(target).unwrap();
         // The retry runs on the next tick even though the file is unchanged.
         apply_live_topology_config(
@@ -21161,7 +21319,16 @@ mod tests {
             hotkey_switch_number(&key(HOTKEY_NUMPAD1_USAGE + 2, true, false), &both),
             Some(3)
         );
-        // Either modifier alone, a release, an auto-repeat, "0", F-keys
+        // Digit 0 (row + numpad) is This computer.
+        assert_eq!(
+            hotkey_switch_number(&key(HOTKEY_DIGIT0_USAGE, true, false), &both),
+            Some(0)
+        );
+        assert_eq!(
+            hotkey_switch_number(&key(HOTKEY_NUMPAD0_USAGE, true, false), &both),
+            Some(0)
+        );
+        // Either modifier alone, a release, an auto-repeat, F-keys
         // and ordinary keys are never switches.
         assert_eq!(
             hotkey_switch_number(&key(HOTKEY_DIGIT1_USAGE, true, false), &shift_only),

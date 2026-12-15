@@ -14,6 +14,7 @@ static int32_t fb_w;
 static int32_t fb_h;
 static uint32_t *fb;          /* owned framebuffer, fb_w*fb_h pixels */
 static uint8_t *draw_buf;     /* LVGL draw buffer (full-screen) */
+static lv_display_t *the_disp;
 
 void driver_offscreen_copy_area(const lv_area_t *area, const uint8_t *color_p)
 {
@@ -49,7 +50,23 @@ lv_display_t *driver_offscreen_init(int32_t w, int32_t h)
                            (uint32_t)fb_w * (uint32_t)fb_h * (uint32_t)sizeof(uint32_t),
                            LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(disp, offscreen_flush);
+    the_disp = disp;
     return disp;
+}
+
+lv_display_t *driver_offscreen_resize(int32_t w, int32_t h)
+{
+    if(!the_disp || w <= 0 || h <= 0) return NULL;
+    uint32_t *nfb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    uint8_t *nbuf = (uint8_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+    if(!nfb || !nbuf) { free(nfb); free(nbuf); return NULL; }
+    free(fb); free(draw_buf);
+    fb = nfb; draw_buf = nbuf; fb_w = w; fb_h = h;
+    lv_display_set_buffers(the_disp, draw_buf, NULL,
+                           (uint32_t)w * (uint32_t)h * (uint32_t)sizeof(uint32_t),
+                           LV_DISPLAY_RENDER_MODE_FULL);
+    lv_display_set_resolution(the_disp, w, h);
+    return the_disp;
 }
 
 int32_t driver_offscreen_width(void)  { return fb_w; }

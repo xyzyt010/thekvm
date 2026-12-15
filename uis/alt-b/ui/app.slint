@@ -303,13 +303,25 @@ component TextField inherits Rectangle {
     }
 }
 
+// Status dot, no green: bullseye (grey ring + inner white dot with
+// a gap) when live, hollow grey ring alone otherwise.
 component Dot inherits Rectangle {
     in property <bool> live: false;
-    width: 8px;
-    height: 8px;
-    border-radius: 4px;
-    background: root.live ? Theme.live : Theme.faint;
-    opacity: root.live ? 1 : 0.55;
+    width: 9px;
+    height: 9px;
+    border-radius: 4.5px;
+    background: transparent;
+    border-color: Theme.faint;
+    border-width: 1.5px;
+    Rectangle {
+        width: parent.width * 0.42;
+        height: parent.width * 0.42;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: #ffffff;
+        visible: root.live;
+    }
 }
 
 component SectionHead inherits Rectangle {
@@ -2084,10 +2096,10 @@ export component AppWindow inherits Window {
                                 Panel {
                                     SectionHead {
                                         title: "THIS COMPUTER";
-                                        meta: "NO. 1";
+                                        meta: "NO. 0";
                                     }
                                     ComputerRow {
-                                        num-text: "1.";
+                                        num-text: "0.";
                                         name: root.device-name == "" ? "…" : root.device-name;
                                         address: (root.local-address == "" ? "…" : root.local-address) + ":42110";
                                         is-self: true;
@@ -2111,18 +2123,18 @@ export component AppWindow inherits Window {
 
                                 Panel {
                                     SectionHead {
-                                        title: "CONNECTED COMPUTERS";
+                                        title: "DEVICES";
                                         meta: root.session-verified ? "LINK VERIFIED" : "NO LINK";
                                     }
                                     if root.session-verified : ComputerRow {
-                                        num-text: "2.";
+                                        num-text: "1.";
                                         name: root.linked-peer-name == "" ? "Connected computer" : root.linked-peer-name;
                                         address: root.linked-peer-address;
                                         state: root.local-driving ? "LIVE" : "LINKED";
                                         dot-live: root.local-driving;
                                     }
                                     if root.session-verified && root.second-link : ComputerRow {
-                                        num-text: "3.";
+                                        num-text: "2.";
                                         name: "Laptop-14";
                                         address: "192.168.1.51";
                                         state: "IDLE";
@@ -2138,20 +2150,31 @@ export component AppWindow inherits Window {
                                         height: 1px;
                                         background: Theme.border;
                                     }
-                                    if root.android-live-count > 0 : Text {
-                                        text: "ANDROID CONTROLLERS";
-                                        color: Theme.muted;
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        letter-spacing: 1.4px;
-                                        font-family: "Consolas, monospace";
-                                    }
-                                    if root.android-live-count > 0 : ComputerRow {
-                                        num-text: "";
-                                        name: "Pixel-9";
-                                        address: "Android controller";
-                                        state: "LIVE";
-                                        dot-live: true;
+                                    if root.android-live-count > 0 : HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: "-";
+                                            color: Theme.faint;
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "Pixel-9 | 192.168.1.68";
+                                            color: Theme.text-2;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "Android controller";
+                                            color: Theme.faint;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
                                     }
                                     Rectangle { height: 1px; background: Theme.border; }
                                     Text {
@@ -2176,7 +2199,7 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         text: root.session-verified
-                                            ? "Push the pointer through the lit edge in Devices to cross. Ctrl+Shift+1 always brings control home."
+                                            ? "Push the pointer through the lit edge in Devices to cross. Ctrl+Shift+0 always brings control home."
                                             : "Press Connect, compare the six-digit code on both screens, then allow only if they match.";
                                         color: Theme.muted;
                                         font-size: 13px;
@@ -2233,7 +2256,7 @@ export component AppWindow inherits Window {
                                 spacing: 14px;
                                 if root.peer-on-right : MonitorTile {
                                     width: 220px;
-                                    title: "THIS PC | NO. 1";
+                                    title: "THIS PC | NO. 0";
                                     name: root.device-name;
                                     address: (root.local-address) + ":42110";
                                     is-self: true;
@@ -2250,7 +2273,7 @@ export component AppWindow inherits Window {
                                 }
                                 if root.peer-on-right : MonitorTile {
                                     width: 220px;
-                                    title: "LINKED | NO. 2";
+                                    title: "LINKED | NO. 1";
                                     name: root.linked-peer-name == "" ? "Studio-PC" : root.linked-peer-name;
                                     address: root.linked-peer-address;
                                     lit-left: true;
@@ -2259,7 +2282,7 @@ export component AppWindow inherits Window {
                                 }
                                 if !root.peer-on-right : MonitorTile {
                                     width: 220px;
-                                    title: "LINKED | NO. 2";
+                                    title: "LINKED | NO. 1";
                                     name: root.linked-peer-name == "" ? "Studio-PC" : root.linked-peer-name;
                                     address: root.linked-peer-address;
                                     lit-right: true;
@@ -2275,7 +2298,7 @@ export component AppWindow inherits Window {
                                 }
                                 if !root.peer-on-right : MonitorTile {
                                     width: 220px;
-                                    title: "THIS PC | NO. 1";
+                                    title: "THIS PC | NO. 0";
                                     name: root.device-name;
                                     address: (root.local-address) + ":42110";
                                     is-self: true;
@@ -2695,10 +2718,10 @@ export component AppWindow inherits Window {
                         if root.settings-section == "devices" : Panel {
                             SectionHead {
                                 title: "THIS COMPUTER";
-                                meta: "NO. 1";
+                                meta: "NO. 0";
                             }
                             ComputerRow {
-                                num-text: "1.";
+                                num-text: "0.";
                                 name: root.device-name == "" ? "…" : root.device-name;
                                 address: root.local-address == "" ? "…" : root.local-address;
                                 is-self: true;
@@ -2713,7 +2736,7 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                     alignment: center;
                                     Text {
-                                        text: "Allowed connections";
+                                        text: "Allowed devices";
                                         color: Theme.text;
                                         font-size: 16px;
                                         font-weight: 700;
@@ -3660,7 +3683,7 @@ export component AppWindow inherits Window {
                                 ToggleRow { label: "Vertical edges (top / bottom)"; checked: true; enabled: false; }
                                 ToggleRow { label: "Wrap around outer edges"; checked: true; enabled: false; }
                                 Text { text: "Both axes on = full spatial crossing in all four directions. With wrap on, pushing off a bare outer edge re-enters the opposite edge of that row or column; wrap off clamps at the edge like a real desk."; color: Theme.faint; font-size: 13px; wrap: word-wrap; }
-                                Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4… jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
+                                Text { text: "Ctrl+Shift+0 returns control to this computer instantly. Ctrl+Shift+1, 2, 3… jump straight to the 1st, 2nd, 3rd connected computer (This computer is always 0)."; color: Theme.text-2; font-size: 15px; wrap: word-wrap; }
                                 Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.faint; font-size: 13px; wrap: word-wrap; }
                             }
 
@@ -3682,7 +3705,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 3px;
                                     Text { text: "Stuck feeling?"; color: Theme.text; font-size: 16px; font-weight: 700; }
-                                    Text { text: "Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings › General › Logs."; color: Theme.muted; font-size: 15px; wrap: word-wrap; }
+                                    Text { text: "Ctrl+Shift+0 always brings control home. Logs for any problem are in Settings › General › Logs."; color: Theme.muted; font-size: 15px; wrap: word-wrap; }
                                 }
                                 Text { text: "You can reopen this guide any time from Settings › General › About & Guide, at the very bottom."; color: Theme.faint; font-size: 13px; wrap: word-wrap; }
                                 Text { text: "That is everything. Press Start | the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 15px; font-weight: 700; wrap: word-wrap; }

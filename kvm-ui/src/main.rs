@@ -568,7 +568,7 @@ fn main() -> Result<()> {
             // double-Connect churn). Wait a moment for the peer's inbound
             // link to appear first; `follow_link` then arms our half on the
             // peer's live epoch instead of minting a competing one.
-            let jitter_ms = 250 + (std::process::id() % 1200);
+            let jitter_ms = std::process::id() % 300;
             std::thread::sleep(std::time::Duration::from_millis(u64::from(jitter_ms)));
             for _ in 0..6 {
                 if child_running(&session) {
@@ -590,7 +590,7 @@ fn main() -> Result<()> {
                     }
                     _ => break,
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
             if child_running(&session) {
                 return;
@@ -984,6 +984,31 @@ fn main() -> Result<()> {
                                     ),
                                 );
                             }
+                            ControlFailure::Busy => {
+                                // Daemon alive, pipe pool saturated. Keep the
+                                // last-known connected/session state; only a
+                                // full minute of continuous busy is treated as
+                                // a wedged service the user must restart.
+                                let failure = POLL_FAIL_COUNT
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if failure == 0 || failure.is_multiple_of(60) {
+                                    ui_log(&format!(
+                                        "poll: daemon control pipe busy ({failure} consecutive); daemon alive, retrying"
+                                    ));
+                                }
+                                if failure == 0 {
+                                    set_status(
+                                        &weak,
+                                        "Background service is busy — retrying…".into(),
+                                    );
+                                }
+                                if consecutive_failures >= 60 {
+                                    set_daemon_offline(
+                                        &weak,
+                                        "Background service is not responding. Press Start service to restart it.".into(),
+                                    );
+                                }
+                            }
                             ControlFailure::Other(message) => {
                                 // One line per transition and then one every
                                 // minute, not one per second for days: this
@@ -1163,10 +1188,10 @@ fn main() -> Result<()> {
             // failure, back off so a dead endpoint cannot churn threads: the
             // Start button and any later poll still retry.
             if consecutive_failures == 10 {
-                ui_log("poll: 10 consecutive failures; backing off to 15s intervals");
+                ui_log("poll: 10 consecutive failures; backing off to 5s intervals");
             }
             std::thread::sleep(std::time::Duration::from_secs(
-                if consecutive_failures >= 10 { 15 } else { 1 },
+                if consecutive_failures >= 10 { 5 } else { 1 },
             ));
         }
     });
@@ -2755,7 +2780,7 @@ fn main() -> Result<()> {
                 Ok(ControlResponse::Applied { .. }) => set_status(
                     &weak,
                     if enabled {
-                        "Ctrl+Shift+number switching on: Ctrl+Shift+1 returns here, Ctrl+Shift+2+ drives that computer."
+                        "Ctrl+Shift+number switching on: Ctrl+Shift+0 returns here, Ctrl+Shift+1..9 drives that computer."
                             .into()
                     } else {
                         "Ctrl+Shift+number switching off; edge crossings still work.".into()
@@ -3516,6 +3541,14 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
                 let inbound = status.sessions.iter().any(|session| {
                     session.driving && session.last_input_age_ms.is_some_and(|age| age < 5000)
                 });
+                // Identity of the linked peer by fingerprint (roster
+                // matching is fingerprint-first; see SESSION_PEER_FP).
+                for session in &status.sessions {
+                    if !session.fingerprint_hex.is_empty() {
+                        set_session_peer_fp(Some(session.fingerprint_hex.clone()));
+                        break;
+                    }
+                }
                 let previous = INBOUND_DRIVING.swap(inbound, std::sync::atomic::Ordering::Relaxed);
                 if inbound != previous {
                     ui.set_crossing_pulse(true);
@@ -6076,8 +6109,19 @@ fn follow_link(
 }
 
 /// True while any supervised child (outbound or dial-back) is alive.
+/// Probes the process instead of trusting slot occupancy: a dead child
+/// whose slot has not been reaped yet used to block follow_link
+/// transitions and dial-backs (the zombie-slot asymmetry). The slot is
+/// deliberately left in place on death — the poll reaper still owns
+/// exit reporting and cleanup.
 fn child_running(session: &Arc<Mutex<Option<Session>>>) -> bool {
-    session.lock().ok().is_some_and(|slot| slot.is_some())
+    let Ok(mut slot) = session.lock() else {
+        return false;
+    };
+    match slot.as_mut() {
+        Some(current) => matches!(current.child.try_wait(), Ok(None)),
+        None => false,
+    }
 }
 
 /// Start the supervised station dial-back: the daemon accepted an inbound
@@ -6492,6 +6536,29 @@ fn relay_session_progress(
                 "Edge control locked to this computer | press ScrollLock to unlock.".into()
             }
             "waiting" => {
+                // Peer vanished AFTER we were established (powered off,
+                // app quit, link dropped): the child process stays alive
+                // in reconnect backoff forever, so nothing else ever
+                // cleared the verified flag — the roster kept showing
+                // this peer "Live" against a dead machine, and the two
+                // sides disagreed about who was connected. Honest state:
+                // not verified anymore; the retrying child keeps
+                // session-active, so the button reads "Connecting…"
+                // and re-verifies by itself when the peer returns.
+                if verified.load(std::sync::atomic::Ordering::Relaxed) {
+                    verified.store(false, std::sync::atomic::Ordering::Relaxed);
+                    SESSION_VERIFIED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    refresh_roster(weak);
+                    let _ = slint::invoke_from_event_loop({
+                        let weak = weak.clone();
+                        move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.set_session_verified(false);
+                                ui.set_session_text(SharedString::from("Connecting…"));
+                            }
+                        }
+                    });
+                }
                 if detail.contains("peer is not paired") {
                     // Half-finished pairing: this computer pinned the peer
                     // locally, but the peer never approved us, so every dial
@@ -6803,6 +6870,11 @@ fn clear_invite(weak: &slint::Weak<AppWindow>, last_invite: &Arc<Mutex<String>>)
 enum ControlFailure {
     Missing,
     AccessDenied,
+    /// ERROR_PIPE_BUSY (231): the daemon process is alive but its pipe
+    /// instance pool is momentarily saturated. NOT "daemon not started":
+    /// treating it as offline cleared live session state and told the
+    /// user to start a service that was already running.
+    Busy,
     Other(String),
 }
 
@@ -6824,6 +6896,9 @@ fn poll_should_mark_offline(consecutive_failures: u32) -> bool {
 fn classify_control_error(error: &anyhow::Error) -> ControlFailure {
     for cause in error.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.raw_os_error() == Some(231) {
+                return ControlFailure::Busy;
+            }
             return match io.kind() {
                 std::io::ErrorKind::PermissionDenied => ControlFailure::AccessDenied,
                 std::io::ErrorKind::NotFound
@@ -6889,21 +6964,39 @@ fn start_machine_service() -> bool {
         Some(text.contains("RUNNING"))
     }
 
+    fn wait_running() -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if query_running() == Some(true) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        query_running() == Some(true)
+    }
+    fn sc_ok(args: &[&str]) -> bool {
+        Command::new("sc.exe")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
     let Some(running) = query_running() else {
         return false;
     };
     if running {
         return true;
     }
-    let direct = Command::new("sc.exe")
-        .args(["start", "TheKVM"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if direct || query_running() == Some(true) {
+    // Enable first: a service left `start= disabled` (an old build's Quit
+    // path did this) can never be started by `sc start` (error 1058) —
+    // one of the exact reasons the Start-service button "did nothing".
+    let _ = sc_ok(&["config", "TheKVM", "start=", "auto"]);
+    let _ = sc_ok(&["start", "TheKVM"]);
+    if wait_running() {
         return true;
     }
     let elevated = Command::new("powershell.exe")
@@ -6913,7 +7006,7 @@ fn start_machine_service() -> bool {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "Start-Process -FilePath sc.exe -ArgumentList 'start','TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
+            "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','sc.exe config TheKVM start= auto; sc.exe start TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -6921,7 +7014,7 @@ fn start_machine_service() -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
-    elevated && query_running() == Some(true)
+    elevated && wait_running()
 }
 
 /// Restart the packaged Windows machine service through SCM (one UAC
@@ -6961,11 +7054,24 @@ fn restart_machine_service() -> bool {
     if !query_running() {
         return start_machine_service();
     }
+    fn wait_state(running: bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if query_running() == running {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        query_running() == running
+    }
     // Direct stop/start first (already elevated); the elevated fallback
     // runs both in one UAC-approved shell so the pair cannot split.
-    if sc(&["stop", "TheKVM"]) {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        if sc(&["start", "TheKVM"]) && query_running() {
+    // Poll for STOPPED instead of a fixed sleep: a slow stop used to make
+    // the following start fail and the one-shot check read START_PENDING
+    // as failure.
+    if sc(&["stop", "TheKVM"]) && wait_state(false) {
+        let _ = sc(&["config", "TheKVM", "start=", "auto"]);
+        if sc(&["start", "TheKVM"]) && wait_state(true) {
             return true;
         }
     }
@@ -6976,7 +7082,7 @@ fn restart_machine_service() -> bool {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','sc.exe stop TheKVM; Start-Sleep 2; sc.exe start TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
+            "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','sc.exe stop TheKVM; $t=0; while(((sc.exe query TheKVM | Out-String) -match \"RUNNING\") -and $t -lt 40){ Start-Sleep 0.25; $t++ }; sc.exe config TheKVM start= auto; sc.exe start TheKVM' -Verb RunAs -WindowStyle Hidden -Wait",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -6984,7 +7090,7 @@ fn restart_machine_service() -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
-    elevated && query_running()
+    elevated && wait_state(true)
 }
 
 /// Start a user-session daemon so opening TheKVM always yields a working app,
@@ -7038,6 +7144,29 @@ fn ensure_user_daemon() -> Result<()> {
         // No system service: fall through and run our own user daemon below.
         // The UI's control path tries the user socket as a fallback, so this
         // daemon is reachable the moment it is up.
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows twin of the Linux guard: when the packaged machine
+        // service is INSTALLED, never spawn a user-session daemon — it
+        // would split identity/book, fight over port 42110, and stack
+        // pipe pools (the 231 storm). On installed machines the app runs
+        // only with the real service; the banner's Start service (SCM
+        // enable + start) is the recovery path. Dev machines without the
+        // service (`sc query` fails 1060) fall through and spawn below.
+        let installed = std::process::Command::new("sc.exe")
+            .args(["query", "TheKVM"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if installed {
+            anyhow::bail!(
+                "the packaged background service is installed but not answering; press Start service in the banner (or run elevated: sc config TheKVM start= auto && sc start TheKVM)"
+            );
+        }
     }
     let binary = daemon_binary()?;
     // Pin the child to THIS UI's data directory: without this a user-session
@@ -7360,6 +7489,25 @@ fn session_peer_addr() -> Option<String> {
     let guard = slot.lock().ok()?;
     guard.clone()
 }
+/// Fingerprint of the currently linked peer, learned from the daemon's
+/// Status sessions. The roster matches on this FIRST (identity is the
+/// fingerprint; addresses heal and change under DHCP), falling back to
+/// the dialed address string only when no fingerprint is known yet —
+/// address-string equality alone flapped the roster to Idle mid-link
+/// whenever the book address and the dialed address disagreed.
+static SESSION_PEER_FP: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+fn set_session_peer_fp(fp: Option<String>) {
+    let slot = SESSION_PEER_FP.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = fp;
+    }
+}
+fn session_peer_fp() -> Option<String> {
+    let slot = SESSION_PEER_FP.get()?;
+    let guard = slot.lock().ok()?;
+    guard.clone()
+}
 fn set_roster_discovered(found: &[(String, String, String, bool)]) {
     if let Ok(mut guard) = roster_discovered_slot().lock() {
         *guard = found.to_vec();
@@ -7414,6 +7562,15 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .map(|g| g.clone())
         .unwrap_or_default();
     let linked_addr = session_peer_addr().unwrap_or_default();
+    let linked_fp = session_peer_fp().unwrap_or_default();
+    // Fingerprint-first identity: a peer is "the linked one" when its
+    // fingerprint matches the session's, or (fallback, before any
+    // daemon session has been seen) when its book address is the exact
+    // string this conversation dialed/healed to.
+    let is_linked = |addr: &String, fp: &String| -> bool {
+        (!linked_fp.is_empty() && *fp == linked_fp)
+            || (linked_fp.is_empty() && !linked_addr.is_empty() && *addr == linked_addr)
+    };
     let verified = SESSION_VERIFIED.load(std::sync::atomic::Ordering::Relaxed);
     let connecting = LINK_CONNECTING_UI.load(std::sync::atomic::Ordering::Relaxed)
         || (SESSION_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) && !verified);
@@ -7422,7 +7579,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     let mut states: Vec<String> = Vec::new();
     let mut fps: Vec<String> = Vec::new();
     for (name, addr, fp, android) in &trusted {
-        let linked = !linked_addr.is_empty() && *addr == linked_addr;
+        let linked = is_linked(addr, fp);
         names.push(name.clone());
         addresses.push(addr.clone());
         states.push(roster_state(linked, verified, connecting, true, *android));
@@ -7433,7 +7590,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
             continue;
         }
         let name = label.split(" | ").next().unwrap_or(label).trim().to_owned();
-        let linked = !linked_addr.is_empty() && *addr == linked_addr;
+        let linked = is_linked(addr, fp);
         names.push(name);
         addresses.push(addr.clone());
         states.push(roster_state(linked, verified, connecting, false, *android));
@@ -7441,28 +7598,30 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     }
     let android_live = states.iter().filter(|s| *s == "Android | Live").count() as i32;
     // Connect lists ONLY connected devices: live desktop peers (with
-    // their Ctrl+Shift number = trusted position + 1) and live Android
-    // controllers, computed here where trust + link state meet.
+    // their Ctrl+Shift number: This computer = 0, peers = 1, 2, … in
+    // trusted order) and live Android controllers, computed here
+    // where trust + link state meet.
     let connected_peers: Vec<ConnectedPeer> = trusted
         .iter()
         .enumerate()
-        .filter(|(_, (_, addr, _, android))| {
-            !*android && verified && !linked_addr.is_empty() && *addr == linked_addr
-        })
+        .filter(|(_, (_, addr, fp, android))| !*android && verified && is_linked(addr, fp))
         .map(|(index, (name, addr, fp, _))| ConnectedPeer {
             name: SharedString::from(name.clone()),
             address: SharedString::from(addr.clone()),
-            number: (index + 2) as i32,
+            number: (index + 1) as i32,
             fingerprint: SharedString::from(fp.clone()),
             driving: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
-                && session_peer_addr().as_deref() == Some(addr.as_str()),
+                && is_linked(addr, fp),
         })
         .collect();
+    // Android controllers: unnumbered dash rows of "name | address"
+    // (the Slint row appends the "Android controller" label).
     let connected_androids: Vec<SharedString> = names
         .iter()
+        .zip(addresses.iter())
         .zip(states.iter())
         .filter(|(_, state)| *state == "Android | Live")
-        .map(|(name, _)| SharedString::from(name.clone()))
+        .map(|((name, addr), _)| SharedString::from(format!("{name} | {addr}")))
         .collect();
     // Same rows as the Settings list, but with the live-link flag the
     // allowed-connection green dot reads. Rebuilt only on roster/link
@@ -7474,10 +7633,10 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
             address: SharedString::from(addr.clone()),
             fingerprint: SharedString::from(fp.clone()),
             is_android: *android,
-            connected: verified && !linked_addr.is_empty() && *addr == linked_addr,
-            // The cursor light is the only green dot: driving THIS peer now.
+            connected: verified && is_linked(addr, fp),
+            // The cursor light: bullseye only while driving THIS peer now.
             active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
-                && session_peer_addr().as_deref() == Some(addr.as_str()),
+                && is_linked(addr, fp),
         })
         .collect();
     let _ = slint::invoke_from_event_loop({
@@ -7650,7 +7809,7 @@ fn grant_daemon_x_access() {
         .output()
     {
         Ok(output) if output.status.success() => {
-            ui_log("x11: granted the system daemon access to this session for entry warps");
+            ui_log("x11: granted the system daemon access to this session for entry warps and lock-state detection");
         }
         Ok(output) => {
             ui_log(&format!(
@@ -7702,7 +7861,7 @@ static AUTOLINK_RETRY_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 /// Consecutive auto reconnect attempts; successful redial resets to 0.
 static AUTOLINK_RETRY_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const AUTOLINK_RETRY_INITIAL_MS: u64 = 20_000;
+const AUTOLINK_RETRY_INITIAL_MS: u64 = 2_000;
 const AUTOLINK_RETRY_BACKOFF_MS: u64 = 60_000;
 static LAST_INCOMING_LINK_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -8192,6 +8351,9 @@ fn set_session(weak: &slint::Weak<AppWindow>, address: Option<String>) {
     // keeps a stale green dot off a dead/old link.
     OUTBOUND_DRIVING.store(false, std::sync::atomic::Ordering::Relaxed);
     set_session_peer_addr(address.clone());
+    if address.is_none() {
+        set_session_peer_fp(None);
+    }
     refresh_roster(weak);
     let live = link_live();
     let _ = slint::invoke_from_event_loop({
@@ -8951,33 +9113,10 @@ fn refresh_clipboard_enabled(reported: Option<bool>, last_check: &mut std::time:
 /// conversion. The text poll then sees the URI text but the file poll sees
 /// nothing, so no file ever reaches the peer. Decode it here as a fallback.
 fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
-    fn decode(value: &str) -> String {
-        let bytes = value.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                        out.push(byte);
-                        i += 3;
-                        continue;
-                    }
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix("file://")?;
-            let path = decode(rest);
-            (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-        })
-        .collect()
+    // One decoder everywhere: the platform version handles
+    // file://localhost/, comment lines and percent-decoding; the local
+    // copy this replaced silently broke on localhost URIs.
+    kvm_platform::clipboard::uri_list_paths(text)
 }
 
 /// Control-frame chunk size. Matches the daemon's clipboard chunks so an

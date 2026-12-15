@@ -52,10 +52,10 @@ static void logs_clicked(lv_event_t *e)
     /* Mock log tail; the real backend tails the daemon log file. */
     if(lv_obj_get_child_cnt(logs_box) == 0) {
         th_label(logs_box, "[mock] thekvm daemon ready (would tail the real log here)",
-                 &lv_font_montserrat_14, TH_HEX_MUTED);
+                 th_font(14, TH_FONT_REGULAR), TH_HEX_MUTED);
         th_label(logs_box, "[mock] discovery: 3 computers on 192.168.1.0/24",
-                 &lv_font_montserrat_14, TH_HEX_MUTED);
-        th_label(logs_box, "[mock] no errors", &lv_font_montserrat_14, TH_HEX_GREEN);
+                 th_font(14, TH_FONT_REGULAR), TH_HEX_MUTED);
+        th_label(logs_box, "[mock] no errors", th_font(14, TH_FONT_REGULAR), TH_HEX_GREEN);
     }
     ui_app_set_status("Logs refreshed (mock)");
 }
@@ -63,7 +63,7 @@ static void logs_clicked(lv_event_t *e)
 static void guide_clicked(lv_event_t *e)
 {
     (void)e;
-    ui_app_show_page(UI_PAGE_GUIDE);
+    ui_app_open_guide(1);
 }
 
 static void more_clicked(lv_event_t *e)
@@ -76,7 +76,7 @@ static void more_clicked(lv_event_t *e)
 
 static void section_title(lv_obj_t *page, const char *text)
 {
-    th_label(page, text, &lv_font_montserrat_18, TH_HEX_TEXT);
+    th_label(page, text, th_font(18, TH_FONT_BOLD), TH_HEX_TEXT);
 }
 
 lv_obj_t *ui_settings_create(lv_obj_t *parent)
@@ -86,36 +86,34 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_set_style_border_width(page, 0, 0);
     lv_obj_set_size(page, lv_pct(100), lv_pct(100));
     lv_obj_set_flex_flow(page, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_all(page, 20, 0);
+    lv_obj_set_style_pad_all(page, 12, 0);
     lv_obj_set_style_pad_row(page, 12, 0);
     lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
 
-    /* ---- This computer ------------------------------------------------ */
-    section_title(page, "This computer");
-    lv_obj_t *name_card = th_card(page);
+    /* ---- This computer (flat row, Slint General parity) -------------- */
+    lv_obj_t *name_card = th_flat(page);
     lv_obj_set_width(name_card, lv_pct(100));
-    lv_obj_set_height(name_card, 76);
-    lv_obj_set_flex_flow(name_card, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_align(name_card, LV_ALIGN_CENTER, 0);
+    lv_obj_set_height(name_card, 36);
     lv_obj_set_style_pad_column(name_card, 12, 0);
-    th_label(name_card, "Computer name", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    lv_obj_set_flex_align(name_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    th_label(name_card, "Computer name", th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     name_ta = lv_textarea_create(name_card);
     lv_textarea_set_one_line(name_ta, true);
     lv_textarea_set_placeholder_text(name_ta, "friendly name");
     lv_textarea_set_text(name_ta, backend_stub_self_name());
-    lv_obj_set_size(name_ta, 250, 40);
+    lv_obj_set_size(name_ta, 230, 36);
     th_apply_textarea(name_ta);
-    lv_obj_t *save = th_button(name_card, "Save", TH_BTN_SECONDARY, 90, 40);
+    lv_obj_t *save = th_button(name_card, "Save", TH_BTN_SECONDARY, 90, 36);
     lv_obj_add_event_cb(save, save_name_clicked, LV_EVENT_CLICKED, NULL);
     th_spacer(name_card);
 
-    /* ---- General toggles ---------------------------------------------- */
-    section_title(page, "General");
-    lv_obj_t *gen = th_card(page);
+    /* ---- General toggles (flat list, Slint parity) -------------------- */
+    lv_obj_t *gen = th_flat(page);
+    lv_obj_set_flex_flow(gen, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_width(gen, lv_pct(100));
-    /* 9 toggle rows (44) + clipboard row (44) + pads/gaps. Explicit:
-     * flex auto-height under-measured this card and clipped row 3+. */
-    lv_obj_set_height(gen, 494);
+    /* 9 toggle rows (36) + clipboard row (36) + pads/gaps. Explicit:
+     * flex auto-height under-measured this list and clipped rows. */
+    lv_obj_set_height(gen, 380);
     lv_obj_set_style_pad_row(gen, 2, 0);
     ui_widgets_toggle_row(gen, "Control login, lock and startup screens", 0, toggle_changed, NULL);
     ui_widgets_toggle_row(gen, "Switch computers with Ctrl+Shift+number", 1, toggle_changed, NULL);
@@ -130,48 +128,49 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     /* Clipboard limit row inside the same card */
     lv_obj_t *clip_row = th_flat(gen);
     lv_obj_set_width(clip_row, lv_pct(100));
-    lv_obj_set_height(clip_row, 44);
-    lv_obj_set_style_pad_column(clip_row, 12, 0);
-    lv_obj_set_style_align(clip_row, LV_ALIGN_CENTER, 0);
-    th_label(clip_row, "Clipboard limit (MB)", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    lv_obj_set_height(clip_row, 36);
+    lv_obj_set_flex_align(clip_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    th_label(clip_row, "Clipboard limit (MB)", th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(clip_row);
     lv_obj_t *clip_ta = lv_textarea_create(clip_row);
     lv_textarea_set_one_line(clip_ta, true);
     lv_textarea_set_text(clip_ta, "2");
-    lv_obj_set_size(clip_ta, 70, 38);
+    lv_obj_set_size(clip_ta, 64, 36);
     th_apply_textarea(clip_ta);
-    lv_obj_t *clip_save = th_button(clip_row, "Save", TH_BTN_SECONDARY, 80, 38);
+    lv_obj_t *clip_save = th_button(clip_row, "Save", TH_BTN_SECONDARY, 80, 36);
     lv_obj_add_event_cb(clip_save, save_clip_clicked, LV_EVENT_CLICKED, NULL);
 
-    /* ---- Allowed connections ------------------------------------------ */
-    section_title(page, "Allowed connections");
+    /* ---- Allowed devices -------------------------------------------- */
+    section_title(page, "Allowed devices");
     lv_obj_t *allowed = th_card(page);
     lv_obj_set_width(allowed, lv_pct(100));
-    lv_obj_set_height(allowed, 170);
+    lv_obj_set_height(allowed, 186);
     lv_obj_set_style_pad_row(allowed, 4, 0);
     int n = 0;
     const backend_peer_t *nearby = backend_stub_nearby(&n);
     for(int i = 0; i < n; i++) {
         lv_obj_t *row = th_flat(allowed);
         lv_obj_set_width(row, lv_pct(100));
-        lv_obj_set_height(row, 42);
+        lv_obj_set_height(row, 48);
         lv_obj_set_style_pad_column(row, 8, 0);
-        lv_obj_set_style_align(row, LV_ALIGN_CENTER, 0);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         char num[16];
-        snprintf(num, sizeof(num), "%d.", i + 2);
-        th_label(row, num, &lv_font_montserrat_18, TH_HEX_MUTED);
-        lv_obj_t *nm = th_label(row, nearby[i].name, &lv_font_montserrat_16, TH_HEX_TEXT);
-        lv_obj_set_width(nm, 170);
+        snprintf(num, sizeof(num), "%d.", i + 1);
+        lv_obj_t *num_lbl = th_label(row, num, th_font(22, TH_FONT_BOLD), TH_HEX_MUTED);
+        lv_obj_set_width(num_lbl, 28);
+        lv_obj_t *nm = th_label(row, nearby[i].name, th_font(17, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
+        lv_obj_set_width(nm, 220);
+        lv_label_set_long_mode(nm, LV_LABEL_LONG_CLIP);
         /* 1px vertical separator, Slint SET-04 style */
         lv_obj_t *sep = lv_obj_create(row);
         th_apply_flat(sep);
         lv_obj_set_style_bg_color(sep, th_color(0x5B6675), 0);
         lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
         lv_obj_set_size(sep, 2, 22);
-        lv_obj_t *ad = th_label(row, nearby[i].address, &lv_font_montserrat_16, TH_HEX_TEXT_2);
+        lv_obj_t *ad = th_label(row, nearby[i].address, th_font(17, TH_FONT_REGULAR), TH_HEX_TEXT_2);
         lv_obj_set_flex_grow(ad, 1);
-        ui_widgets_dot(row, nearby[i].driving ? TH_HEX_GREEN : TH_HEX_DOT_IDLE, 10);
-        lv_obj_t *more = th_button(row, "...", TH_BTN_SECONDARY, 44, 34);
+        ui_widgets_dot_state(row, nearby[i].driving, 10);
+        lv_obj_t *more = th_button(row, "...", TH_BTN_SECONDARY, 32, 32);
         lv_obj_add_event_cb(more, more_clicked, LV_EVENT_CLICKED, (void *)nearby[i].name);
     }
 
@@ -185,24 +184,24 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_set_width(fp_row, lv_pct(100));
     lv_obj_set_height(fp_row, 26);
     lv_obj_set_style_pad_column(fp_row, 12, 0);
-    th_label(fp_row, "Fingerprint", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    th_label(fp_row, "Fingerprint", th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(fp_row);
-    th_label(fp_row, backend_stub_self_fingerprint(), &lv_font_montserrat_14, TH_HEX_MUTED);
+    th_label(fp_row, backend_stub_self_fingerprint(), th_font(14, TH_FONT_REGULAR), TH_HEX_MUTED);
 
     lv_obj_t *ver_row = th_flat(adv);
     lv_obj_set_width(ver_row, lv_pct(100));
     lv_obj_set_height(ver_row, 26);
     lv_obj_set_style_pad_column(ver_row, 12, 0);
-    th_label(ver_row, "TheKVM LVGL UI (DESIGN C mock)", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    th_label(ver_row, "TheKVM LVGL UI (DESIGN C mock)", th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(ver_row);
-    th_label(ver_row, "screens only", &lv_font_montserrat_14, TH_HEX_FAINT);
+    th_label(ver_row, "screens only", th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
 
     lv_obj_t *lay_row = th_flat(adv);
     lv_obj_set_width(lay_row, lv_pct(100));
     lv_obj_set_height(lay_row, 44);
     lv_obj_set_style_pad_column(lay_row, 12, 0);
     lv_obj_set_style_align(lay_row, LV_ALIGN_CENTER, 0);
-    th_label(lay_row, "Nearby devices layout", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    th_label(lay_row, "Nearby devices layout", th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(lay_row);
     lv_obj_t *lay_dd = lv_dropdown_create(lay_row);
     lv_dropdown_set_options(lay_dd, "Stacked\nCommand bar\nGrid");
@@ -215,7 +214,7 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_set_height(log_row, 40);
     lv_obj_set_style_align(log_row, LV_ALIGN_CENTER, 0);
     lv_obj_set_style_pad_column(log_row, 12, 0);
-    th_label(log_row, "Logs", &lv_font_montserrat_16, TH_HEX_TEXT_2);
+    th_label(log_row, "Logs", th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     th_spacer(log_row);
     lv_obj_t *log_btn = th_button(log_row, "Refresh logs (mock)", TH_BTN_SECONDARY, 180, 38);
     lv_obj_add_event_cb(log_btn, logs_clicked, LV_EVENT_CLICKED, NULL);
@@ -234,14 +233,14 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
     lv_obj_set_width(guide_row, lv_pct(100));
     lv_obj_set_style_pad_column(guide_row, 12, 0);
     lv_obj_set_style_align(guide_row, LV_ALIGN_CENTER, 0);
-    th_label(guide_row, "Guide", &lv_font_montserrat_18, TH_HEX_TEXT);
+    th_label(guide_row, "Guide", th_font(18, TH_FONT_REGULAR), TH_HEX_TEXT);
     th_spacer(guide_row);
     lv_obj_t *gbtn = th_button(guide_row, "Open guide", TH_BTN_PRIMARY, 140, 40);
     lv_obj_add_event_cb(gbtn, guide_clicked, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *gnote = th_label(page,
         "A one-minute graphical tour: Both ways / Server / Client, how switching works, and multiple computers.",
-        &lv_font_montserrat_14, TH_HEX_FAINT);
+        th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(gnote, lv_pct(100));
     lv_label_set_long_mode(gnote, LV_LABEL_LONG_WRAP);
 

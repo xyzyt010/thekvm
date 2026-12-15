@@ -156,10 +156,12 @@ export global Theme {
     out property <color> accent-panel: dark ? #14532d : #d3efdd;
     out property <color> accent-border: dark ? #1f5136 : #86cfa2;
     out property <color> accent-text: dark ? #dcfce7 : #14532d;
-    // The cursor light, one semantic everywhere: green marks the
+    // The cursor light, one semantic everywhere: a BULLSEYE (grey
+    // outline ring + white inner dot with a clear gap) marks the
     // computer that currently has the cursor (local or peer, either
-    // direction); every other computer gets the static grey dot.
-    out property <color> dot-active: dark ? #22c55e : #15803d;
+    // direction); every other computer gets the empty grey ring
+    // alone. No green dots, no fully-filled dots.
+    out property <color> dot-active: dark ? #ffffff : #4b5563;
     out property <color> dot-idle: dark ? #8a8f98 : #8d949c;
 }
 
@@ -303,7 +305,7 @@ component RadarIcon inherits Rectangle {
     // Three rings, center dot, and the comet arm.
     Rectangle { x: 3px; y: 3px; width: 40px; height: 40px; border-radius: 20px; border-width: 1px; border-color: #22c55e55; }
     Rectangle { x: 10px; y: 10px; width: 26px; height: 26px; border-radius: 13px; border-width: 1px; border-color: #22c55e66; }
-    Rectangle { x: 18px; y: 18px; width: 10px; height: 10px; border-radius: 5px; background: #22c55e; }
+    Rectangle { x: 18px; y: 18px; width: 10px; height: 10px; border-radius: 5px; background: #ffffff; }
     if root.sweeping : Path {
         x: 3px;
         y: 3px;
@@ -943,7 +945,18 @@ component MonitorCard inherits Rectangle {
             width: 4px;
             height: 4px;
             border-radius: 2px;
-            background: root.cursor-active ? Theme.dot-active : Theme.dot-idle;
+            background: transparent;
+            border-color: Theme.dot-idle;
+            border-width: 1.5px;
+            Rectangle {
+                width: parent.width * 0.42;
+                height: parent.width * 0.42;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: self.width / 2;
+                background: Theme.dot-active;
+                visible: root.cursor-active;
+            }
         }
     }
     // Stand neck and base. The card is a fixed 160px wide, so the stand is
@@ -1998,7 +2011,7 @@ export component AppWindow inherits Window {
     callback apply-mesh();
     // Trusted peers with their fingerprints, shown only inside Advanced.
     in-out property <string> trusted-peers-advanced: "";
-    // Allowed connections (Settings): structured rows with a red trash
+    // Allowed devices (Settings): structured rows with a red trash
     // icon per computer, fed from the same peer book as Advanced.
     in-out property <[TrustedPeer]> trusted-peers: [];
     // Pending deletion: set to the peer's fingerprint on trash tap;
@@ -2156,23 +2169,29 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 10px;
+                // Cross-axis centring: Slint layouts top-align fixed-size
+                // children, and `alignment: center` only centres along
+                // the MAIN axis (see RoleDropdown note below). So centre
+                // by construction: 5px top/bottom padding centres the
+                // 24px button in the 34px strip, and every text gets the
+                // full inner height with centred glyphs.
+                padding-top: 5px;
+                padding-bottom: 5px;
                 spacing: 8px;
-                // Center every child on the banner's cross axis. Without
-                // this the fixed-height Start-service button hugged the
-                // top edge (layout default is start/stretch, not center)
-                // and read as permanently misaligned next to the text.
-                alignment: center;
                 // Fixed spinner slot: reserved in both states so the
                 // warning text never shifts when the spinner appears.
                 Rectangle {
                     width: 18px;
-                    height: 18px;
+                    height: parent.height;
                     if root.service-starting : SpinnerArc {
+                        x: 0px;
+                        y: (parent.height - 18px) / 2;
                         diameter: 18px;
                         tick: root.spinner-tick;
                     }
                 }
                 Text {
+                    height: parent.height;
                     text: root.service-starting ? "Starting background service…" : "⚠ Background service is offline";
                     color: Theme.dark ? #fbbf24 : #92400e;
                     font-size: 15px;
@@ -2181,6 +2200,7 @@ export component AppWindow inherits Window {
                     overflow: elide;
                 }
                 Text {
+                    height: parent.height;
                     text: root.service-starting ? "waiting for the daemon" : "the link cannot work until it is running";
                     color: Theme.dark ? #fcd34d : #a16207;
                     font-size: 15px;
@@ -2253,7 +2273,7 @@ export component AppWindow inherits Window {
                     }
                     Rectangle {
                         x: parent.width - 138px;
-                        y: 3px;
+                        y: 7px;
                         width: 126px;
                         height: 38px;
                         border-radius: 9px;
@@ -2420,7 +2440,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     KvmButton {
-                                        text: session-active ? "Disconnect" : "Connect";
+                                        text: session-active ? (session-verified ? "Disconnect" : "Connecting…") : "Connect";
                                         primary: !session-active;
                                         btn-width: 118px;
                                         btn-height: 36px;
@@ -2467,7 +2487,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 KvmButton {
-                                    text: session-active ? "Disconnect" : "Connect";
+                                    text: session-active ? (session-verified ? "Disconnect" : "Connecting…") : "Connect";
                                     primary: !session-active;
                                     btn-width: 118px;
                                     btn-height: 36px;
@@ -2520,7 +2540,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 KvmButton {
-                                    text: session-active ? "Disconnect" : "Connect";
+                                    text: session-active ? (session-verified ? "Disconnect" : "Connecting…") : "Connect";
                                     primary: !session-active;
                                     btn-width: 118px;
                                     btn-height: 82px;
@@ -2594,8 +2614,25 @@ export component AppWindow inherits Window {
                     // the link is verified.
                     // Same grid as every connected-peer row below (dot
                     // column 20px, number column 28px, label after):
-                    // This computer is number 1, so all names start on
+                    // This computer is number 0, peers follow 1, 2, …, names start on
                     // one vertical line and the section reads as a unit.
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 1px;
+                        alignment: start;
+                        connected-heading := Text {
+                            text: "Devices";
+                            color: Theme.text;
+                            font-size: 20px;
+                            font-weight: 400;
+                            horizontal-alignment: left;
+                        }
+                        Rectangle {
+                            width: connected-heading.preferred-width;
+                            height: 2px;
+                            background: Theme.accent;
+                        }
+                    }
                     HorizontalLayout {
                         vertical-stretch: 0;
                         height: 40px;
@@ -2610,13 +2647,24 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                                background: transparent;
+                                border-color: Theme.dot-idle;
+                                border-width: 1.5px;
+                                Rectangle {
+                                    width: parent.width * 0.42;
+                                    height: parent.width * 0.42;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: self.width / 2;
+                                    background: Theme.dot-active;
+                                    visible: root.local-cursor-active;
+                                }
                             }
                         }
                         Text {
                             width: 28px;
                             height: parent.height;
-                            text: "1.";
+                            text: "0.";
                             color: Theme.muted;
                             font-size: 18px;
                             font-weight: 700;
@@ -2633,26 +2681,9 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-                    VerticalLayout {
-                        vertical-stretch: 0;
-                        spacing: 1px;
-                        alignment: start;
-                        connected-heading := Text {
-                            text: "Connected Computers";
-                            color: Theme.text;
-                            font-size: 20px;
-                            font-weight: 400;
-                            horizontal-alignment: left;
-                        }
-                        Rectangle {
-                            width: connected-heading.preferred-width;
-                            height: 2px;
-                            background: Theme.accent;
-                        }
-                    }
                     // Only CONNECTED desktop computers are listed
                     // here, numbered exactly as Ctrl+Shift+<number>
-                    // sees them (trusted order, This computer = 1).
+                    // sees them (trusted order, This computer = 0).
                     // Saved/remembered computers live in Settings;
                     // connecting or idle ones never appear here.
                     for peer[i] in root.connected-peers : HorizontalLayout {
@@ -2671,7 +2702,18 @@ export component AppWindow inherits Window {
                                 border-radius: 5px;
                                 // Green only while this computer is driving
                                 // that peer; every other computer is grey.
-                                background: peer.driving ? Theme.dot-active : Theme.dot-idle;
+                                background: transparent;
+                                border-color: Theme.dot-idle;
+                                border-width: 1.5px;
+                                Rectangle {
+                                    width: parent.width * 0.42;
+                                    height: parent.width * 0.42;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: self.width / 2;
+                                    background: Theme.dot-active;
+                                    visible: peer.driving;
+                                }
                             }
                         }
                         Text {
@@ -2719,9 +2761,20 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                // Green while this machine drives any peer,
-                                // grey when the cursor is elsewhere.
-                                background: root.outbound-driving ? Theme.dot-active : Theme.dot-idle;
+                                // Filled while this machine drives any peer,
+                                // hollow grey when the cursor is elsewhere.
+                                background: transparent;
+                                border-color: Theme.dot-idle;
+                                border-width: 1.5px;
+                                Rectangle {
+                                    width: parent.width * 0.42;
+                                    height: parent.width * 0.42;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: self.width / 2;
+                                    background: Theme.dot-active;
+                                    visible: root.outbound-driving;
+                                }
                             }
                         }
                         Text {
@@ -2760,41 +2813,27 @@ export component AppWindow inherits Window {
                     // as one list.
                     if root.android-live-count > 0 : VerticalLayout {
                         vertical-stretch: 0;
-                        spacing: 6px;
-                        padding-top: 4px;
-                        Text {
+                        spacing: 4px;
+                        padding-top: 6px;
+                        for row in root.connected-androids : HorizontalLayout {
                             vertical-stretch: 0;
-                            text: "Android controllers";
-                            color: Theme.text;
-                            font-size: 20px;
-                            font-weight: 800;
-                            vertical-alignment: center;
-                            horizontal-alignment: left;
-                        }
-                        for name in root.connected-androids : HorizontalLayout {
-                            vertical-stretch: 0;
-                            height: 32px;
+                            height: 28px;
                             spacing: 8px;
                             alignment: start;
-                            Rectangle {
-                                width: 24px;
-                                height: 32px;
-                                Rectangle {
-                                    x: 0px;
-                                    y: 11px;
-                                    width: 10px;
-                                    height: 10px;
-                                    border-radius: 5px;
-                                    background: #facc15;
-                                }
-                            }
-                            Rectangle { width: 22px; }
                             Text {
                                 height: parent.height;
-                                text: name;
-                                color: Theme.text;
-                                font-size: 14px;
-                                font-weight: 600;
+                                text: "-";
+                                color: Theme.faint;
+                                font-size: 16px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                height: parent.height;
+                                text: row;
+                                color: Theme.text-2;
+                                font-size: 15px;
+                                font-weight: 400;
                                 overflow: elide;
                                 vertical-alignment: center;
                             }
@@ -3121,11 +3160,11 @@ export component AppWindow inherits Window {
                     spacing: 12px;
 
                     // This computer line, then live computers only. Saved pairings
-                    // stay below under "Allowed connections" so rename /
+                    // stay below under "Allowed devices" so rename /
                     // inspect / remove still have a home.
                     // Same grid as every connected-peer row below (dot
                     // column 20px, number column 28px, label after):
-                    // This computer is number 1, so all names start on
+                    // This computer is number 0, peers follow 1, 2, …, names start on
                     // one vertical line and the section reads as a unit.
                     HorizontalLayout {
                         vertical-stretch: 0;
@@ -3141,13 +3180,24 @@ export component AppWindow inherits Window {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: root.local-cursor-active ? Theme.dot-active : Theme.dot-idle;
+                                background: transparent;
+                                border-color: Theme.dot-idle;
+                                border-width: 1.5px;
+                                Rectangle {
+                                    width: parent.width * 0.42;
+                                    height: parent.width * 0.42;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: self.width / 2;
+                                    background: Theme.dot-active;
+                                    visible: root.local-cursor-active;
+                                }
                             }
                         }
                         Text {
                             width: 28px;
                             height: parent.height;
-                            text: "1.";
+                            text: "0.";
                             color: Theme.muted;
                             font-size: 18px;
                             font-weight: 700;
@@ -3169,7 +3219,7 @@ export component AppWindow inherits Window {
                         height: 36px;
                         spacing: 8px;
                         Text {
-                            text: "Allowed connections";
+                            text: "Allowed devices";
                             color: Theme.text-2;
                             font-size: 18px;
                             font-weight: 700;
@@ -3301,7 +3351,18 @@ export component AppWindow inherits Window {
                                         width: 8px;
                                         height: 8px;
                                         border-radius: 4px;
-                                        background: peer.active ? Theme.dot-active : Theme.dot-idle;
+                                        background: transparent;
+                                        border-color: Theme.dot-idle;
+                                        border-width: 1.5px;
+                                        Rectangle {
+                                            width: parent.width * 0.42;
+                                            height: parent.width * 0.42;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: self.width / 2;
+                                            background: Theme.dot-active;
+                                            visible: peer.active;
+                                        }
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
@@ -4104,7 +4165,7 @@ export component AppWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
 
-                    // Allowed connections (also reachable from General): one
+                    // Allowed devices (also reachable from General): one
                     // 36px line — title, scan, add. The scan control turns
                     // into the donut in place while a scan runs.
                     HorizontalLayout {
@@ -4112,7 +4173,7 @@ export component AppWindow inherits Window {
                         height: 36px;
                         spacing: 8px;
                         Text {
-                            text: "Allowed connections";
+                            text: "Allowed devices";
                             color: Theme.text;
                             font-size: 17px;
                             font-weight: 700;
@@ -4244,7 +4305,18 @@ export component AppWindow inherits Window {
                                         width: 8px;
                                         height: 8px;
                                         border-radius: 4px;
-                                        background: peer.active ? Theme.dot-active : Theme.dot-idle;
+                                        background: transparent;
+                                        border-color: Theme.dot-idle;
+                                        border-width: 1.5px;
+                                        Rectangle {
+                                            width: parent.width * 0.42;
+                                            height: parent.width * 0.42;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: self.width / 2;
+                                            background: Theme.dot-active;
+                                            visible: peer.active;
+                                        }
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
@@ -5224,7 +5296,7 @@ export component AppWindow inherits Window {
                                 ToggleSwitch { checked: true; enabled: false; }
                             }
                             Text { text: "Both axes on = full spatial crossing in all four directions. Turn one off to keep crossings left/right only, or up/down only. With wrap on, pushing off a bare outer edge (right of 2 or 4, bottom of 3 or 4) re-enters the opposite edge of that row or column; wrap off clamps at the edge like a real desk."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
-                            Text { text: "Ctrl+Shift+1 returns control to this computer instantly. Ctrl+Shift+2, 3, 4... jump straight to the 2nd, 3rd, 4th connected computer (This computer is always 1)."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Ctrl+Shift+0 returns control to this computer instantly. Ctrl+Shift+1, 2, 3... jump straight to the 1st, 2nd, 3rd connected computer (This computer is always 0)."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "An Android phone can also drive a computer: connect it like any other device and use its trackpad. On the phone, a two-finger horizontal swipe crosses control to the next connected computer."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
                         }
 
@@ -5234,7 +5306,7 @@ export component AppWindow inherits Window {
                             Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 27px; font-weight: 800; wrap: word-wrap; }
                             Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "Lock & login screens: the \"Control login, lock and startup screens\" switch (Settings > General) lets a linked computer reach this one even at the login screen | off by default."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
-                            Text { text: "Stuck feeling? Ctrl+Shift+1 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Stuck feeling? Ctrl+Shift+0 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
                             Text { text: "That is everything. Press Start | the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
                         }
@@ -5543,14 +5615,23 @@ export component AppWindow inherits Window {
                                     overflow: elide;
                                 }
                                 // Cursor light on every node, self included:
-                                // green where the pointer is, grey elsewhere.
+                                // filled where the pointer is, hollow grey elsewhere.
                                 Rectangle {
                                     x: 98px; y: 6px;
                                     width: 8px; height: 8px;
                                     border-radius: 4px;
-                                    background: node.is-self
-                                        ? (root.local-cursor-active ? Theme.dot-active : Theme.dot-idle)
-                                        : (root.peer-cursor-active(node.fingerprint) ? Theme.dot-active : Theme.dot-idle);
+                                    background: transparent;
+                                    border-color: Theme.dot-idle;
+                                    border-width: 1.5px;
+                                    Rectangle {
+                                        width: parent.width * 0.42;
+                                        height: parent.width * 0.42;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: self.width / 2;
+                                        background: Theme.dot-active;
+                                        visible: (node.is-self ? root.local-cursor-active : root.peer-cursor-active(node.fingerprint));
+                                    }
                                 }
                             }
                         }

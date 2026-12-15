@@ -20,6 +20,11 @@
 /* Create the LVGL display + owned framebuffer. Returns the display. */
 lv_display_t *driver_offscreen_init(int32_t w, int32_t h);
 
+/* Resize the framebuffer + LVGL resolution in place (SDL window
+ * resize / DPI change). Returns the display, or NULL on failure
+ * (old buffers kept). */
+lv_display_t *driver_offscreen_resize(int32_t w, int32_t h);
+
 int32_t driver_offscreen_width(void);
 int32_t driver_offscreen_height(void);
 const uint32_t *driver_offscreen_pixels(void);
