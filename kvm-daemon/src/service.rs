@@ -5174,6 +5174,34 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     Some(RemoteSignal::Handoff(_)) => {
                         tracing::debug!("ignoring handoff on a parked drive stream");
                     }
+                    Some(RemoteSignal::DragFeedback { transfer_id, accepted }) => {
+                        if let Some(session) =
+                            signal_session(from_active, &mut active, &mut parked)
+                        {
+                            if let Err(error) = session
+                                .drag_session
+                                .feedback(transfer_id, accepted, Instant::now())
+                            {
+                                tracing::debug!(?error, transfer_id, "drag bridge: stale feedback ignored");
+                            }
+                        }
+                    }
+                    Some(RemoteSignal::DragCancel { transfer_id }) => {
+                        if let Some(session) =
+                            signal_session(from_active, &mut active, &mut parked)
+                        {
+                            match session.drag_session.cancel(transfer_id) {
+                                Ok(outcome) => tracing::info!(
+                                    ?outcome,
+                                    "drag bridge: receiver cancelled our drag"
+                                ),
+                                Err(error) => tracing::debug!(
+                                    ?error, transfer_id,
+                                    "drag bridge: stale cancel ignored"
+                                ),
+                            }
+                        }
+                    }
                     Some(RemoteSignal::Progress) => {
                         // Peer-app heartbeat: the episode stream is alive
                         // end-to-end. The only signal separating a healthy
@@ -6426,6 +6454,18 @@ struct TopologySession {
     /// streams that never drove skip the end-of-episode census line so the
     /// journal never shows a phantom drive.
     handed_off: bool,
+    /// Peer negotiated the drag-and-drop bridge: held-button edge
+    /// crossings may initiate a bridge drag (see maybe_begin_bridge_drag).
+    peer_drag_bridge: bool,
+    /// Driver-side drag state for this session (feedback folds in via
+    /// RemoteSignal; begun at a held-button handoff, ended on drop,
+    /// Escape, return-home or teardown).
+    drag_session: crate::drag::DragSession,
+    /// Next drag transfer id (per-session monotonic, never zero).
+    drag_next_id: u64,
+    /// Last DragPosition sent (receiver logical coords + stamp) for
+    /// the motion throttle in the Forward arm.
+    drag_last_position_sent: Option<(i32, i32, std::time::Instant)>,
 }
 
 #[derive(Debug, Clone)]
@@ -6511,6 +6551,16 @@ enum RemoteSignal {
     ClipboardFilesEnd {
         revision: u64,
         files: u32,
+    },
+    /// Drag-bridge receiver verdict for our outgoing drag (folded
+    /// into the session's DragSession on receipt).
+    DragFeedback {
+        transfer_id: u64,
+        accepted: bool,
+    },
+    /// Receiver aborted our outgoing drag (timeout/link hygiene).
+    DragCancel {
+        transfer_id: u64,
     },
     Closed,
     /// The peer app answered a keep-alive Ping: the episode stream is
@@ -7952,6 +8002,164 @@ fn peer_drive_is_active(driving: bool, last_input_age_ms: Option<u64>) -> bool {
     driving && last_input_age_ms.is_some_and(|age| age <= PEER_DRIVE_FRESH_MS)
 }
 
+/// HID keyboard usage for Escape (page 0x07, usage 0x29): while a
+/// bridge drag is active on the driver, Escape aborts it locally
+/// (consumed here, never forwarded) — the receiver cancels its loop
+/// on our DragCancel, and the source Explorer drag ends with the
+/// physical button release that follows.
+const HID_ESCAPE: HidUsage = 0x29;
+
+/// Drag-bridge driver initiation (phase 2c, Windows source): when an
+/// edge crossing opens with the left button held, ask the OS which
+/// files the user is dragging (Explorer selection under the cursor)
+/// and, if the peer negotiated the bridge, transfer them as the drag
+/// payload BEFORE any position can be accepted. Every failure —
+/// no Explorer window, no selection, over the byte cap, peer without
+/// the bridge — leaves the drive exactly as it was (plain forwarded
+/// input); initiation never blocks or breaks a crossing.
+#[cfg(target_os = "windows")]
+async fn maybe_begin_bridge_drag(session: &mut TopologySession, max_bytes: u64) {
+    if !session.peer_drag_bridge || session.drag_session.is_active() {
+        return;
+    }
+    let Some((cursor_x, cursor_y)) = kvm_platform::capture::current_cursor_position()
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let Some(paths) =
+        kvm_platform::drag_source::explorer_selection_at(cursor_x as i32, cursor_y as i32)
+    else {
+        return;
+    };
+    if paths.is_empty() || paths.len() > 64 {
+        return;
+    }
+    let mut total: u64 = 0;
+    for path in &paths {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        total = total.saturating_add(meta.len());
+        if total > max_bytes {
+            tracing::info!(
+                total,
+                max_bytes,
+                "drag bridge: source selection over the transfer cap; not initiating"
+            );
+            return;
+        }
+    }
+    let transfer_id = session.drag_next_id;
+    session.drag_next_id = session.drag_next_id.wrapping_add(1);
+    if session.drag_next_id == 0 {
+        session.drag_next_id = 1;
+    }
+    if session
+        .drag_session
+        .begin(transfer_id, vec!["text/uri-list".into()], Instant::now())
+        .is_err()
+    {
+        return;
+    }
+    match send_drag_payload(&mut session.send, transfer_id, &paths, max_bytes).await {
+        Ok(()) => {
+            session.drag_last_position_sent = None;
+            tracing::info!(
+                transfer_id,
+                files = paths.len(),
+                bytes = total,
+                "drag bridge: initiated; payload sent, awaiting receiver staging"
+            );
+        }
+        Err(error) => {
+            let _ = session.drag_session.cancel(transfer_id);
+            let _ = write_frame(&mut session.send, &WireMessage::DragCancel { transfer_id })
+                .await;
+            tracing::warn!(%error, transfer_id, "drag bridge: payload send failed; drag aborted, drive continues");
+        }
+    }
+}
+
+/// Send one drag's file payload: DragBegin, then per file
+/// DragFileStart/Chunks(base64)/End (clipboard-file shaped, bounded
+/// by the same per-link cap), then DragFilesEnd. The receiver stages
+/// fail-closed; a mismatch there refuses the whole drag.
+#[cfg(target_os = "windows")]
+async fn send_drag_payload(
+    send: &mut quinn::SendStream,
+    transfer_id: u64,
+    paths: &[std::path::PathBuf],
+    max_bytes: u64,
+) -> Result<()> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    const CHUNK: usize = 32 * 1024;
+    write_frame(
+        send,
+        &WireMessage::DragBegin {
+            transfer_id,
+            formats: vec!["text/uri-list".into()],
+        },
+    )
+    .await?;
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .context("drag source path has no file name")?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            anyhow::bail!("drag source file grew past the transfer cap");
+        }
+        let chunks = bytes.len().div_ceil(CHUNK) as u32;
+        write_frame(
+            send,
+            &WireMessage::DragFileStart {
+                transfer_id,
+                name: name.clone(),
+                total_bytes: bytes.len() as u64,
+                chunks,
+            },
+        )
+        .await?;
+        for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+            write_frame(
+                send,
+                &WireMessage::DragFileChunk {
+                    transfer_id,
+                    name: name.clone(),
+                    index: index as u32,
+                    data: base64::engine::general_purpose::STANDARD.encode(chunk),
+                },
+            )
+            .await?;
+        }
+        write_frame(
+            send,
+            &WireMessage::DragFileEnd {
+                transfer_id,
+                name,
+            },
+        )
+        .await?;
+    }
+    write_frame(
+        send,
+        &WireMessage::DragFilesEnd {
+            transfer_id,
+            files: paths.len() as u32,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn handle_topology_event(
     mut captured: CapturedEvent,
     context: TopologyEventContext<'_>,
@@ -8482,6 +8690,27 @@ async fn handle_topology_event(
             // probe_inbound_yield): any event routed to the peer proves
             // this drive is live, not stalled.
             *last_outbound_input = Some(std::time::Instant::now());
+            // Bridge drag Escape: abort locally and remotely, consume
+            // the key (never forwarded mid-drag).
+            if session.drag_session.is_active() {
+                if let InputEvent::Key(key) = event {
+                    if key.pressed && key.usage == HID_ESCAPE {
+                        let transfer_id = session
+                            .drag_session
+                            .transfer_id()
+                            .expect("active checked above");
+                        let _ = session.drag_session.cancel(transfer_id);
+                        session.drag_last_position_sent = None;
+                        let _ = write_frame(
+                            &mut session.send,
+                            &WireMessage::DragCancel { transfer_id },
+                        )
+                        .await;
+                        tracing::info!(transfer_id, "drag bridge: Escape aborted the drag");
+                        return Ok(());
+                    }
+                }
+            }
             // Pinch gestures expand-or-pass HERE, per this session's peer
             // capability (see `pinch_for_send`): capable peers get raw
             // gestures with no synthetic modifier anywhere; older peers
@@ -8592,6 +8821,64 @@ async fn handle_topology_event(
                         | InputEvent::Wheel(_)
                         | InputEvent::SmoothWheel { .. }
                 );
+                // Bridge drag motion/drop signalling (rides ahead of
+                // the input event it describes; Drag* frames do not
+                // consume input sequence numbers):
+                // - Left release while a drag is active: DragDrop
+                //   first, then the release itself forwards below
+                //   (its injection ends the receiver's OLE loop).
+                // - Motion while active: throttled DragPosition in
+                //   receiver logical coords (the receiver answers
+                //   accepted only while its loop runs).
+                if session.drag_session.is_active() {
+                    let drag_id = session
+                        .drag_session
+                        .transfer_id()
+                        .expect("active checked above");
+                    if matches!(
+                        outgoing,
+                        InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            pressed: false
+                        }
+                    ) {
+                        let _ = write_frame(
+                            &mut session.send,
+                            &WireMessage::DragDrop {
+                                transfer_id: drag_id,
+                            },
+                        )
+                        .await;
+                        let _ = session.drag_session.drop(drag_id);
+                        session.drag_last_position_sent = None;
+                    } else if matches!(outgoing, InputEvent::MouseMove { .. }) {
+                        let (px, py) = router.cursor_position();
+                        let (px, py) = (px as i32, py as i32);
+                        let due = session.drag_last_position_sent.is_none_or(|(lx, ly, at)| {
+                            at.elapsed() >= Duration::from_millis(50)
+                                || (lx - px).abs() > 4
+                                || (ly - py).abs() > 4
+                        });
+                        if due
+                            && session
+                                .drag_session
+                                .position(drag_id, Instant::now())
+                                .is_ok()
+                        {
+                            let _ = write_frame(
+                                &mut session.send,
+                                &WireMessage::DragPosition {
+                                    transfer_id: drag_id,
+                                    x: px,
+                                    y: py,
+                                },
+                            )
+                            .await;
+                            session.drag_last_position_sent =
+                                Some((px, py, Instant::now()));
+                        }
+                    }
+                }
                 *sequence = sequence.wrapping_add(1);
                 // Pointer motion rides the UDP fast path when negotiated
                 // (encrypted datagrams on their own socket — no stream,
@@ -8760,6 +9047,22 @@ async fn handle_topology_event(
                     // UI noticed the exit and redialled. Suppression first
                     // (see yield_drive_to_inbound), teardown after.
                     tracing::warn!(%error, "topology episode send failed; control is local");
+                    // Bridge drag dies with the episode: tell the
+                    // receiver (bounded) so its loop cancels instead
+                    // of timing out against a held button.
+                    if let Some(session) = active.as_mut() {
+                        if let Some(drag_id) = session.drag_session.transfer_id() {
+                            let _ = session.drag_session.cancel(drag_id);
+                            let _ = write_frame_bounded(
+                                &mut session.send,
+                                &WireMessage::DragCancel {
+                                    transfer_id: drag_id,
+                                },
+                                Duration::from_millis(300),
+                            )
+                            .await;
+                        }
+                    }
                     release_suppression(capture_control, Some(&mut *suppression_requested));
                     let session = active.take().expect("active session exists");
                     let target = session.target;
@@ -8819,6 +9122,24 @@ async fn handle_topology_event(
             // release is routed locally and never reaches the peer. Send
             // ReleaseAll now (bounded), so a half-dead stream cannot gate
             // the homecoming (suppression is already released above).
+            // A bridge drag does not survive the trip home: cancel it
+            // remotely first (the ReleaseAll below would free the
+            // receiver's buttons but leave its session believing a
+            // drag is live until the 2s timeout).
+            if let Some(session) = active.as_mut() {
+                if let Some(drag_id) = session.drag_session.transfer_id() {
+                    let _ = session.drag_session.cancel(drag_id);
+                    session.drag_last_position_sent = None;
+                    let _ = write_frame_bounded(
+                        &mut session.send,
+                        &WireMessage::DragCancel {
+                            transfer_id: drag_id,
+                        },
+                        Duration::from_millis(300),
+                    )
+                    .await;
+                }
+            }
             let mut release_poisoned = false;
             if let Some(session) = active.as_mut() {
                 release_poisoned = write_frame_bounded(
@@ -8978,6 +9299,10 @@ async fn handle_topology_event(
                 return Ok(());
             }
             let snapshot = capture_control.snapshot();
+            // Held-button state for bridge-drag initiation below:
+            // snapshot.state is MOVED into the episode open, so the
+            // Left-held verdict must be taken now.
+            let left_held = snapshot.state.pressed_buttons.contains(&MouseButton::Left);
             let opened_at = std::time::Instant::now();
             // Parked-stream reuse: a crossing on the live drive stream
             // costs one Handoff frame (~0ms on LAN), never a dial. Falls
@@ -9159,6 +9484,16 @@ async fn handle_topology_event(
                 adopt_peer_geometry(router, target_geometry_fp.as_deref(), session.peer_geometry);
                 router.set_overshoot_entry(session.peer_overshoot_entry);
                 *active = Some(session);
+                // Held-button crossing on Windows: if the user is
+                // dragging Explorer files, begin the bridge drag now
+                // (payload rides before positions; plain drive on any
+                // miss). See maybe_begin_bridge_drag.
+                #[cfg(target_os = "windows")]
+                if left_held {
+                    if let Some(session) = active.as_mut() {
+                        maybe_begin_bridge_drag(session, clipboard_max_bytes).await;
+                    }
+                }
                 arm_motion_trace();
                 // Baseline the inbound-while-driving signal for this
                 // drive: only growth past this point means the peer is
@@ -10022,6 +10357,10 @@ fn spawn_episode_driver(
         peer_smooth: capabilities.smooth_scroll,
         peer_pinch: capabilities.pinch_zoom,
         peer_overshoot_entry: capabilities.overshoot_entry,
+        peer_drag_bridge: capabilities.drag_bridge,
+        drag_session: crate::drag::DragSession::default(),
+        drag_next_id: 1,
+        drag_last_position_sent: None,
         pinch_held: false,
         peer_geometry: capabilities.screen_geometry,
         handed_off: false,
@@ -10245,6 +10584,18 @@ async fn drain_peer_responses(
             }
             WireMessage::ClipboardEnd { revision } => {
                 let _ = signal.send(RemoteSignal::ClipboardEnd { revision });
+            }
+            WireMessage::DragFeedback {
+                transfer_id,
+                accepted,
+            } => {
+                let _ = signal.send(RemoteSignal::DragFeedback {
+                    transfer_id,
+                    accepted,
+                });
+            }
+            WireMessage::DragCancel { transfer_id } => {
+                let _ = signal.send(RemoteSignal::DragCancel { transfer_id });
             }
             WireMessage::Pong { .. } => {
                 let _ = signal.send(RemoteSignal::Progress);
@@ -13182,10 +13533,10 @@ async fn run_capture_stream(
     // Open chunked-paste assembly for this stream (see
     // ClipboardAssembly): bounded by the configured cap.
     let mut clipboard_assembly = ClipboardAssembly::default();
-    // Outgoing drag state (phase 1 wired; a local drag initiator and
-    // the OS impersonation land in phase 2). Feedback/cancel frames
-    // from the receiver are folded in below; the session timeout is
-    // ticked on the keep-alive arm.
+    // Outgoing drag state for this legacy direct stream (feedback /
+    // cancel folding only; initiation lives in the topology driver,
+    // see maybe_begin_bridge_drag). The session timeout is ticked on
+    // the keep-alive arm.
     let mut drag_session = crate::drag::DragSession::default();
     // Open chunked-IMAGE assembly (see ImageAssembly): same cap.
     let mut image_assembly = ImageAssembly::default();
@@ -15236,22 +15587,21 @@ async fn handle_connection(
             }
             let mut lease_check = tokio::time::interval(Duration::from_secs(5));
             lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Drag-bridge session for this episode (phase 1 wired:
-            // state machine + timeout/cancel safety; the OS drop
-            // target lands in phase 2, so feedback stays not-accepted
-            // and a drop only releases buttons). Ticked on its own
-            // 250ms arm so the 2s timeout is enforced promptly.
+            // Drag-bridge session for this episode (phase 2c: state
+            // machine + helper-hosted OLE loop; feedback accepts only
+            // while that loop runs). Ticked on its own 250ms arm so
+            // the 2s timeout is enforced promptly.
             let mut drag_session = crate::drag::DragSession::default();
             let mut drag_tick = tokio::time::interval(Duration::from_millis(250));
             drag_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Incoming drag payload assembly + the Windows DoDragDrop
-            // loop thread (spawned once staging completes).
+            // loop (phase 2c: owned by the interactive-desktop helper
+            // or the native injector, never this service process).
+            // `drag_loop_id` names the transfer whose loop runs;
+            // `drag_accepted_id` the transfer DragFeedback may accept.
             let mut drag_staging: Option<crate::drag::DragStaging> = None;
-            #[cfg(target_os = "windows")]
-            type DragLoopHandle = kvm_platform::ole_drop::DragLoop;
-            #[cfg(not(target_os = "windows"))]
-            type DragLoopHandle = ();
-            let mut drag_thread: Option<(u64, DragLoopHandle)> = None;
+            let mut drag_loop_id: Option<u64> = None;
+            let mut drag_accepted_id: Option<u64> = None;
             // Hot-path stall detector for the receiver: a blocking injector
             // write or a wedged clipboard apply shows up as a gap between
             // loop iterations, logged with its size instead of being felt
@@ -15770,12 +16120,15 @@ async fn handle_connection(
                             WireMessage::DragPosition { transfer_id, x, y } => {
                                 match drag_session.position(transfer_id, Instant::now()) {
                                     Ok(()) => {
-                                        // Accepted once the payload is fully
-                                        // staged (the DoDragDrop loop then
-                                        // owns the real OS negotiation).
-                                        let accepted = drag_staging
-                                            .as_ref()
-                                            .is_some_and(|s| s.is_complete());
+                                        // Accepted only once the payload is
+                                        // staged AND the receiver's OLE loop
+                                        // is actually running (helper on the
+                                        // interactive desktop): staging alone
+                                        // must never promise a drop.
+                                        let accepted = drag_accepted_id == Some(transfer_id)
+                                            && drag_staging
+                                                .as_ref()
+                                                .is_some_and(|s| s.is_complete());
                                         write_frame(
                                             &mut send,
                                             &WireMessage::DragFeedback {
@@ -15807,8 +16160,12 @@ async fn handle_connection(
                                     Ok(outcome) => {
                                         tracing::info!(
                                             ?outcome,
-                                            "drag bridge: drop received (phase 1: no OS drop; releasing held buttons)"
+                                            "drag bridge: drop received; releasing held buttons (the OLE loop ends on the release)"
                                         );
+                                        if drag_loop_id == Some(transfer_id) {
+                                            drag_loop_id = None;
+                                            drag_accepted_id = None;
+                                        }
                                         injector.release_all()?;
                                     }
                                     Err(error) => tracing::debug!(
@@ -15824,11 +16181,12 @@ async fn handle_connection(
                                             ?outcome,
                                             "drag bridge: peer cancelled the drag; releasing held buttons"
                                         );
-                                        injector.release_all()?;
-                                        #[cfg(target_os = "windows")]
-                                        if drag_thread.is_some() {
-                                            drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
+                                        if drag_loop_id == Some(transfer_id) {
+                                            injector.drag_cancel(transfer_id);
+                                            drag_loop_id = None;
+                                            drag_accepted_id = None;
                                         }
+                                        injector.release_all()?;
                                     }
                                     Err(error) => tracing::debug!(
                                         ?error, transfer_id,
@@ -15880,22 +16238,26 @@ async fn handle_connection(
                                 match result {
                                     Some(Ok(true)) => {
                                         tracing::info!(transfer_id, files, "drag bridge: payload staged byte-exact");
-                                        // NOTE: DoDragDrop must run on the
-                                        // interactive desktop; the service-side
-                                        // spawn here is the phase-2a wiring and
-                                        // phase 2b moves the loop into the
-                                        // user-session helper alongside injection.
+                                        // Phase 2c placement: DoDragDrop runs
+                                        // on the interactive desktop — the
+                                        // default-desktop helper (service
+                                        // mode) or this process's injector
+                                        // (native mode) — never in Session 0.
                                         #[cfg(target_os = "windows")]
-                                        if drag_thread.is_none() {
+                                        if drag_loop_id.is_none() {
                                             if let Some(st) = &drag_staging {
                                                 let paths = st.paths();
-                                                drag_thread = Some((
-                                                    transfer_id,
-                                                    kvm_platform::ole_drop::spawn_do_drag_drop(paths),
-                                                ));
-                                                tracing::info!(transfer_id, "drag bridge: DoDragDrop loop started");
+                                                if injector.drag_start(transfer_id, paths) {
+                                                    drag_loop_id = Some(transfer_id);
+                                                    drag_accepted_id = Some(transfer_id);
+                                                    tracing::info!(transfer_id, "drag bridge: DoDragDrop loop started on the interactive desktop");
+                                                } else {
+                                                    tracing::warn!(transfer_id, "drag bridge: no interactive-desktop drag loop started; positions stay unaccepted");
+                                                }
                                             }
                                         }
+                                        #[cfg(not(target_os = "windows"))]
+                                        let _ = transfer_id;
                                     }
                                     Some(Ok(false)) => {}
                                     Some(Err(error)) => tracing::warn!(
@@ -16760,20 +17122,30 @@ async fn handle_connection(
                     }
                     _ = drag_tick.tick() => {
                         // Reap a finished DoDragDrop loop (drop or cancel
-                        // completed locally by OLE).
-                        #[cfg(target_os = "windows")]
-                        if drag_thread
-                            .as_ref()
-                            .is_some_and(|(_, h)| h.is_finished())
-                        {
-                            let (finished_id, handle) = drag_thread.take().unwrap();
-                            let effect = handle.join();
-                            tracing::info!(
-                                transfer_id = finished_id, effect,
-                                "drag bridge: DoDragDrop loop finished"
-                            );
-                            if drag_session.transfer_id() == Some(finished_id) {
-                                let _ = drag_session.drop(finished_id);
+                        // completed locally by OLE): poll the loop owner
+                        // (helper/native) only while one is running.
+                        if let Some(active_id) = drag_loop_id {
+                            if let Some((state_id, running, effect)) =
+                                injector.drag_take_state()
+                            {
+                                if state_id == active_id && !running {
+                                    drag_loop_id = None;
+                                    drag_accepted_id = None;
+                                    tracing::info!(
+                                        transfer_id = active_id, effect,
+                                        "drag bridge: DoDragDrop loop finished"
+                                    );
+                                    if drag_session.transfer_id() == Some(active_id) {
+                                        if effect == 1 {
+                                            let _ = drag_session.drop(active_id);
+                                        } else {
+                                            let _ = drag_session.cancel(active_id);
+                                        }
+                                        if let Err(error) = injector.release_all() {
+                                            tracing::warn!(%error, "drag bridge: button release after loop end failed");
+                                        }
+                                    }
+                                }
                             }
                         }
                         if let Some(crate::drag::DragOutcome::TimedOut { transfer_id }) =
@@ -16791,9 +17163,10 @@ async fn handle_connection(
                             if let Err(error) = injector.release_all() {
                                 tracing::warn!(%error, "drag bridge: button release after timeout failed");
                             }
-                            #[cfg(target_os = "windows")]
-                            if drag_thread.is_some() {
-                                drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
+                            if drag_loop_id == Some(transfer_id) {
+                                injector.drag_cancel(transfer_id);
+                                drag_loop_id = None;
+                                drag_accepted_id = None;
                             }
                         }
                     }
@@ -16875,9 +17248,8 @@ async fn handle_connection(
                     .unwrap_or_default(),
                 "input session ended",
             );
-            #[cfg(target_os = "windows")]
-            if drag_thread.is_some() {
-                drag_thread.as_ref().expect("guarded by is_some above").1.request_cancel();
+            if let Some(id) = drag_loop_id {
+                injector.drag_cancel(id);
             }
             if let Some(outcome) = drag_session.connection_lost() {
                 tracing::info!(
@@ -17789,8 +18161,19 @@ fn sync_state(state: &InputState) -> Result<()> {
     Ok(())
 }
 
+/// Native (in-process) receiver injector plus its drag-bridge loop
+/// slot (Windows only: the interactive-session daemon runs its own
+/// DoDragDrop loop; the service path delegates to its helpers).
+struct NativeInjector {
+    injector: Injector,
+    #[cfg(target_os = "windows")]
+    drag_loop: Option<(u64, kvm_platform::ole_drop::DragLoop)>,
+    #[cfg(target_os = "windows")]
+    drag_done: Option<(u64, i32)>,
+}
+
 enum ReceiverInjector {
-    Native(Injector),
+    Native(NativeInjector),
     #[cfg(target_os = "windows")]
     Service(ServiceInputProxy),
 }
@@ -17805,12 +18188,18 @@ impl ReceiverInjector {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = lock_screen_requested;
-        Ok(Self::Native(Injector::create()?))
+        Ok(Self::Native(NativeInjector {
+            injector: Injector::create()?,
+            #[cfg(target_os = "windows")]
+            drag_loop: None,
+            #[cfg(target_os = "windows")]
+            drag_done: None,
+        }))
     }
 
     fn send(&mut self, event: InputEvent) -> Result<()> {
         match self {
-            Self::Native(injector) => injector.send(event).map_err(Into::into),
+            Self::Native(native) => native.injector.send(event).map_err(Into::into),
             #[cfg(target_os = "windows")]
             Self::Service(proxy) => proxy.send(event),
         }
@@ -17822,7 +18211,7 @@ impl ReceiverInjector {
     /// exactly as before.
     fn place_motion(&mut self, x: u32, y: u32, width: u32, height: u32) -> bool {
         match self {
-            Self::Native(injector) => injector.place_absolute(x, y, width, height),
+            Self::Native(native) => native.injector.place_absolute(x, y, width, height),
             #[cfg(target_os = "windows")]
             Self::Service(proxy) => proxy.place_absolute(x, y, width, height),
         }
@@ -17830,7 +18219,7 @@ impl ReceiverInjector {
 
     fn send_text(&mut self, text: &str, paste: bool, display: Option<&str>) -> Result<()> {
         match self {
-            Self::Native(injector) => injector.send_text(text, paste, display).map_err(Into::into),
+            Self::Native(native) => native.injector.send_text(text, paste, display).map_err(Into::into),
             #[cfg(target_os = "windows")]
             Self::Service(proxy) => proxy.send_text(text, paste),
         }
@@ -17843,7 +18232,7 @@ impl ReceiverInjector {
     #[cfg(not(target_os = "windows"))]
     fn inject_pinch(&mut self, delta: i32, display: Option<&str>) -> bool {
         match self {
-            Self::Native(injector) => injector.inject_pinch(delta, display),
+            Self::Native(native) => native.injector.inject_pinch(delta, display),
         }
     }
 
@@ -17851,7 +18240,7 @@ impl ReceiverInjector {
     #[cfg(not(target_os = "windows"))]
     fn end_pinch(&mut self) {
         match self {
-            Self::Native(injector) => injector.end_pinch(),
+            Self::Native(native) => native.injector.end_pinch(),
         }
     }
 
@@ -17863,7 +18252,7 @@ impl ReceiverInjector {
     /// natively, with no synthetic Ctrl at all).
     fn key_pressed(&self, usage: HidUsage) -> bool {
         match self {
-            Self::Native(injector) => injector.key_pressed(usage),
+            Self::Native(native) => native.injector.key_pressed(usage),
             #[cfg(target_os = "windows")]
             Self::Service(_) => false,
         }
@@ -17899,7 +18288,7 @@ impl ReceiverInjector {
     fn set_target_size(&mut self, width: u32, height: u32) {
         match self {
             Self::Service(proxy) => proxy.set_target_size(width, height),
-            Self::Native(injector) => injector.set_absolute_target(width, height),
+            Self::Native(native) => native.injector.set_absolute_target(width, height),
         }
     }
 
@@ -17991,7 +18380,7 @@ impl ReceiverInjector {
 
     fn release_all(&mut self) -> Result<()> {
         match self {
-            Self::Native(injector) => injector.release_all().map_err(Into::into),
+            Self::Native(native) => native.injector.release_all().map_err(Into::into),
             #[cfg(target_os = "windows")]
             Self::Service(proxy) => proxy.release_all(),
         }
@@ -18015,6 +18404,84 @@ impl ReceiverInjector {
             })?;
         }
         Ok(())
+    }
+
+    /// Start the receiver-side OLE drag loop for one staged bridge
+    /// drag (phase 2c placement): the service path delegates to the
+    /// default-desktop helper; the native path runs it in-process on
+    /// the interactive desktop. True when a loop is now running (only
+    /// then may DragFeedback claim acceptance).
+    #[cfg(target_os = "windows")]
+    fn drag_start(&mut self, transfer_id: u64, paths: Vec<std::path::PathBuf>) -> bool {
+        match self {
+            Self::Service(proxy) => proxy.drag_start(transfer_id, &paths),
+            Self::Native(native) => {
+                if let Some((_, old)) = native.drag_loop.take() {
+                    old.request_cancel();
+                }
+                native.drag_done = None;
+                native.drag_loop = Some((
+                    transfer_id,
+                    kvm_platform::ole_drop::spawn_do_drag_drop(paths),
+                ));
+                true
+            }
+        }
+    }
+
+    /// Cancel the running drag loop (next QueryContinueDrag poll).
+    #[cfg(target_os = "windows")]
+    fn drag_cancel(&mut self, transfer_id: u64) {
+        match self {
+            Self::Service(proxy) => proxy.drag_cancel(transfer_id),
+            Self::Native(native) => {
+                if let Some((id, handle)) = &native.drag_loop {
+                    if *id == transfer_id {
+                        handle.request_cancel();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll the drag loop: (transfer_id, running, effect). Reaps a
+    /// finished native loop and remembers its verdict for repeat
+    /// reads; the service path polls its helper synchronously.
+    #[cfg(target_os = "windows")]
+    fn drag_take_state(&mut self) -> Option<(u64, bool, i32)> {
+        match self {
+            Self::Service(proxy) => proxy
+                .drag_take_state()
+                .map(|(id, running, effect, _feedbacks)| (id, running, effect)),
+            Self::Native(native) => {
+                if let Some((_, handle)) = &native.drag_loop {
+                    if handle.is_finished() {
+                        let (id, handle) = native.drag_loop.take().expect("checked above");
+                        native.drag_done = Some((id, handle.join()));
+                    }
+                }
+                if let Some((id, handle)) = &native.drag_loop {
+                    Some((*id, true, handle.source_snapshot().effect as i32))
+                } else {
+                    native.drag_done.map(|(id, effect)| (id, false, effect))
+                }
+            }
+        }
+    }
+
+    /// Linux has no OLE loop to start (XDND end pending): drags stage
+    /// and time out cleanly, positions never claim acceptance.
+    #[cfg(not(target_os = "windows"))]
+    fn drag_start(&mut self, _transfer_id: u64, _paths: Vec<std::path::PathBuf>) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn drag_cancel(&mut self, _transfer_id: u64) {}
+
+    #[cfg(not(target_os = "windows"))]
+    fn drag_take_state(&mut self) -> Option<(u64, bool, i32)> {
+        None
     }
 }
 
@@ -18895,6 +19362,7 @@ async fn open_episode_stream_inner(
             motion_lane,
             udp_motion: peer_udp_motion,
             overshoot_entry: peer_overshoot_entry,
+            drag_bridge: peer_drag_bridge,
             ..
         } => {
             let capabilities = SessionCapabilities {
@@ -18904,6 +19372,7 @@ async fn open_episode_stream_inner(
                 pinch_zoom,
                 udp_motion: want_udp_motion && peer_udp_motion,
                 overshoot_entry: peer_overshoot_entry,
+                drag_bridge: peer_drag_bridge,
             };
             // One line per episode naming the negotiated caps: the journal
             // proves what each crossing offered/accepted instead of
@@ -18916,6 +19385,7 @@ async fn open_episode_stream_inner(
                 offer_clipboard,
                 peer_clipboard = clipboard_enabled,
                 clipboard = capabilities.clipboard_enabled,
+                peer_drag_bridge,
                 "episode caps negotiated"
             );
             // The receiver agreed to a motion lane: open it now, before
@@ -18985,6 +19455,8 @@ struct SessionCapabilities {
     udp_motion: bool,
     /// Peer accepted overshoot-model handoff wirepoints (see Hello).
     overshoot_entry: bool,
+    /// Peer negotiated the drag-and-drop bridge (see Hello/Accepted).
+    drag_bridge: bool,
 }
 
 fn local_screen_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> {

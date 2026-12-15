@@ -306,8 +306,31 @@
   caveat: `DoDragDrop` must run on the interactive desktop, so
   phase 2c moves the loop into the user-session helper alongside
   injection; the service-side spawn is wired but not yet the final
-  home. Still pending: driver-side drag initiation (held-button
-  crossing detection), the helper placement, and the Linux XDND end.
+  home. Still pending at round 9: driver-side drag initiation
+  (held-button crossing detection), the helper placement, and the
+  Linux XDND end — all three addressed next except XDND.
+- **Bridge initiation + helper placement (round 11)**: receiver
+  `DoDragDrop` now runs on the interactive desktop (phase 2c):
+  `StartDragDrop/CancelDragDrop/TakeDragState/DragState` helper IPC
+  targets the default-desktop input helper only; the native
+  (non-service) receiver runs the loop in-process. The service-side
+  spawn is gone; DragFeedback accepts only while a loop actually
+  runs. Driver initiation (topology path, Windows source): a
+  held-Left edge crossing queries `explorer_selection_at` (new
+  `kvm-platform/src/drag_source.rs`: UIA selected ListItems in the
+  Explorer window at the cursor + Shell COM `LocationURL` folder —
+  live-probe verified readback, all failures fail closed to a plain
+  drive) and sends DragBegin + DragFile* within the clipboard cap.
+  Motion rides throttled DragPosition; Left-release sends DragDrop
+  before the forwarded release; Escape/return-home/teardown cancel
+  both sides. Known wart: the source Explorer's own local OLE drag
+  still runs until the physical release (its loop sees the held
+  button via async state) — visible at most as a brief local drag
+  image; the bridge drag proceeds independently. Linux driver and
+  XDND receiver remain pending (Linux receivers never claim
+  acceptance). Physical cross-machine drag verification still
+  requires hands on hardware (synthetic input cannot drive OLE's
+  modal loop, round 9 finding).
 
 - **LVGL overflow menu (round 8)**: Allowed-devices rows are now
   the Slint SET-06 anatomy (48px bordered cards: 22/700 index,
@@ -337,16 +360,17 @@
 - **Windows drag-source introspection probe**: a medium-integrity
   PowerShell/UIA probe enumerated an Explorer window's list items,
   selected one via `SelectionItemPattern.Select()` and read
-  `IsSelected` back — feasible. Driver initiation v1 design:
-  record the window under the cursor at left-button-down while
-  driving; past the drag threshold, query that Explorer window's
-  UIA selection + folder path (address-bar value) to obtain the
-  file list for DragBegin/DragFile*. Scope limits: Explorer-class
-  sources only; elevated Explorer blocks medium-IL queries
-  (initiation then no-ops gracefully). Linux XDND source sniffing
-  remains the harder end (proxy-target design in the sketch).
+  `IsSelected` back — feasible. Driver initiation as built
+  (round 11): at a held-Left edge crossing, query the Explorer
+  window at the cursor's UIA selection + Shell `LocationURL` folder
+  (the address bar exposes no readable Edit value on Win11 — probe
+  4) to obtain the file list for DragBegin/DragFile*. Scope limits:
+  Explorer-class sources only; elevated Explorer blocks
+  medium-IL queries (initiation then no-ops gracefully). Linux
+  XDND source sniffing remains the harder end (proxy-target design
+  in the sketch).
 
-## Drag-and-drop bridge design (phases 1-2b done; helper placement, driver initiation and XDND end pending)
+## Drag-and-drop bridge design (phases 1-2c done; XDND end + physical drag proof pending)
 True file drag-and-drop across the edge needs a bridge between the
 two OS drag protocols; copy/paste (the implemented path) must not
 regress. Sketch, to build in phases after physical-test sign-off:
@@ -388,15 +412,16 @@ regress. Sketch, to build in phases after physical-test sign-off:
   home and cancels remotely, local drag continues).
 
 ## Deploys this round
-- Final (round 9): Windows daemon `0DA1C6A0…`, UI `EA381F49…`
-  (setup-verified installed hashes). Mint daemon `35208d2e…`, UI
+- Final (round 11): Windows daemon `286AAF35…`, UI `047139B1…`
+  (setup-verified installed hashes). Mint daemon `ad472f4d…`, UI
   `e183aa6f…` (deploy-script verified). Carries everything below
-  including the drag data plane + DoDragDrop loop; Mint→Windows
-  file copy re-verified end-to-end on these binaries (file10,
-  byte-exact). (Round 7 finals were Windows `3E8D603C…`, Mint
-  `5338b06a…`.)
-- Assets refreshed under tag `v0.9.99`: zip `2be5548b…`, setup
-  `0f8be4ce…`, tarball `ebb10d2b…`, deb `0f2d9fb3…`, APK unchanged
+  including bridge initiation + helper placement; Mint→Windows
+  file copy re-verified end-to-end on these binaries (file11,
+  byte-exact); the drag-source readback is live-probe verified
+  (ignored test `live_explorer_selection_readback`). (Round 9
+  finals were Windows `0DA1C6A0…`, Mint `35208d2e…`.)
+- Assets refreshed under tag `v0.9.99`: zip `4873dd6d…`, setup
+  `d03bd20e…`, tarball `6b218ba8…`, deb `c7863d4d…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only

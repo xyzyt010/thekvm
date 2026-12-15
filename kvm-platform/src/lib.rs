@@ -12,6 +12,8 @@ pub mod capture;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod display;
+#[cfg(target_os = "windows")]
+pub mod drag_source;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod evdev_capture;
 pub mod inject;

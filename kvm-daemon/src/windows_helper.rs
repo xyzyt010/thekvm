@@ -14,7 +14,7 @@ use kvm_platform::inject::Injector;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_IPC_FRAME: usize = 64 * 1024;
@@ -176,6 +176,35 @@ enum HelperMessage {
         raw_move: u64,
         raw_wheel: u64,
         ptp_scroll: u64,
+    },
+    /// Service-to-input-helper: begin the OLE `DoDragDrop` loop for a
+    /// staged bridge drag. Sent ONLY to the default-desktop helper
+    /// (the one owning user input); winlogon helpers never see it.
+    /// Unknown to older helpers (dropped frame, no drag loop).
+    StartDragDrop {
+        transfer_id: u64,
+        paths: Vec<PathBuf>,
+    },
+    /// Service-to-input-helper: cancel the running loop (its next
+    /// `QueryContinueDrag` poll returns DRAGDROP_S_CANCEL).
+    CancelDragDrop {
+        transfer_id: u64,
+    },
+    /// Service-to-input-helper: report the drag loop's state now
+    /// (reaps a finished loop). Synchronous like TakeReceipts.
+    TakeDragState,
+    /// Helper-to-service reply for TakeDragState. `effect` is OLE's
+    /// final/source DROPEFFECT (COPY=1 on a real drop). Fields default
+    /// so older consumers ignore the frame safely.
+    DragState {
+        #[serde(default)]
+        transfer_id: u64,
+        #[serde(default)]
+        running: bool,
+        #[serde(default)]
+        effect: i32,
+        #[serde(default)]
+        feedbacks: u64,
     },
 }
 
@@ -524,6 +553,66 @@ impl ServiceInputProxy {
             true
         });
         dims
+    }
+
+    /// Index of the default-desktop helper stream (the only one that
+    /// may run a DoDragDrop loop). None when no such helper is live.
+    fn default_stream_index(&self) -> Option<usize> {
+        self.desktops
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case("winsta0\\default"))
+    }
+
+    /// Start the OLE drag loop in the default-desktop helper. True when
+    /// the frame was delivered to a live helper stream.
+    pub fn drag_start(&mut self, transfer_id: u64, paths: &[PathBuf]) -> bool {
+        let Some(index) = self.default_stream_index() else {
+            return false;
+        };
+        let Ok(message) = serde_json::to_vec(&HelperMessage::StartDragDrop {
+            transfer_id,
+            paths: paths.to_vec(),
+        }) else {
+            return false;
+        };
+        write_ipc_frame(&mut self.streams[index], &message).is_ok()
+    }
+
+    /// Cancel the helper's drag loop (fire-and-forget).
+    pub fn drag_cancel(&mut self, transfer_id: u64) {
+        let Some(index) = self.default_stream_index() else {
+            return;
+        };
+        if let Ok(message) = serde_json::to_vec(&HelperMessage::CancelDragDrop { transfer_id }) {
+            let _ = write_ipc_frame(&mut self.streams[index], &message);
+        }
+    }
+
+    /// Poll the helper's drag state now: (transfer_id, running, effect,
+    /// feedbacks). Synchronous request/reply on the default stream
+    /// only, like the receipts/dims rounds; silent helpers (legacy or
+    /// dead) yield None and the caller keeps its previous state.
+    pub fn drag_take_state(&mut self) -> Option<(u64, bool, i32, u64)> {
+        let index = self.default_stream_index()?;
+        let message = serde_json::to_vec(&HelperMessage::TakeDragState).ok()?;
+        write_ipc_frame(&mut self.streams[index], &message).ok()?;
+        const POLL_TIMEOUT: Duration = Duration::from_millis(150);
+        const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+        let stream = &mut self.streams[index];
+        let _ = stream.set_read_timeout(Some(POLL_TIMEOUT));
+        let reply = read_ipc_frame(stream)
+            .ok()
+            .and_then(|frame| serde_json::from_slice::<HelperMessage>(&frame).ok());
+        let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
+        match reply {
+            Some(HelperMessage::DragState {
+                transfer_id,
+                running,
+                effect,
+                feedbacks,
+            }) => Some((transfer_id, running, effect, feedbacks)),
+            _ => None,
+        }
     }
 
     /// Ask every helper what happened to its Input messages since the
@@ -1423,6 +1512,12 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
 
     let injector = Injector::create().context("create helper input injector")?;
     tracing::info!(desktop, "Windows interactive helper started");
+    // Drag-bridge OLE loop (phase 2c: the loop lives HERE, on the
+    // interactive desktop, never in the Session-0 service). Reaped
+    // lazily by TakeDragState polls; a finished loop's verdict is
+    // held in `drag_done` until the service reads it.
+    let mut drag_loop: Option<(u64, kvm_platform::ole_drop::DragLoop)> = None;
+    let mut drag_done: Option<(u64, i32, u64)> = None;
     loop {
         let frame = match read_ipc_frame_optional(&mut stream) {
             Ok(Some(frame)) => frame,
@@ -1549,7 +1644,84 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                     let _ = write_ipc_frame(&mut stream, &reply);
                 }
             }
-            HelperMessage::ReleaseAll => injector.release_all()?,
+            HelperMessage::ReleaseAll => {
+                // A parked/ended drive must not strand a modal OLE
+                // loop: ask it to cancel at its next poll (the button
+                // release below also ends it via OLE's own tracking).
+                if let Some((_, handle)) = &drag_loop {
+                    handle.request_cancel();
+                }
+                injector.release_all()?
+            }
+            HelperMessage::StartDragDrop { transfer_id, paths } => {
+                // Only the desktop owning input may present the drag;
+                // the service routes here only, so a mismatch means a
+                // desktop switch raced us: log and drop rather than
+                // modal-dragging on the wrong desktop.
+                match current_desktop_is_input() {
+                    Ok(true) => {
+                        if let Some((_, old)) = drag_loop.take() {
+                            old.request_cancel();
+                        }
+                        drag_done = None;
+                        drag_loop = Some((
+                            transfer_id,
+                            kvm_platform::ole_drop::spawn_do_drag_drop(paths),
+                        ));
+                        tracing::info!(transfer_id, "drag bridge: DoDragDrop loop started in helper");
+                    }
+                    other => {
+                        tracing::debug!(
+                            transfer_id,
+                            owns_input = ?other,
+                            "drag bridge: StartDragDrop ignored (desktop does not own input)"
+                        );
+                    }
+                }
+            }
+            HelperMessage::CancelDragDrop { transfer_id } => {
+                if let Some((id, handle)) = &drag_loop {
+                    if *id == transfer_id {
+                        handle.request_cancel();
+                    }
+                }
+            }
+            HelperMessage::TakeDragState => {
+                if let Some((_, handle)) = &drag_loop {
+                    if handle.is_finished() {
+                        let snapshot = handle.source_snapshot();
+                        let (id, handle) = drag_loop.take().expect("checked above");
+                        let effect = handle.join();
+                        drag_done = Some((id, effect, snapshot.feedbacks));
+                    }
+                }
+                let state = if let Some((id, handle)) = &drag_loop {
+                    let snapshot = handle.source_snapshot();
+                    HelperMessage::DragState {
+                        transfer_id: *id,
+                        running: true,
+                        effect: snapshot.effect as i32,
+                        feedbacks: snapshot.feedbacks,
+                    }
+                } else if let Some((id, effect, feedbacks)) = drag_done {
+                    HelperMessage::DragState {
+                        transfer_id: id,
+                        running: false,
+                        effect,
+                        feedbacks,
+                    }
+                } else {
+                    HelperMessage::DragState {
+                        transfer_id: 0,
+                        running: false,
+                        effect: 0,
+                        feedbacks: 0,
+                    }
+                };
+                if let Ok(reply) = serde_json::to_vec(&state) {
+                    let _ = write_ipc_frame(&mut stream, &reply);
+                }
+            }
             HelperMessage::SetTargetSize { width, height } => {
                 injector.set_absolute_target(width, height);
             }
@@ -1656,6 +1828,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             | HelperMessage::ParkWarpCount { .. }
             | HelperMessage::InputReceipt { .. }
             | HelperMessage::PrimaryDims { .. }
+            | HelperMessage::DragState { .. }
             | HelperMessage::EchoCount(_)
             | HelperMessage::ParkHint { .. }
             | HelperMessage::CaptureCensus { .. } => {}
@@ -2497,6 +2670,88 @@ mod tests {
         let (proxy_side, _silent) = loopback_pair();
         let mut streams = vec![proxy_side];
         collect_warp_acks(&mut streams, 1, 2).unwrap();
+    }
+
+    #[test]
+    fn drag_helper_messages_roundtrip() {
+        // StartDragDrop / CancelDragDrop / TakeDragState / DragState
+        // survive serde_json with their payloads intact, and DragState
+        // fields default (older consumers ignoring an unknown frame
+        // must never be poisoned by a partial one).
+        let start = HelperMessage::StartDragDrop {
+            transfer_id: 7,
+            paths: vec![PathBuf::from(r"C:\stage\a.txt")],
+        };
+        let wire = serde_json::to_vec(&start).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<HelperMessage>(&wire).unwrap(),
+            HelperMessage::StartDragDrop { transfer_id: 7, .. }
+        ));
+        let cancel = HelperMessage::CancelDragDrop { transfer_id: 9 };
+        let wire = serde_json::to_vec(&cancel).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<HelperMessage>(&wire).unwrap(),
+            HelperMessage::CancelDragDrop { transfer_id: 9 }
+        ));
+        let take = HelperMessage::TakeDragState;
+        let wire = serde_json::to_vec(&take).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<HelperMessage>(&wire).unwrap(),
+            HelperMessage::TakeDragState
+        ));
+        let state = HelperMessage::DragState {
+            transfer_id: 7,
+            running: false,
+            effect: 1,
+            feedbacks: 3,
+        };
+        let wire = serde_json::to_vec(&state).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<HelperMessage>(&wire).unwrap(),
+            HelperMessage::DragState {
+                transfer_id: 7,
+                running: false,
+                effect: 1,
+                feedbacks: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn drag_proxy_start_and_poll_target_default_helper() {
+        let (proxy_side, mut helper_side) = loopback_pair();
+        let mut proxy = ServiceInputProxy {
+            streams: vec![proxy_side],
+            desktops: vec!["winsta0\\default".to_owned()],
+            session_id: 0,
+        };
+        let paths = vec![PathBuf::from(r"C:\stage\a.txt")];
+        let helper = std::thread::spawn(move || {
+            let frame = read_ipc_frame(&mut helper_side).unwrap();
+            let message: HelperMessage = serde_json::from_slice(&frame).unwrap();
+            assert!(matches!(
+                message,
+                HelperMessage::StartDragDrop { transfer_id: 7, .. }
+            ));
+            let frame = read_ipc_frame(&mut helper_side).unwrap();
+            let message: HelperMessage = serde_json::from_slice(&frame).unwrap();
+            assert!(matches!(message, HelperMessage::TakeDragState));
+            let reply = serde_json::to_vec(&HelperMessage::DragState {
+                transfer_id: 7,
+                running: false,
+                effect: 1,
+                feedbacks: 3,
+            })
+            .unwrap();
+            write_ipc_frame(&mut helper_side, &reply).unwrap();
+        });
+        assert!(proxy.drag_start(7, &paths));
+        assert_eq!(proxy.drag_take_state(), Some((7, false, 1, 3)));
+        helper.join().unwrap();
+        // No default-desktop helper connected: start refuses cleanly.
+        proxy.desktops = vec!["winsta0\\winlogon".to_owned()];
+        assert!(!proxy.drag_start(8, &paths));
+        assert_eq!(proxy.drag_take_state(), None);
     }
 
     /// Fake helper answering TakeReceipts with fixed counts.
