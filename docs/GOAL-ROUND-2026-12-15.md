@@ -76,6 +76,19 @@
   target immediately on a `property == None` SelectionNotify refusal
   instead of burning the full 400 ms — Thunar/Nautilus
   `x-special/gnome-copied-files`-only owners read on the first try.
+- **Conversion property was not an atom (the big one)**: `read_file_list_os`
+  passed a `generate_id()` resource number as the selection-conversion
+  property. The server replies BadAtom, the cookie check fails, and the
+  target is silently skipped — the files poll NEVER worked for any
+  owner (only the relay's text-decode fallback ever carried files,
+  and only for uri-list owners). Now interns a real
+  `THEKVM_CLIPBOARD_READER` atom. Verified live end-to-end: Mint
+  `x-special/gnome-copied-files`-only owner → relay offer → serve
+  forward → Windows `Get-Clipboard -Format FileDropList` lists the
+  staged file with byte-exact content.
+- Note: the Mint host clock is ~5.5 h fast (its local time reads IST
+  while UTC stamps trail Windows by 5.5 h) — log timestamps across the
+  two machines differ by that offset; worth fixing at the OS level.
 - **Pending file copy**: a suppressed URI-list text now arms a pending
   state that polls the files leg every tick (3 s expiry, loud warn)
   instead of losing the copy when the first conversion lags.
@@ -158,18 +171,46 @@
 - Still deferred (audit items, next segments): custom dropdown popup
   with captions/icons, arrangement mesh arrows/chevrons/settle
   animation, inline pairing surfaces + floating banners, guide
-  numbered-circle steps + MonitorCard diagrams, spinner arcs in
-  Connect/Scan slots, overflow menu/details/delete/rename, discovery
-  sheet, hover cursor shaping, light theme, custom overlay scrollbars.
+  MonitorCard diagrams + expanding-ring radar, overflow
+  menu/details/delete/rename, discovery sheet, hover cursor shaping,
+  light theme, custom overlay scrollbars. (Guide numbered step
+  circles and Connect/Scan spinner arcs landed in round 2.)
+
+## Round 2: clipboard root causes + LAN security hardening
+- **Clipboard baseline**: polls consumed their startup baseline on
+  first *sighting*; an empty clipboard at prime swallowed the first
+  real copy forever. Now consumed on first *poll*.
+- **Conversion property was not an atom**: `read_file_list_os` passed
+  a `generate_id()` resource number as the selection-conversion
+  property → BadAtom → every conversion silently skipped. The files
+  poll never worked for any owner. Now interns a real
+  `THEKVM_CLIPBOARD_READER` atom. Verified live end-to-end (Mint
+  gnome-only file copy → Windows FileDropList, byte-exact).
+- **Epoch-ban FIFO**: ended-link ban sets (local + peer) wholesale-
+  cleared at 32 entries, un-banning every dead epoch at once. Now
+  bounded FIFO `VecDeque` — oldest ages out one by one
+  (`ban_fifo_evicts_oldest_only` test).
+- **Address heal cannot retarget**: `heal_peer_address` no longer
+  falls back to the first book entry, accepts only the target peer
+  (fingerprint, or same-name + pinned for re-paired identities), and
+  resolves only the target's hostname — a different trusted machine
+  squatting a stale address can no longer silently take over a dial.
+- **Sibling dial identity enforced**: on the relaxed TLS path the
+  presented fingerprint must be exactly the intended peer or the
+  sibling address owner (checked on the same connection); accepted
+  sibling dials log a WARN with both fingerprints.
+- Daemon tests 115/115, platform tests 58/58.
 
 ## Deploys this round
-- Windows: daemon `C4B00F15…`, UI `BF5CF40F…` (setup-verified).
-- Mint: daemon `2E1F387F…`, UI `3A2EB4FB…` (deploy-script verified),
-  then a clipboard-baseline rebuild on top of those (see below).
-- Assets refreshed under tag `v0.9.99`: zip `5238b18c…`, setup
-  `0904cbc2…`, tarball `07ccbbdc…`, deb `9af5e605…`, APK unchanged
+- Final (round 2): Windows daemon `E5AC031E…`, UI `6A05CFD3…`
+  (setup-verified installed hashes). Mint daemon `eb65ace5…`, UI
+  `a4dc5cd2…` (deploy-script verified). Both carry the clipboard
+  baseline + property-atom fixes and the LAN security hardening;
+  Mint→Windows file copy re-verified end-to-end on these binaries.
+- Assets refreshed under tag `v0.9.99`: zip `1291bfa9…`, setup
+  `2549d41d…`, tarball `cb8ff6f1…`, deb `b1f04748…`, APK unchanged
   `54cc6e3c…`; `SHA256SUMS.txt` regenerated and uploaded.
 - Pre-existing test fix: `live_topology_config_hot_applies_mode_and_placement`
   expected Single to round-trip through config load; Double-only
   forcing (earlier round) broke it — updated to Double-only reality.
-  Daemon tests 114/114, LVGL ctest 5/5.
+  Daemon tests 115/115, platform tests 58/58, LVGL ctest 5/5.

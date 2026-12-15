@@ -23,6 +23,9 @@ typedef struct {
     lv_obj_t *scan_btn;
     lv_timer_t *scan_timer;
     int scan_phase;
+    lv_obj_t *scan_spinner;
+    lv_obj_t *connect_spinner;
+    int spinner_angle; /* tenths of a degree */
     lv_obj_t *self_lbl;
     lv_obj_t *self_dot;
     lv_obj_t *list_box;          /* Connected Computers rows */
@@ -82,6 +85,45 @@ static void remove_connected_row(int idx)
 
 /* --- events ------------------------------------------------------------ */
 
+/* SpinnerArc parity: an 18px comet arc rotating 3° per 16 ms tick
+ * (Slint's SpinnerArc cadence). The arc is a full faint ring with a
+ * 40° green indicator sweep; rotation is a transform on the object. */
+static lv_obj_t *make_spinner(lv_obj_t *parent)
+{
+    lv_obj_t *slot = lv_obj_create(parent);
+    th_apply_flat(slot);
+    lv_obj_set_size(slot, 18, 18);
+    lv_obj_clear_flag(slot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *arc = lv_arc_create(slot);
+    lv_obj_set_size(arc, 18, 18);
+    lv_obj_set_pos(arc, 0, 0);
+    lv_obj_set_style_line_color(arc, th_color(TH_HEX_BORDER_STRONG), LV_PART_MAIN);
+    lv_obj_set_style_line_width(arc, 3, LV_PART_MAIN);
+    lv_obj_set_style_line_color(arc, th_color(TH_HEX_GREEN), LV_PART_INDICATOR);
+    lv_obj_set_style_line_width(arc, 3, LV_PART_INDICATOR);
+    lv_arc_set_bg_angles(arc, 0, 360);
+    lv_arc_set_range(arc, 0, 360);
+    lv_arc_set_value(arc, 40);
+    lv_obj_set_style_transform_pivot_x(arc, 9, 0);
+    lv_obj_set_style_transform_pivot_y(arc, 9, 0);
+    lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(slot, LV_OBJ_FLAG_HIDDEN);
+    return slot;
+}
+
+static void spinner_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    st.spinner_angle = (st.spinner_angle + 30) % 3600;
+    lv_obj_t *arcs[2] = { st.scan_spinner, st.connect_spinner };
+    for(int i = 0; i < 2; i++) {
+        if(arcs[i] && !lv_obj_has_flag(arcs[i], LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_t *arc = lv_obj_get_child(arcs[i], 0);
+            if(arc) lv_obj_set_style_transform_rotation(arc, st.spinner_angle, 0);
+        }
+    }
+}
+
 static void scan_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -100,6 +142,7 @@ static void scan_timer_cb(lv_timer_t *t)
             if(lbl) lv_label_set_text(lbl, "Scan");
             lv_obj_clear_state(st.scan_btn, LV_STATE_DISABLED);
         }
+        if(st.scan_spinner) lv_obj_add_flag(st.scan_spinner, LV_OBJ_FLAG_HIDDEN);
         ui_app_set_status("Scan complete (mock): nearby computers refreshed");
         return;
     }
@@ -118,6 +161,7 @@ static void scan_clicked(lv_event_t *e)
         lv_obj_add_state(st.scan_btn, LV_STATE_DISABLED);
     }
     lv_label_set_text(st.scan_status_lbl, "Scanning your network.");
+    if(st.scan_spinner) lv_obj_clear_flag(st.scan_spinner, LV_OBJ_FLAG_HIDDEN);
     st.scan_timer = lv_timer_create(scan_timer_cb, 450, NULL);
 }
 
@@ -168,6 +212,7 @@ static void connect_clicked(lv_event_t *e)
 static void connect_settle_cb(lv_timer_t *t)
 {
     lv_timer_del(t);
+    if(st.connect_spinner) lv_obj_add_flag(st.connect_spinner, LV_OBJ_FLAG_HIDDEN);
     set_connect_button(1);
     refresh_session_label("");
 }
@@ -188,6 +233,7 @@ void ui_connect_on_pairing_allowed(void)
         snprintf(buf, sizeof(buf), "Connecting to %s\xE2\x80\xA6", p->name);
         lv_label_set_text(st.session_lbl, buf);
     }
+    if(st.connect_spinner) lv_obj_clear_flag(st.connect_spinner, LV_OBJ_FLAG_HIDDEN);
     ui_widgets_dot_set(st.self_dot, 0);
     lv_timer_create(connect_settle_cb, 900, NULL);
 }
@@ -213,6 +259,7 @@ void ui_connect_set_self_name(const char *name)
 lv_obj_t *ui_connect_create(lv_obj_t *parent)
 {
     memset(&st, 0, sizeof(st));
+    lv_timer_create(spinner_tick_cb, 16, NULL);
     st.pending_connect = -1;
     st.connect_seq = 1; /* "0." is This computer; peers follow 1, 2 … */
 
@@ -239,6 +286,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_set_height(head, 36);
     th_label(head, "Nearby devices", th_font(20, TH_FONT_XBOLD), TH_HEX_TEXT);
     th_spacer(head);
+    st.scan_spinner = make_spinner(head);
     lv_obj_t *scan = th_button(head, "Scan", TH_BTN_SECONDARY, 86, 36);
     st.scan_btn = scan;
     lv_obj_add_event_cb(scan, scan_clicked, LV_EVENT_CLICKED, NULL);
@@ -283,6 +331,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_add_event_cb(st.role_dd, role_changed, LV_EVENT_VALUE_CHANGED, NULL);
 
     th_spacer(row);
+    st.connect_spinner = make_spinner(row);
     st.connect_btn = th_button(row, "Connect", TH_BTN_PRIMARY, 118, 36);
     st.connect_btn_lbl = lv_obj_get_child(st.connect_btn, 0);
     lv_obj_add_event_cb(st.connect_btn, connect_clicked, LV_EVENT_CLICKED, NULL);

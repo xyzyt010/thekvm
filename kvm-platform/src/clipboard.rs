@@ -783,7 +783,11 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
     }
     let root = connection.setup().roots.get(screen)?.root;
     let window = connection.generate_id().ok()?;
-    let property = connection.generate_id().ok()?;
+    // The conversion property must be a real atom: a generate_id()
+    // resource number used as an atom gets BadAtom from the server and
+    // the conversion silently never happens (this broke the files poll
+    // for every owner; only the text-decode fallback ever worked).
+    let property = intern(b"THEKVM_CLIPBOARD_READER")?;
     connection
         .create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,

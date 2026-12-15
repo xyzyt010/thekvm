@@ -52,9 +52,35 @@ static const char *guide_bodies[GUIDE_PAGES] = {
     "That is everything. Press Start | the screens are already connected the moment both apps are open.",
 };
 
+/* Pages 0-1 render as intro + numbered-circle step rows (Slint
+ * parity); other pages keep the single body label. */
+static const char *guide_intros[2] = {
+    "One keyboard and mouse for every computer. This computer is scanning your network right now (radar above).",
+    "",
+};
+static const char *guide_steps[2][3] = {
+    {
+        "Install TheKVM on the other computer (Windows setup.exe, Linux curl installer, or the Android APK).",
+        "Open TheKVM on both computers. The other computer appears on the radar and under Nearby devices by itself.",
+        "Pick it and press Connect, then compare the six-digit code on BOTH screens | approve only if they match.",
+    },
+    {
+        "Press Scan on the Connect page. Nearby computers appear in the device list.",
+        "Pick the computer and press Connect. On the other computer, press Allow when it asks | that approval is the pairing.",
+        "Arrange the screens on the Devices page if needed, then push the pointer through the shared edge. Push it back the same way to return.",
+    },
+};
+static const char *guide_step_foot[2] = {
+    "",
+    "Typed IP addresses and pairing codes live behind Manual control in Settings | everyday connecting never needs them.",
+};
+
 static lv_obj_t *title_lbl;
 static lv_obj_t *body_lbl;
 static lv_obj_t *indicator_lbl;
+static lv_obj_t *steps_box;
+static lv_obj_t *step_lbls[3];
+static lv_obj_t *steps_foot_lbl;
 static lv_obj_t *radar_box;
 static lv_obj_t *radar_arm;
 static lv_obj_t *radar_b1;
@@ -168,7 +194,15 @@ static void show_guide_page(int idx)
     if(idx >= GUIDE_PAGES) idx = GUIDE_PAGES - 1;
     page_index = idx;
     lv_label_set_text(title_lbl, guide_titles[idx]);
-    lv_label_set_text(body_lbl, guide_bodies[idx]);
+    if(idx < 2) {
+        lv_label_set_text(body_lbl, guide_intros[idx]);
+        for(int i = 0; i < 3; i++) lv_label_set_text(step_lbls[i], guide_steps[idx][i]);
+        lv_label_set_text(steps_foot_lbl, guide_step_foot[idx]);
+        lv_obj_clear_flag(steps_box, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_label_set_text(body_lbl, guide_bodies[idx]);
+        lv_obj_add_flag(steps_box, LV_OBJ_FLAG_HIDDEN);
+    }
     char ind[32];
     snprintf(ind, sizeof(ind), "%d / %d", idx + 1, GUIDE_PAGES);
     lv_label_set_text(indicator_lbl, ind);
@@ -258,6 +292,43 @@ lv_obj_t *ui_guide_create(lv_obj_t *parent)
     lv_obj_set_width(body_lbl, lv_pct(100));
     lv_label_set_long_mode(body_lbl, LV_LABEL_LONG_WRAP);
 
+    /* Numbered step rows (pages 0-1): 30px accent-panel circles with
+     * 16/800 numbers + 15px step text. */
+    steps_box = th_flat(page);
+    lv_obj_set_flex_flow(steps_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(steps_box, lv_pct(100));
+    lv_obj_set_height(steps_box, 210); /* explicit: flex auto-height clips wrapped rows */
+    lv_obj_set_style_pad_row(steps_box, 10, 0);
+    lv_obj_clear_flag(steps_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(steps_box, LV_OBJ_FLAG_HIDDEN);
+    for(int i = 0; i < 3; i++) {
+        lv_obj_t *srow = th_flat(steps_box);
+        lv_obj_set_width(srow, lv_pct(100));
+        lv_obj_set_height(srow, 46);
+        lv_obj_set_style_pad_column(srow, 12, 0);
+        lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(srow, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *circle = lv_obj_create(srow);
+        th_apply_flat(circle);
+        lv_obj_set_style_bg_color(circle, th_color(TH_HEX_ACCENT_PANEL), 0);
+        lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(circle, th_color(TH_HEX_ACCENT_BORDER), 0);
+        lv_obj_set_style_border_width(circle, 1, 0);
+        lv_obj_set_style_radius(circle, 15, 0);
+        lv_obj_set_size(circle, 30, 30);
+        lv_obj_clear_flag(circle, LV_OBJ_FLAG_SCROLLABLE);
+        char numbuf[4];
+        snprintf(numbuf, sizeof(numbuf), "%d", i + 1);
+        lv_obj_t *num = th_label(circle, numbuf, th_font(16, TH_FONT_XBOLD), TH_HEX_ACCENT_TEXT);
+        lv_obj_align(num, LV_ALIGN_CENTER, 0, 0);
+        step_lbls[i] = th_label(srow, "", th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+        lv_obj_set_flex_grow(step_lbls[i], 1);
+        lv_label_set_long_mode(step_lbls[i], LV_LABEL_LONG_WRAP);
+    }
+    steps_foot_lbl = th_label(steps_box, "", th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+    lv_obj_set_width(steps_foot_lbl, lv_pct(100));
+    lv_label_set_long_mode(steps_foot_lbl, LV_LABEL_LONG_WRAP);
+
     /* Nav row pinned after content (page scrolls if needed). Thin spacer:
      * the stock 8px-minimum spacer pushed the nav below the fold. */
     lv_obj_t *nav_spacer = lv_obj_create(page);
@@ -279,6 +350,6 @@ lv_obj_t *ui_guide_create(lv_obj_t *parent)
     next_btn_lbl = lv_obj_get_child(next_btn, 0);
     lv_obj_add_event_cb(next_btn, next_clicked, LV_EVENT_CLICKED, NULL);
 
-    page_index = 0;
+    show_guide_page(0);
     return page;
 }

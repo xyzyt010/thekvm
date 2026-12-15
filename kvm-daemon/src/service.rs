@@ -705,21 +705,30 @@ impl Drop for LiveConnectionGuard {
 
 /// Link epochs the local user ended via Disconnect. A dial carrying a
 /// banned epoch is rejected instead of served, so a stale redial can never
-/// resurrect a dead link as a zombie. Bounded: past 32 the set resets (a
-/// fresh Connect always mints a fresh epoch, so old bans are worthless).
-static ENDED_LINKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-    std::sync::OnceLock::new();
+/// resurrect a dead link as a zombie. Bounded FIFO at 32: oldest bans age
+/// out one by one instead of the whole set clearing at once (which let
+/// every banned epoch dialable again after 32 disconnects).
+static ENDED_LINKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<u64>>,
+> = std::sync::OnceLock::new();
 
-fn ended_link_ids() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
-    ENDED_LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn ended_link_ids() -> &'static std::sync::Mutex<std::collections::VecDeque<u64>> {
+    ENDED_LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn ban_fifo(set: &mut std::collections::VecDeque<u64>, link_id: u64) {
+    if set.contains(&link_id) {
+        return;
+    }
+    while set.len() >= 32 {
+        set.pop_front();
+    }
+    set.push_back(link_id);
 }
 
 pub(crate) fn end_link(link_id: u64) {
     if let Ok(mut ended) = ended_link_ids().lock() {
-        if ended.len() >= 32 {
-            ended.clear();
-        }
-        ended.insert(link_id);
+        ban_fifo(&mut ended, link_id);
     }
 }
 
@@ -727,19 +736,17 @@ pub(crate) fn end_link(link_id: u64) {
 /// us). Same rejection effect as a local ban (redials stay dead), kept
 /// apart so the UI can tell "the other side hung up" (end our side too)
 /// from "we hung up" (wait for their fresh dial). Same 32 bound.
-static PEER_ENDED_LINKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-    std::sync::OnceLock::new();
+static PEER_ENDED_LINKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<u64>>,
+> = std::sync::OnceLock::new();
 
-fn peer_ended_link_ids() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
-    PEER_ENDED_LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn peer_ended_link_ids() -> &'static std::sync::Mutex<std::collections::VecDeque<u64>> {
+    PEER_ENDED_LINKS.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
 
 pub(crate) fn peer_end_link(link_id: u64) {
     if let Ok(mut ended) = peer_ended_link_ids().lock() {
-        if ended.len() >= 32 {
-            ended.clear();
-        }
-        ended.insert(link_id);
+        ban_fifo(&mut ended, link_id);
     }
 }
 
@@ -1509,12 +1516,22 @@ pub(crate) fn persist_ended_links(dir: &std::path::Path) {
     let ended: Vec<u64> = ended_link_ids()
         .lock()
         .ok()
-        .map(|set| set.iter().copied().take(32).collect())
+        .map(|set| {
+            set.iter()
+                .copied()
+                .skip(set.len().saturating_sub(32))
+                .collect()
+        })
         .unwrap_or_default();
     let peer_ended: Vec<u64> = peer_ended_link_ids()
         .lock()
         .ok()
-        .map(|set| set.iter().copied().take(32).collect())
+        .map(|set| {
+            set.iter()
+                .copied()
+                .skip(set.len().saturating_sub(32))
+                .collect()
+        })
         .unwrap_or_default();
     let body = serde_json::json!({ "ended": ended, "peer_ended": peer_ended });
     if let Err(error) = std::fs::write(ended_links_path(dir), body.to_string()) {
@@ -3197,25 +3214,25 @@ async fn heal_peer_address(
                     .is_some_and(|stored| stored.split(':').next() == Some(host))
             })
         })
-        .or_else(|| peers.peers.first());
-    let target_fp = target_peer.map(|p| p.fingerprint_hex.as_str());
-    let target_name = target_peer.map(|p| p.name.as_str());
+        // No first-peer fallback: healing an address nobody recognizes
+        // by retargeting to an unrelated book entry silently re-points
+        // the dial at a different machine.
+        ;
+    let target_peer = target_peer?;
+    let target_fp = target_peer.fingerprint_hex.as_str();
+    let target_name = target_peer.name.as_str();
 
+    // A heal candidate must be THE target peer: fingerprint match, or
+    // (re-paired identity) same name + pinned as a known identity.
+    // Any-pinned-peer acceptance let a different trusted machine at a
+    // healed address silently take over the dial.
     let matches_target = |fp: &str, name: &str| -> bool {
-        if let Some(wanted_fp) = target_fp {
-            if fp.eq_ignore_ascii_case(wanted_fp) {
-                return true;
-            }
+        if fp.eq_ignore_ascii_case(target_fp) {
+            return true;
         }
-        if let Some(wanted_name) = target_name {
-            if !wanted_name.is_empty()
-                && name.eq_ignore_ascii_case(wanted_name)
-                && peers.is_pinned(fp)
-            {
-                return true;
-            }
-        }
-        peers.is_pinned(fp)
+        !target_name.is_empty()
+            && name.eq_ignore_ascii_case(target_name)
+            && peers.is_pinned(fp)
     };
 
     // 1. Check in-process inbound registries and running daemon Status.
@@ -3268,15 +3285,13 @@ async fn heal_peer_address(
     // 2. Active LAN discovery scan (broadcast + /24 unicast sweep).
     if let Ok(found) = kvm_protocol::discovery::scan(Duration::from_millis(750)).await {
         // Exact target fingerprint match first.
-        if let Some(wanted_fp) = target_fp {
-            if let Some((addr, _)) = found.iter().find(|(addr, adv)| {
-                adv.fingerprint_hex.eq_ignore_ascii_case(wanted_fp)
-                    && addr.to_string() != current_address
-            }) {
-                return Some(addr.to_string());
-            }
+        if let Some((addr, _)) = found.iter().find(|(addr, adv)| {
+            adv.fingerprint_hex.eq_ignore_ascii_case(target_fp)
+                && addr.to_string() != current_address
+        }) {
+            return Some(addr.to_string());
         }
-        // Target name + pinned fingerprint match next, then any pinned peer.
+        // Target name + pinned fingerprint match next (re-paired identity).
         if let Some((addr, _)) = found.iter().find(|(addr, adv)| {
             matches_target(&adv.fingerprint_hex, &adv.node_name)
                 && addr.to_string() != current_address
@@ -3286,15 +3301,11 @@ async fn heal_peer_address(
     }
 
     // 3. History-based hostname / mDNS resolution (`<name>:42110`, `<name>.local:42110`).
+    // Target name ONLY: resolving an unrelated book entry's hostname
+    // would retarget the dial at a different machine.
     let mut candidate_names = Vec::new();
-    if let Some(name) = target_name.filter(|n| !n.trim().is_empty()) {
-        candidate_names.push(name.trim().to_owned());
-    }
-    for peer in &peers.peers {
-        let n = peer.name.trim();
-        if !n.is_empty() && !candidate_names.iter().any(|c| c.eq_ignore_ascii_case(n)) {
-            candidate_names.push(n.to_owned());
-        }
+    if !target_name.trim().is_empty() {
+        candidate_names.push(target_name.trim().to_owned());
     }
     for name in candidate_names {
         for host_query in [
@@ -18478,8 +18489,29 @@ async fn connect_input(
     .await
     .map_err(|_| anyhow::anyhow!("connect to {addr} timed out"))??;
     let fingerprint = peer_fingerprint(&conn)?;
-    if !peers.is_pinned(&fingerprint) {
-        bail!("peer {addr} is not paired (fingerprint {fingerprint})");
+    // Trust check on the SAME connection (no TOCTOU): pinned by TLS to
+    // the intended/owner fingerprint in the normal case; in the relaxed
+    // sibling case the presented identity must still be exactly the
+    // intended peer or the sibling address owner — never just "some
+    // pinned peer" (a different trusted machine squatting the address
+    // must not silently take over the link).
+    let acceptable = match (intended_fingerprint, owner.as_deref()) {
+        (Some(intended), Some(owner_fp)) => {
+            fingerprint == intended || fingerprint == owner_fp
+        }
+        (Some(intended), None) => fingerprint == intended,
+        (None, _) => peers.is_pinned(&fingerprint),
+    };
+    if !acceptable {
+        bail!("peer {addr} is not the intended device (fingerprint {fingerprint})");
+    }
+    if pin_to.is_none() {
+        tracing::warn!(
+            peer = %addr,
+            presented = %fingerprint,
+            intended = ?intended_fingerprint,
+            "sibling-address dial accepted on the relaxed path: presented identity is the intended peer or its sibling owner"
+        );
     }
     let (send, recv, motion_send, capabilities) = open_episode_stream(&conn, policy).await?;
     Ok((conn, send, recv, motion_send, capabilities))
@@ -20057,6 +20089,24 @@ mod tests {
         )));
         // Display-case text never matches (the matcher is lowercase-only).
         assert!(!is_link_ended_rejection(&anyhow::anyhow!("Link ended")));
+    }
+
+    #[test]
+    fn ban_fifo_evicts_oldest_only() {
+        // Past the cap only the oldest ban ages out; the set must NOT
+        // wholesale-clear (which would un-ban every dead epoch at once).
+        let mut set = std::collections::VecDeque::new();
+        for i in 0..33u64 {
+            ban_fifo(&mut set, 1000 + i);
+        }
+        assert_eq!(set.len(), 32);
+        assert!(!set.contains(&1000), "oldest ban evicted");
+        assert!(set.contains(&1001), "second-oldest ban survives");
+        assert!(set.contains(&1032), "newest ban present");
+        // Re-banning an existing epoch is a no-op (no duplicate, no evict).
+        ban_fifo(&mut set, 1032);
+        assert_eq!(set.len(), 32);
+        assert!(set.contains(&1001));
     }
 
     #[test]
