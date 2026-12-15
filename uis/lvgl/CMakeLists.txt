@@ -66,7 +66,6 @@ add_executable(thekvm-ui-lvgl
   src/ui_devices.c
   src/ui_settings.c
   src/ui_guide.c
-  src/ui_pairing.c
   src/driver_offscreen.c
 )
 target_include_directories(thekvm-ui-lvgl PRIVATE src)
@@ -105,5 +104,7 @@ add_test(NAME guide_screenshot
   COMMAND thekvm-ui-lvgl --screen=guide --screenshot=${CMAKE_CURRENT_BINARY_DIR}/guide.ppm)
 add_test(NAME pairing_screenshot
   COMMAND thekvm-ui-lvgl --screen=pairing --screenshot=${CMAKE_CURRENT_BINARY_DIR}/pairing.ppm)
-set_tests_properties(connect_screenshot devices_screenshot settings_screenshot guide_screenshot pairing_screenshot
+add_test(NAME banners_screenshot
+  COMMAND thekvm-ui-lvgl --screen=banners --screenshot=${CMAKE_CURRENT_BINARY_DIR}/banners.ppm)
+set_tests_properties(connect_screenshot devices_screenshot settings_screenshot guide_screenshot pairing_screenshot banners_screenshot
   PROPERTIES PASS_REGULAR_EXPRESSION "screenshot written")

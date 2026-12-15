@@ -168,13 +168,14 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): inline pairing
-  surfaces + floating banners, guide MonitorCard diagrams +
-  expanding-ring radar, overflow menu/details/delete/rename,
-  discovery sheet, hover cursor shaping, light theme, custom overlay
-  scrollbars. (Guide numbered step circles and Connect/Scan spinner
-  arcs landed in round 2; the custom role dropdown popup landed in
-  round 3; the arrangement mesh landed in round 4.)
+- Still deferred (audit items, next segments): guide MonitorCard
+  diagrams + expanding-ring radar, overflow menu/details/delete/
+  rename, discovery sheet, hover cursor shaping, light theme,
+  custom overlay scrollbars. (Guide numbered step circles and
+  Connect/Scan spinner arcs landed in round 2; the custom role
+  dropdown popup landed in round 3; the arrangement mesh landed in
+  round 4; inline pairing surfaces + floating banners landed in
+  round 5.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -228,6 +229,19 @@
   with arrows tracking, and the settled flipped state with bars on
   the correct sides. Drag itself shares the verified CLICKED/PRESS
   dispatch (synthetic mouse cannot reach the SDL window here).
+- **LVGL inline pairing + floating banners (round 5)**: the pairing
+  modal (`ui_pairing.c`, deleted) is replaced by Slint's three
+  surfaces: inline Connect-page ceremonies (outgoing compare-codes,
+  incoming pairing, incoming link — both directions visible at
+  once, verbatim copy/colors/sizes, shared approve/deny handlers),
+  floating top-layer banners (amber pairing `#453008`/`#f59e0b`,
+  green link `#123a2a`, both with the auto-connect checkbox), and
+  the 400x52 amber clipboard toast with 5s auto-dismiss + close
+  button. Verified: offscreen `--screen=pairing|incoming|linkreq|
+  banners` renders (ctest now 6/6 incl. banners_screenshot); SDL
+  keyboard probe Tabbed to the pairing banner's Allow, Enter
+  dismissed the banner (link banner moved up, status notice fired,
+  toast auto-dismissed at 5s).
 
 ## Drag-and-drop bridge design (not yet implemented)
 True file drag-and-drop across the edge needs a bridge between the

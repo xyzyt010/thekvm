@@ -3,8 +3,8 @@
 #include "ui_devices.h"
 #include "ui_settings.h"
 #include "ui_guide.h"
-#include "ui_pairing.h"
 #include "theme_c.h"
+#include <stdio.h>
 
 /* App shell (DESIGN C): mirrors production Slint navigation exactly.
  * Main view: 52px header ("TheKVM" 27/800 + gear Settings 126x38).
@@ -112,6 +112,207 @@ void ui_app_set_status(const char *text)
     lv_obj_clear_flag(notice_bar, LV_OBJ_FLAG_HIDDEN);
     if(notice_timer) lv_timer_resume(notice_timer);
     if(notice_timer) lv_timer_reset(notice_timer);
+}
+
+/* ---- Floating approval banners + clipboard toast (Slint parity) -------
+ * Zero-layout-cost overlays on the top layer: they float above every
+ * page at (12,12) and occupy space only while pending. Pairing banner
+ * is amber (#453008 on #f59e0b), link banner green (#123a2a), toast
+ * amber-dark (#3b2f07) auto-dismissing after 5 s. Buttons route into
+ * ui_connect's incoming approve/deny handlers (shared with the inline
+ * Connect-page ceremonies). */
+
+static lv_obj_t *banner_host, *pair_banner, *link_banner, *toast_row;
+static lv_obj_t *pair_banner_lbl, *link_banner_lbl, *toast_lbl;
+static lv_timer_t *toast_timer;
+
+static int obj_visible(lv_obj_t *o)
+{
+    return o && !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void banner_host_refresh(void)
+{
+    if(!banner_host) return;
+    if(obj_visible(pair_banner) || obj_visible(link_banner) || obj_visible(toast_row))
+        lv_obj_clear_flag(banner_host, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(banner_host, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_app_hide_pairing_banner(void)
+{
+    if(pair_banner) lv_obj_add_flag(pair_banner, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+}
+
+void ui_app_hide_link_banner(void)
+{
+    if(link_banner) lv_obj_add_flag(link_banner, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+}
+
+void ui_app_hide_toast(void)
+{
+    if(toast_timer) { lv_timer_del(toast_timer); toast_timer = NULL; }
+    if(toast_row) lv_obj_add_flag(toast_row, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+}
+
+void ui_app_show_pairing_banner(const char *peer_name, const char *code)
+{
+    char buf[192];
+    if(code && code[0])
+        snprintf(buf, sizeof(buf), "Pairing request | %s | code %s",
+                 peer_name ? peer_name : "", code);
+    else
+        snprintf(buf, sizeof(buf), "Pairing request | %s", peer_name ? peer_name : "");
+    if(pair_banner_lbl) lv_label_set_text(pair_banner_lbl, buf);
+    if(pair_banner) lv_obj_clear_flag(pair_banner, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+    if(banner_host) lv_obj_move_foreground(banner_host);
+}
+
+void ui_app_show_link_banner(const char *peer_name)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Link request | %s", peer_name ? peer_name : "");
+    if(link_banner_lbl) lv_label_set_text(link_banner_lbl, buf);
+    if(link_banner) lv_obj_clear_flag(link_banner, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+    if(banner_host) lv_obj_move_foreground(banner_host);
+}
+
+static void toast_timer_cb(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    toast_timer = NULL;
+    ui_app_hide_toast();
+}
+
+void ui_app_show_toast(const char *text)
+{
+    if(toast_lbl && text) lv_label_set_text(toast_lbl, text);
+    if(toast_row) lv_obj_clear_flag(toast_row, LV_OBJ_FLAG_HIDDEN);
+    banner_host_refresh();
+    if(banner_host) lv_obj_move_foreground(banner_host);
+    if(toast_timer) lv_timer_del(toast_timer);
+    toast_timer = lv_timer_create(toast_timer_cb, 5000, NULL);
+}
+
+static void banner_pair_allow(lv_event_t *e) { (void)e; ui_connect_incoming_pairing_approved(); }
+static void banner_pair_deny(lv_event_t *e)  { (void)e; ui_connect_incoming_pairing_denied(); }
+static void banner_link_allow(lv_event_t *e) { (void)e; ui_connect_incoming_link_approved(); }
+static void banner_link_deny(lv_event_t *e)  { (void)e; ui_connect_incoming_link_denied(); }
+static void toast_close_clicked(lv_event_t *e) { (void)e; ui_app_hide_toast(); }
+
+static lv_obj_t *banner_card(lv_obj_t *parent, uint32_t bg, uint32_t border)
+{
+    lv_obj_t *c = lv_obj_create(parent);
+    th_apply_flat(c);
+    lv_obj_set_size(c, lv_pct(100), 92);
+    lv_obj_set_style_bg_color(c, th_color(bg), 0);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(c, th_color(border), 0);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_radius(c, 10, 0);
+    lv_obj_set_style_shadow_width(c, 0, 0);
+    lv_obj_set_style_pad_all(c, 10, 0);
+    lv_obj_set_style_pad_row(c, 8, 0);
+    lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+    return c;
+}
+
+static lv_obj_t *banner_row(lv_obj_t *card, uint32_t text_color,
+                            lv_event_cb_t acb, lv_event_cb_t dcb)
+{
+    lv_obj_t *row = th_flat(card);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_height(row, 36);
+    lv_obj_set_style_pad_column(row, 10, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *lbl = th_label(row, "", th_font(15, TH_FONT_BOLD), text_color);
+    lv_obj_set_flex_grow(lbl, 1);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_t *allow = th_button(row, "Allow", TH_BTN_PRIMARY, 96, 36);
+    lv_obj_add_event_cb(allow, acb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *deny = th_button(row, "Deny", TH_BTN_SECONDARY, 96, 36);
+    lv_obj_add_event_cb(deny, dcb, LV_EVENT_CLICKED, NULL);
+    return lbl;
+}
+
+static void banner_checkbox(lv_obj_t *card)
+{
+    lv_obj_t *cb = lv_checkbox_create(card);
+    lv_checkbox_set_text(cb, "Auto-connect this computer next time");
+    th_apply_checkbox(cb);
+    lv_obj_add_state(cb, LV_STATE_CHECKED);
+}
+
+static void build_banners(void)
+{
+    banner_host = lv_obj_create(lv_layer_top());
+    th_apply_flat(banner_host);
+    lv_obj_set_flex_flow(banner_host, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(banner_host, lv_pct(100));
+    lv_obj_set_height(banner_host, LV_SIZE_CONTENT);
+    lv_obj_set_pos(banner_host, 0, 0);
+    lv_obj_set_style_pad_all(banner_host, 12, 0);
+    lv_obj_set_style_pad_row(banner_host, 8, 0);
+    lv_obj_clear_flag(banner_host, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(banner_host, LV_OBJ_FLAG_CLICKABLE);
+
+    pair_banner = banner_card(banner_host, 0x453008, 0xF59E0B);
+    pair_banner_lbl = banner_row(pair_banner, 0xFDE68A, banner_pair_allow, banner_pair_deny);
+    banner_checkbox(pair_banner);
+
+    link_banner = banner_card(banner_host, 0x123A2A, TH_HEX_GREEN);
+    link_banner_lbl = banner_row(link_banner, 0xA7F3D0, banner_link_allow, banner_link_deny);
+    banner_checkbox(link_banner);
+
+    toast_row = th_flat(banner_host);
+    lv_obj_set_width(toast_row, lv_pct(100));
+    lv_obj_set_height(toast_row, 52);
+    lv_obj_set_flex_align(toast_row, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(toast_row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(toast_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(toast_row, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *tcard = lv_obj_create(toast_row);
+    th_apply_flat(tcard);
+    lv_obj_set_size(tcard, 400, 52);
+    lv_obj_set_style_bg_color(tcard, th_color(0x3B2F07), 0);
+    lv_obj_set_style_bg_opa(tcard, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(tcard, th_color(0xF59E0B), 0);
+    lv_obj_set_style_border_width(tcard, 1, 0);
+    lv_obj_set_style_radius(tcard, 10, 0);
+    lv_obj_set_style_shadow_width(tcard, 0, 0);
+    lv_obj_set_style_pad_left(tcard, 12, 0);
+    lv_obj_set_style_pad_right(tcard, 8, 0);
+    lv_obj_set_style_pad_column(tcard, 8, 0);
+    lv_obj_set_flex_flow(tcard, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(tcard, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(tcard, LV_OBJ_FLAG_SCROLLABLE);
+
+    toast_lbl = th_label(tcard, "", th_font(15, TH_FONT_REGULAR), 0xFCD34D);
+    lv_obj_set_flex_grow(toast_lbl, 1);
+    lv_label_set_long_mode(toast_lbl, LV_LABEL_LONG_WRAP);
+
+    lv_obj_t *xbtn = lv_button_create(tcard);
+    lv_obj_set_size(xbtn, 32, 32);
+    lv_obj_set_style_bg_opa(xbtn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(xbtn, 0, 0);
+    lv_obj_set_style_radius(xbtn, 8, 0);
+    lv_obj_set_style_shadow_width(xbtn, 0, 0);
+    lv_obj_set_style_pad_all(xbtn, 0, 0);
+    lv_obj_clear_flag(xbtn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *xlbl = th_label(xbtn, "x", th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+    lv_obj_align(xlbl, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_event_cb(xbtn, toast_close_clicked, LV_EVENT_CLICKED, NULL);
+
+    banner_host_refresh();
 }
 
 /* Flat header button (gear/back): transparent, hover fill, centred label. */
@@ -264,8 +465,8 @@ void ui_app_build(void)
 
     guide_page = ui_guide_create(host);
 
-    /* Pairing overlay lives on the top layer, above everything. */
-    ui_pairing_create();
+    /* Floating approval banners + toast live on the top layer. */
+    build_banners();
 
     ui_app_show_page(UI_PAGE_CONNECT);
 }

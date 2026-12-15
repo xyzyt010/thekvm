@@ -28,4 +28,14 @@ void ui_app_guide_back(void);
 /* Transient notice strip (auto-hides after 7 s), mock feedback. */
 void ui_app_set_status(const char *text);
 
+/* Floating approval banners + clipboard toast on the top layer
+ * (Slint parity): zero layout cost, visible on every page. Banner
+ * buttons route into ui_connect's incoming approve/deny handlers. */
+void ui_app_show_pairing_banner(const char *peer_name, const char *code);
+void ui_app_show_link_banner(const char *peer_name);
+void ui_app_hide_pairing_banner(void);
+void ui_app_hide_link_banner(void);
+void ui_app_show_toast(const char *text);
+void ui_app_hide_toast(void);
+
 #endif /* UI_APP_H */

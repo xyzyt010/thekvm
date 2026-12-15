@@ -1,7 +1,6 @@
 #include "lvgl.h"
 #include "ui_app.h"
 #include "ui_connect.h"
-#include "ui_pairing.h"
 #include "backend_stub.h"
 #include "driver_offscreen.h"
 #ifdef THEKVM_UI_HAVE_SDL2
@@ -21,8 +20,10 @@
  *   thekvm-ui-lvgl --screen=pairing --screenshot=pairing.ppm
  *
  * Screens: connect (default) | devices | settings | guide | pairing |
- * rolepopup (pairing = Connect page with the pairing dialog open;
- * rolepopup = Connect page with the role dropdown popup open).
+ * incoming | linkreq | banners | rolepopup (pairing/incoming/linkreq =
+ * Connect page with that inline ceremony visible; banners = Devices
+ * page with both floating banners + toast; rolepopup = Connect page
+ * with the role dropdown popup open).
  *
  * Without SDL2 there is no window to open: the app renders a few frames
  * offscreen and exits with a note (use --screenshot to see a screen).
@@ -30,7 +31,7 @@
 
 static void print_usage(const char *argv0)
 {
-    printf("Usage: %s [--screen=connect|devices|settings|guide|pairing]\n"
+    printf("Usage: %s [--screen=connect|devices|settings|guide|pairing|incoming|linkreq|banners|rolepopup]\n"
            "            [--screenshot=path.ppm] [--width=N --height=N]\n", argv0);
 }
 
@@ -119,7 +120,18 @@ int main(int argc, char **argv)
         ui_app_show_page(UI_PAGE_GUIDE);
     } else if(strcmp(screen, "pairing") == 0) {
         ui_app_show_page(UI_PAGE_CONNECT);
-        ui_pairing_show("Studio-PC", "192.168.1.41", 1);
+        ui_connect_show_outgoing("Studio-PC");
+    } else if(strcmp(screen, "incoming") == 0) {
+        ui_app_show_page(UI_PAGE_CONNECT);
+        ui_connect_show_incoming_pairing("Studio-PC");
+    } else if(strcmp(screen, "linkreq") == 0) {
+        ui_app_show_page(UI_PAGE_CONNECT);
+        ui_connect_show_incoming_link("Studio-PC");
+    } else if(strcmp(screen, "banners") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_app_show_pairing_banner("Studio-PC", backend_stub_pairing_code());
+        ui_app_show_link_banner("Office-PC");
+        ui_app_show_toast("File copied to Studio-PC | clip-test-file.txt (mock)");
     } else if(strcmp(screen, "rolepopup") == 0) {
         ui_app_show_page(UI_PAGE_CONNECT);
         lv_obj_update_layout(lv_screen_active());

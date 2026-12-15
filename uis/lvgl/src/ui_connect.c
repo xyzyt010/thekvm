@@ -1,5 +1,4 @@
 #include "ui_connect.h"
-#include "ui_pairing.h"
 #include "ui_app.h"
 #include "ui_widgets.h"
 #include "theme_c.h"
@@ -42,6 +41,10 @@ typedef struct {
     int spinner_angle; /* tenths of a degree */
     lv_obj_t *self_lbl;
     lv_obj_t *self_dot;
+    /* Inline pairing ceremonies (hidden unless pending). */
+    lv_obj_t *outgoing_block, *outgoing_title;
+    lv_obj_t *inpair_block, *inpair_title, *inpair_code, *inpair_cb;
+    lv_obj_t *inlink_block, *inlink_title, *inlink_cb;
     lv_obj_t *list_box;          /* Connected Computers rows */
     lv_obj_t *row_by_peer[8];    /* row object per nearby index, or NULL */
     int peer_connected[8];
@@ -516,6 +519,147 @@ void ui_connect_open_role_popup(void)
     open_role_popup();
 }
 
+/* --- inline pairing ceremonies (Slint parity) ---------------------------
+ * No modal anywhere: the outgoing code check, an incoming pairing and
+ * an incoming link each render inline in the Connect page flow, and
+ * both directions may be visible at once (the both-pressed-Connect
+ * rendezvous must never deadlock into mutual blindness). The floating
+ * banners in ui_app route into the same approve/deny handlers. */
+
+static void hide_if(lv_obj_t *o) { if(o) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN); }
+static void show_if(lv_obj_t *o) { if(o) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN); }
+
+void ui_connect_hide_outgoing(void) { hide_if(st.outgoing_block); }
+
+void ui_connect_show_outgoing(const char *peer_name)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Does %s show this code?",
+             (peer_name && peer_name[0]) ? peer_name : "the other computer");
+    if(st.outgoing_title) lv_label_set_text(st.outgoing_title, buf);
+    show_if(st.outgoing_block);
+}
+
+void ui_connect_show_incoming_pairing(const char *peer_name)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Incoming pairing | %s", peer_name ? peer_name : "");
+    if(st.inpair_title) lv_label_set_text(st.inpair_title, buf);
+    if(st.inpair_code) lv_label_set_text(st.inpair_code, backend_stub_pairing_code());
+    show_if(st.inpair_block);
+}
+
+void ui_connect_show_incoming_link(const char *peer_name)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Link request | %s", peer_name ? peer_name : "");
+    if(st.inlink_title) lv_label_set_text(st.inlink_title, buf);
+    show_if(st.inlink_block);
+}
+
+void ui_connect_incoming_pairing_approved(void)
+{
+    hide_if(st.inpair_block);
+    ui_app_hide_pairing_banner();
+    if(st.pending_connect >= 0) ui_connect_on_pairing_allowed();
+    else ui_app_set_status("Pairing approved (mock) | link established");
+}
+
+void ui_connect_incoming_pairing_denied(void)
+{
+    hide_if(st.inpair_block);
+    ui_app_hide_pairing_banner();
+    if(st.pending_connect >= 0) ui_connect_on_pairing_denied();
+    else ui_app_set_status("Pairing denied (mock)");
+}
+
+void ui_connect_incoming_link_approved(void)
+{
+    hide_if(st.inlink_block);
+    ui_app_hide_link_banner();
+    ui_app_set_status("Link approved (mock)");
+}
+
+void ui_connect_incoming_link_denied(void)
+{
+    hide_if(st.inlink_block);
+    ui_app_hide_link_banner();
+    ui_app_set_status("Link denied (mock)");
+}
+
+static void outgoing_match_clicked(lv_event_t *e)
+{
+    (void)e;
+    ui_connect_hide_outgoing();
+    ui_connect_on_pairing_allowed();
+}
+
+static void outgoing_cancel_clicked(lv_event_t *e)
+{
+    (void)e;
+    ui_connect_hide_outgoing();
+    refresh_session_label("");
+    ui_app_set_status("Pairing cancelled (mock)");
+}
+
+static void inpair_allow_clicked(lv_event_t *e) { (void)e; ui_connect_incoming_pairing_approved(); }
+static void inpair_deny_clicked(lv_event_t *e)  { (void)e; ui_connect_incoming_pairing_denied(); }
+static void inlink_allow_clicked(lv_event_t *e) { (void)e; ui_connect_incoming_link_approved(); }
+static void inlink_deny_clicked(lv_event_t *e)  { (void)e; ui_connect_incoming_link_denied(); }
+
+static lv_obj_t *ceremony_block(lv_obj_t *parent)
+{
+    lv_obj_t *b = lv_obj_create(parent);
+    th_apply_flat(b);
+    lv_obj_set_flex_flow(b, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(b, lv_pct(100));
+    lv_obj_set_height(b, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_set_style_pad_row(b, 6, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+    return b;
+}
+
+static void ceremony_buttons(lv_obj_t *parent, const char *primary,
+                             const char *secondary, int32_t bw,
+                             lv_event_cb_t pcb, lv_event_cb_t scb)
+{
+    lv_obj_t *row = th_flat(parent);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_height(row, 36);
+    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *a = th_button(row, primary, TH_BTN_PRIMARY, bw, 36);
+    lv_obj_add_event_cb(a, pcb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *b2 = th_button(row, secondary, TH_BTN_SECONDARY, bw, 36);
+    lv_obj_add_event_cb(b2, scb, LV_EVENT_CLICKED, NULL);
+}
+
+static lv_obj_t *ceremony_checkbox(lv_obj_t *parent)
+{
+    lv_obj_t *row = th_flat(parent);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_height(row, 28);
+    th_spacer(row);
+    lv_obj_t *cb = lv_checkbox_create(row);
+    lv_checkbox_set_text(cb, "Auto-connect this computer next time");
+    th_apply_checkbox(cb);
+    lv_obj_add_state(cb, LV_STATE_CHECKED);
+    th_spacer(row);
+    return cb;
+}
+
+static lv_obj_t *ceremony_code(lv_obj_t *parent)
+{
+    lv_obj_t *c = th_label(parent, backend_stub_pairing_code(),
+                           th_font(29, TH_FONT_XBOLD), TH_HEX_GREEN);
+    lv_obj_set_style_text_letter_space(c, 6, 0);
+    lv_obj_set_width(c, lv_pct(100));
+    lv_obj_set_style_text_align(c, LV_TEXT_ALIGN_CENTER, 0);
+    return c;
+}
+
 static void connect_clicked(lv_event_t *e)
 {
     (void)e;
@@ -533,9 +677,10 @@ static void connect_clicked(lv_event_t *e)
         ui_app_set_status("Disconnected from mock peer");
         return;
     }
-    /* Connect goes through the pairing ceremony first, like the real app. */
+    /* Connect goes through the inline pairing ceremony first, like
+     * the real app (no modal). */
     st.pending_connect = idx;
-    ui_pairing_show(p->name, p->address, 0);
+    ui_connect_show_outgoing(p->name);
 }
 
 /* Pairing approved -> the button reads "Connecting…" (never a premature
@@ -548,7 +693,7 @@ static void connect_settle_cb(lv_timer_t *t)
     refresh_session_label("");
 }
 
-/* --- pairing outcomes (from ui_pairing) -------------------------------- */
+/* --- pairing outcomes (inline ceremonies) ------------------------------ */
 
 void ui_connect_on_pairing_allowed(void)
 {
@@ -766,9 +911,34 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_set_width(st.session_lbl, lv_pct(100));
     lv_label_set_long_mode(st.session_lbl, LV_LABEL_LONG_WRAP);
 
-    /* The six-digit code itself lives in the pairing dialog (and behind
-     * Manual control in the real app), matching the Slint app's default
-     * Connect page, which does not show a standing code line. */
+    /* ---- Inline pairing ceremonies ------------------------------------ */
+    st.outgoing_block = ceremony_block(page);
+    st.outgoing_title = th_label(st.outgoing_block, "Does the other computer show this code?",
+                                 th_font(15, TH_FONT_BOLD), TH_HEX_AMBER);
+    lv_obj_set_width(st.outgoing_title, lv_pct(100));
+    lv_label_set_long_mode(st.outgoing_title, LV_LABEL_LONG_WRAP);
+    ceremony_code(st.outgoing_block);
+    ceremony_buttons(st.outgoing_block, "Codes match", "Cancel", 110,
+                     outgoing_match_clicked, outgoing_cancel_clicked);
+
+    st.inpair_block = ceremony_block(page);
+    st.inpair_title = th_label(st.inpair_block, "Incoming pairing | ",
+                               th_font(15, TH_FONT_BOLD), TH_HEX_AMBER);
+    lv_obj_set_width(st.inpair_title, lv_pct(100));
+    lv_label_set_long_mode(st.inpair_title, LV_LABEL_LONG_WRAP);
+    st.inpair_code = ceremony_code(st.inpair_block);
+    ceremony_buttons(st.inpair_block, "Allow", "Deny", 96,
+                     inpair_allow_clicked, inpair_deny_clicked);
+    st.inpair_cb = ceremony_checkbox(st.inpair_block);
+
+    st.inlink_block = ceremony_block(page);
+    st.inlink_title = th_label(st.inlink_block, "Link request | ",
+                               th_font(15, TH_FONT_BOLD), 0x6EE7B7);
+    lv_obj_set_width(st.inlink_title, lv_pct(100));
+    lv_label_set_long_mode(st.inlink_title, LV_LABEL_LONG_WRAP);
+    ceremony_buttons(st.inlink_block, "Allow", "Deny", 96,
+                     inlink_allow_clicked, inlink_deny_clicked);
+    st.inlink_cb = ceremony_checkbox(st.inlink_block);
 
     return page;
 }
