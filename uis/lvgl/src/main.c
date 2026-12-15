@@ -138,6 +138,12 @@ int main(int argc, char **argv)
         ui_app_show_page(UI_PAGE_DEVICES);
         lv_obj_update_layout(lv_screen_active());
         ui_devices_show_overflow(0);
+    } else if(strcmp(screen, "sheetlive") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_devices_open_discovery(0);
+    } else if(strcmp(screen, "sheet") == 0) {
+        ui_app_show_page(UI_PAGE_DEVICES);
+        ui_devices_open_discovery(1);
     } else if(strcmp(screen, "details") == 0) {
         ui_app_show_page(UI_PAGE_DEVICES);
         ui_devices_show_details(0);

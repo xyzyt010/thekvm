@@ -15,5 +15,6 @@ void ui_devices_show_overflow(int idx);
 void ui_devices_open_rename(int idx);
 void ui_devices_show_details(int idx);
 void ui_devices_show_confirm(int idx);
+void ui_devices_open_discovery(int finished);
 
 #endif /* UI_DEVICES_H */

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* Devices page: spatial arrangement grid + crossing edges + multi-node.
  * backend_stub seam: tiles/rows/toggles are mock; the real app feeds
@@ -759,6 +760,394 @@ static void build_rename_editor(lv_obj_t *parent)
     lv_obj_add_state(rename_save_btn, LV_STATE_DISABLED);
 }
 
+/* ---- Discovery sheet (Slint parity) -------------------------------------
+ * Card below the allowed list: 46px radar icon (rings + sweeping comet
+ * arc while scanning), found-count status, rescan button (donut while
+ * scanning), close button, and tappable result rows. Mock scan settles
+ * after ~1.8s into the stub nearby list. */
+
+static lv_obj_t *disc_sheet, *disc_status, *disc_hint, *disc_rows;
+static lv_obj_t *disc_comet, *disc_donut, *disc_glyph, *disc_comet_donut;
+static lv_point_precise_t *disc_donut_p;
+static lv_point_precise_t disc_comet_p[8];
+static int disc_scanning;
+static int disc_found_count;
+static int disc_scanned_once;
+static int disc_angle_tenths;
+static int disc_donut_angle;
+static int disc_scan_phase;
+static lv_timer_t *disc_scan_timer;
+
+static void disc_line(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
+                      const lv_point_precise_t *pts, uint32_t cnt, uint32_t color)
+{
+    lv_obj_t *o = lv_line_create(parent);
+    lv_line_set_points(o, pts, cnt);
+    lv_obj_set_style_line_color(o, th_color(color), LV_PART_MAIN);
+    lv_obj_set_style_line_width(o, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+}
+
+static void disc_update_comet(void)
+{
+    if(!disc_comet) return;
+    float base = (float)disc_angle_tenths / 10.0f * 0.0174533f;
+    for(int k = 0; k < 8; k++) {
+        float a = base + (float)k * 10.0f * 0.0174533f;
+        disc_comet_p[k].x = (lv_coord_t)(20 + 19 * cosf(a));
+        disc_comet_p[k].y = (lv_coord_t)(20 + 19 * sinf(a));
+    }
+    lv_obj_invalidate(disc_comet);
+}
+
+static void disc_update_donut(void)
+{
+    if(!disc_comet_donut || !disc_donut_p) return;
+    float base = (float)disc_donut_angle / 10.0f * 0.0174533f;
+    for(int k = 0; k < 5; k++) {
+        float a = base + (float)k * 10.0f * 0.0174533f;
+        disc_donut_p[k].x = (lv_coord_t)(16 + 7 * cosf(a));
+        disc_donut_p[k].y = (lv_coord_t)(16 + 7 * sinf(a));
+    }
+    lv_obj_invalidate(disc_comet_donut);
+}
+
+static void disc_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    if(!disc_scanning) return;
+    disc_angle_tenths = (disc_angle_tenths + 140) % 3600;
+    disc_donut_angle = (disc_donut_angle + 37) % 3600;
+    disc_update_comet();
+    disc_update_donut();
+}
+
+static void disc_row_clicked(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    int n = 0;
+    const backend_peer_t *nearby = backend_stub_nearby(&n);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Connecting to %s (mock)",
+             (idx >= 0 && idx < n) ? nearby[idx].name : "?");
+    ui_app_set_status(buf);
+    if(disc_sheet) lv_obj_add_flag(disc_sheet, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void disc_refresh_header(void)
+{
+    if(disc_status) {
+        if(disc_found_count == 0) {
+            lv_label_set_text(disc_status, disc_scanning ? "" : "No devices found yet");
+        } else if(disc_found_count == 1) {
+            lv_label_set_text(disc_status, "1 device found");
+        } else {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%d devices found", disc_found_count);
+            lv_label_set_text(disc_status, buf);
+        }
+    }
+    if(disc_hint) {
+        if(!disc_scanning && disc_found_count == 0)
+            lv_obj_clear_flag(disc_hint, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(disc_hint, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(disc_donut) {
+        if(disc_scanning) lv_obj_clear_flag(disc_donut, LV_OBJ_FLAG_HIDDEN);
+        else              lv_obj_add_flag(disc_donut, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(disc_glyph) {
+        if(disc_scanning) lv_obj_add_flag(disc_glyph, LV_OBJ_FLAG_HIDDEN);
+        else              lv_obj_clear_flag(disc_glyph, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(disc_comet) {
+        if(disc_scanning) lv_obj_clear_flag(disc_comet, LV_OBJ_FLAG_HIDDEN);
+        else              lv_obj_add_flag(disc_comet, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void disc_populate(void)
+{
+    if(!disc_rows) return;
+    lv_obj_clean(disc_rows);
+    int n = 0;
+    const backend_peer_t *nearby = backend_stub_nearby(&n);
+    disc_found_count = n;
+    for(int i = 0; i < n; i++) {
+        lv_obj_t *row = lv_obj_create(disc_rows);
+        th_apply_flat(row);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, 36);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_bg_color(row, th_color(TH_HEX_PANEL_RAISED), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(row, th_color(TH_HEX_BORDER), 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_pad_left(row, 10, 0);
+        lv_obj_set_style_pad_right(row, 10, 0);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, disc_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), row);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s | %s", nearby[i].name, nearby[i].address);
+        lv_obj_t *lbl = th_label(row, buf, th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+        lv_obj_set_width(lbl, lv_pct(100));
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    }
+}
+
+static void disc_scan_timer_cb(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    disc_scan_timer = NULL;
+    disc_scanning = 0;
+    disc_scanned_once = 1;
+    disc_populate();
+    disc_refresh_header();
+}
+
+static void disc_start_scan(void)
+{
+    if(disc_scanning) return;
+    disc_scanning = 1;
+    disc_refresh_header();
+    if(!disc_scan_timer)
+        disc_scan_timer = lv_timer_create(disc_scan_timer_cb, 1800, NULL);
+}
+
+static void disc_open(int start_scan)
+{
+    if(!disc_sheet) return;
+    lv_obj_clear_flag(disc_sheet, LV_OBJ_FLAG_HIDDEN);
+    if(start_scan || !disc_scanned_once)
+        disc_start_scan();
+    else
+        disc_refresh_header();
+}
+
+static void disc_close_clicked(lv_event_t *e)
+{
+    (void)e;
+    if(disc_sheet) lv_obj_add_flag(disc_sheet, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void disc_rescan_clicked(lv_event_t *e)
+{
+    (void)e;
+    disc_start_scan();
+}
+
+static void disc_scan_btn_clicked(lv_event_t *e)
+{
+    (void)e;
+    disc_open(1);
+}
+
+static void disc_plus_clicked(lv_event_t *e)
+{
+    (void)e;
+    disc_open(0);
+}
+
+void ui_devices_open_discovery(int finished)
+{
+    if(!disc_sheet) return;
+    lv_obj_clear_flag(disc_sheet, LV_OBJ_FLAG_HIDDEN);
+    if(finished) {
+        disc_scanning = 0;
+        disc_scanned_once = 1;
+        disc_populate();
+        disc_refresh_header();
+    } else {
+        disc_start_scan();
+    }
+    if(allowed_page) {
+        lv_obj_update_layout(allowed_page);
+        lv_obj_scroll_to_view(disc_sheet, LV_ANIM_OFF);
+    }
+}
+
+static lv_obj_t *build_radar_icon(lv_obj_t *parent)
+{
+    lv_obj_t *box = lv_obj_create(parent);
+    th_apply_flat(box);
+    lv_obj_set_size(box, 46, 46);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE);
+
+    struct { int32_t pos; int32_t size; int32_t opa; } rings[2] = {
+        { 3, 40, 85 }, { 10, 26, 102 },
+    };
+    for(int i = 0; i < 2; i++) {
+        lv_obj_t *r = lv_obj_create(box);
+        th_apply_flat(r);
+        lv_obj_set_style_bg_opa(r, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(r, th_color(TH_HEX_GREEN), 0);
+        lv_obj_set_style_border_opa(r, (lv_opa_t)rings[i].opa, 0);
+        lv_obj_set_style_border_width(r, 1, 0);
+        lv_obj_set_style_radius(r, rings[i].size / 2, 0);
+        lv_obj_set_size(r, rings[i].size, rings[i].size);
+        lv_obj_set_pos(r, rings[i].pos, rings[i].pos);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    }
+    small_rect(box, 18, 18, 10, 10, 0xFFFFFF, 5);
+
+    disc_comet = lv_line_create(box);
+    lv_line_set_points_mutable(disc_comet, disc_comet_p, 8);
+    lv_obj_set_style_line_color(disc_comet, th_color(TH_HEX_GREEN), LV_PART_MAIN);
+    lv_obj_set_style_line_width(disc_comet, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(disc_comet, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(disc_comet, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(disc_comet, 3, 3);
+    lv_obj_set_size(disc_comet, 40, 40);
+    lv_obj_add_flag(disc_comet, LV_OBJ_FLAG_HIDDEN);
+    disc_update_comet();
+    return box;
+}
+
+static void build_discovery_sheet(lv_obj_t *parent)
+{
+    disc_sheet = lv_obj_create(parent);
+    th_apply_flat(disc_sheet);
+    lv_obj_set_flex_flow(disc_sheet, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(disc_sheet, lv_pct(100));
+    lv_obj_set_height(disc_sheet, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(disc_sheet, th_color(TH_HEX_PANEL), 0);
+    lv_obj_set_style_bg_opa(disc_sheet, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(disc_sheet, th_color(TH_HEX_BORDER), 0);
+    lv_obj_set_style_border_width(disc_sheet, 1, 0);
+    lv_obj_set_style_radius(disc_sheet, 12, 0);
+    lv_obj_set_style_shadow_width(disc_sheet, 0, 0);
+    lv_obj_set_style_pad_all(disc_sheet, 10, 0);
+    lv_obj_set_style_pad_row(disc_sheet, 8, 0);
+    lv_obj_clear_flag(disc_sheet, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(disc_sheet, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(disc_sheet, LV_OBJ_FLAG_HIDDEN);
+
+    /* Header: radar icon + status + rescan + close. */
+    lv_obj_t *head = th_flat(disc_sheet);
+    lv_obj_set_width(head, lv_pct(100));
+    lv_obj_set_height(head, 46);
+    lv_obj_set_style_pad_column(head, 10, 0);
+    lv_obj_set_flex_align(head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(head, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(head, LV_OBJ_FLAG_CLICKABLE);
+
+    build_radar_icon(head);
+
+    disc_status = th_label(head, "", th_font(15, TH_FONT_SEMIBOLD), TH_HEX_TEXT_2);
+    lv_obj_set_flex_grow(disc_status, 1);
+    lv_label_set_long_mode(disc_status, LV_LABEL_LONG_CLIP);
+
+    /* Rescan: refresh glyph, or the donut while scanning. */
+    lv_obj_t *rescan = lv_obj_create(head);
+    th_apply_flat(rescan);
+    lv_obj_set_size(rescan, 32, 32);
+    lv_obj_set_style_radius(rescan, 6, 0);
+    lv_obj_set_style_bg_color(rescan, th_color(TH_HEX_BORDER), LV_STATE_PRESSED);
+    lv_obj_set_style_pad_all(rescan, 0, 0);
+    lv_obj_clear_flag(rescan, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(rescan, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(rescan, disc_rescan_clicked, LV_EVENT_CLICKED, NULL);
+    if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), rescan);
+
+    disc_glyph = lv_obj_create(rescan);
+    th_apply_flat(disc_glyph);
+    lv_obj_set_size(disc_glyph, 16, 16);
+    lv_obj_set_pos(disc_glyph, 8, 8);
+    lv_obj_set_style_pad_all(disc_glyph, 0, 0);
+    lv_obj_clear_flag(disc_glyph, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(disc_glyph, LV_OBJ_FLAG_CLICKABLE);
+    {
+        static const lv_point_precise_t arc[10] = {
+            {12, 4}, {10, 3}, {8, 3}, {5, 3}, {3, 5},
+            {3, 8}, {4, 11}, {7, 13}, {10, 13}, {12, 11},
+        };
+        static const lv_point_precise_t headp[3] = { {9, 3}, {13, 3}, {13, 7} };
+        disc_line(disc_glyph, 0, 0, 16, 16, arc, 10, TH_HEX_FAINT);
+        disc_line(disc_glyph, 0, 0, 16, 16, headp, 3, TH_HEX_FAINT);
+    }
+
+    /* Scanning donut as explicit polylines (faint full ring + green
+     * comet), rotated by recomputing comet points in the tick —
+     * lv_arc's default-theme fill proved unreliable here. */
+    disc_donut = lv_obj_create(rescan);
+    th_apply_flat(disc_donut);
+    lv_obj_set_size(disc_donut, 32, 32);
+    lv_obj_set_pos(disc_donut, 0, 0);
+    lv_obj_set_style_pad_all(disc_donut, 0, 0);
+    lv_obj_clear_flag(disc_donut, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(disc_donut, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(disc_donut, LV_OBJ_FLAG_HIDDEN);
+    {
+        static lv_point_precise_t track_p[17];
+        static lv_point_precise_t comet_p[5];
+        for(int k = 0; k <= 16; k++) {
+            float a = (float)k * 22.5f * 0.0174533f;
+            track_p[k].x = (lv_coord_t)(16 + 7 * cosf(a));
+            track_p[k].y = (lv_coord_t)(16 + 7 * sinf(a));
+        }
+        disc_line(disc_donut, 0, 0, 32, 32, track_p, 17, TH_HEX_BORDER_STRONG);
+        disc_comet_donut = lv_line_create(disc_donut);
+        lv_line_set_points_mutable(disc_comet_donut, comet_p, 5);
+        lv_obj_set_style_line_color(disc_comet_donut, th_color(TH_HEX_GREEN), LV_PART_MAIN);
+        lv_obj_set_style_line_width(disc_comet_donut, 3, LV_PART_MAIN);
+        lv_obj_clear_flag(disc_comet_donut, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(disc_comet_donut, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(disc_comet_donut, 0, 0);
+        lv_obj_set_size(disc_comet_donut, 32, 32);
+        disc_donut_p = comet_p;
+        disc_update_donut();
+    }
+
+    /* Close: plain X in a 32px hit box. */
+    lv_obj_t *closeb = lv_obj_create(head);
+    th_apply_flat(closeb);
+    lv_obj_set_size(closeb, 32, 32);
+    lv_obj_set_style_radius(closeb, 6, 0);
+    lv_obj_set_style_bg_color(closeb, th_color(TH_HEX_BORDER), LV_STATE_PRESSED);
+    lv_obj_set_style_pad_all(closeb, 0, 0);
+    lv_obj_clear_flag(closeb, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(closeb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(closeb, disc_close_clicked, LV_EVENT_CLICKED, NULL);
+    if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), closeb);
+    {
+        static const lv_point_precise_t xl1[2] = { {1, 1}, {11, 11} };
+        static const lv_point_precise_t xl2[2] = { {11, 1}, {1, 11} };
+        disc_line(closeb, 10, 10, 12, 12, xl1, 2, TH_HEX_FAINT);
+        disc_line(closeb, 10, 10, 12, 12, xl2, 2, TH_HEX_FAINT);
+    }
+
+    lv_obj_t *sub = th_label(disc_sheet, "Tap a device to connect it",
+                             th_font(15, TH_FONT_REGULAR), TH_HEX_FAINT);
+    lv_obj_set_height(sub, 20);
+
+    disc_hint = th_label(disc_sheet, "Press the refresh icon to search again",
+                         th_font(15, TH_FONT_REGULAR), TH_HEX_FAINT);
+    lv_obj_set_height(disc_hint, 20);
+    lv_obj_add_flag(disc_hint, LV_OBJ_FLAG_HIDDEN);
+
+    disc_rows = lv_obj_create(disc_sheet);
+    th_apply_flat(disc_rows);
+    lv_obj_set_flex_flow(disc_rows, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(disc_rows, lv_pct(100));
+    lv_obj_set_height(disc_rows, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(disc_rows, 0, 0);
+    lv_obj_set_style_pad_row(disc_rows, 2, 0);
+    lv_obj_clear_flag(disc_rows, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(disc_rows, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_timer_create(disc_tick_cb, 20, NULL);
+    disc_refresh_header();
+}
+
 static void multi_toggle(void *user_data, const char *label, int checked)
 {
     (void)user_data;
@@ -948,9 +1337,25 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     /* ---- Allowed devices (SET-06 rows with overflow menus) ---------- */
     lv_obj_t *ahead = th_flat(page);
     lv_obj_set_width(ahead, lv_pct(100));
-    lv_obj_set_height(ahead, 26);
-    th_label(ahead, "Allowed devices", th_font(18, TH_FONT_REGULAR), TH_HEX_TEXT_2);
+    lv_obj_set_height(ahead, 36);
+    lv_obj_set_style_pad_column(ahead, 8, 0);
+    lv_obj_set_flex_align(ahead, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    th_label(ahead, "Allowed devices", th_font(18, TH_FONT_BOLD), TH_HEX_TEXT_2);
     th_spacer(ahead);
+    lv_obj_t *scan_btn = th_button(ahead, "Scan", TH_BTN_SECONDARY, 86, 36);
+    lv_obj_add_event_cb(scan_btn, disc_scan_btn_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *plus_btn = lv_obj_create(ahead);
+    th_apply_flat(plus_btn);
+    lv_obj_set_size(plus_btn, 32, 32);
+    lv_obj_set_style_radius(plus_btn, 6, 0);
+    lv_obj_set_style_bg_color(plus_btn, th_color(TH_HEX_BORDER), LV_STATE_PRESSED);
+    lv_obj_set_style_pad_all(plus_btn, 0, 0);
+    lv_obj_clear_flag(plus_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(plus_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(plus_btn, disc_plus_clicked, LV_EVENT_CLICKED, NULL);
+    if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), plus_btn);
+    lv_obj_t *plus_lbl = th_label(plus_btn, "+", th_font(20, TH_FONT_SEMIBOLD), TH_HEX_TEXT_2);
+    lv_obj_align(plus_lbl, LV_ALIGN_CENTER, 0, -1);
 
     allowed_page = page;
     int n = 0;
@@ -963,6 +1368,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
                  th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     }
     build_rename_editor(page);
+    build_discovery_sheet(page);
 
     return page;
 }

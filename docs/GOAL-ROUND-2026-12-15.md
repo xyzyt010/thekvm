@@ -168,14 +168,14 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): discovery sheet,
-  hover cursor shaping, light theme, custom overlay scrollbars.
-  (Guide numbered step circles and Connect/Scan spinner arcs
-  landed in round 2; the custom role dropdown popup landed in
-  round 3; the arrangement mesh landed in round 4; inline pairing
-  surfaces + floating banners landed in round 5; guide MonitorCard
-  diagrams + expanding-ring radar landed in round 6; the SET-06
-  overflow menu landed in round 8.)
+- Still deferred (audit items, next segments): hover cursor
+  shaping, light theme, custom overlay scrollbars. (Guide numbered
+  step circles and Connect/Scan spinner arcs landed in round 2;
+  the custom role dropdown popup landed in round 3; the
+  arrangement mesh landed in round 4; inline pairing surfaces +
+  floating banners landed in round 5; guide MonitorCard diagrams +
+  expanding-ring radar landed in round 6; the SET-06 overflow menu
+  landed in round 8; the discovery sheet landed in round 10.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -325,6 +325,26 @@
   window in this harness, so menu actions share the verified
   CLICKED dispatch without a live click test; the delete confirm
   focus-trap/Escape behaviour is deferred with the mock.)
+
+- **LVGL discovery sheet (round 10)**: below the allowed list, the
+  Slint sheet card (46px radar icon with sweeping comet arc while
+  scanning, found-count status, rescan button that becomes a donut
+  while scanning, close button, tappable result rows). Allowed
+  header gained the ScanButton + "+" opener (18/700 title).
+  Verified: finished + live-scanning captures (comet/donut
+  mid-sweep; an lv_arc default-fill artifact was replaced with
+  explicit track+comet polylines).
+- **Windows drag-source introspection probe**: a medium-integrity
+  PowerShell/UIA probe enumerated an Explorer window's list items,
+  selected one via `SelectionItemPattern.Select()` and read
+  `IsSelected` back — feasible. Driver initiation v1 design:
+  record the window under the cursor at left-button-down while
+  driving; past the drag threshold, query that Explorer window's
+  UIA selection + folder path (address-bar value) to obtain the
+  file list for DragBegin/DragFile*. Scope limits: Explorer-class
+  sources only; elevated Explorer blocks medium-IL queries
+  (initiation then no-ops gracefully). Linux XDND source sniffing
+  remains the harder end (proxy-target design in the sketch).
 
 ## Drag-and-drop bridge design (phases 1-2b done; helper placement, driver initiation and XDND end pending)
 True file drag-and-drop across the edge needs a bridge between the
