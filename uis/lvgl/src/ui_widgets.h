@@ -29,10 +29,18 @@ typedef struct {
     int enter_left;  /* teal bar on the left screen edge */
     int exit_top;    /* green bar on the top screen edge */
     int enter_bottom;/* teal bar on the bottom screen edge */
+    int exit_left;   /* green bar on the left screen edge */
+    int enter_right; /* teal bar on the right screen edge */
 } ui_monitor_opts_t;
 
 lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,
                                   const ui_monitor_opts_t *opts);
+
+/* Show/hide a monitor tile's horizontal edge bars + chevrons (the mesh
+ * flips a tile's lit side when the arrangement swaps). */
+void ui_widgets_monitor_tile_set_edges(lv_obj_t *tile, int exit_left,
+                                       int exit_right, int enter_left,
+                                       int enter_right);
 
 /* Device-row used by Connected Computers / Allowed connections:
  * [dot] "N." name address. */

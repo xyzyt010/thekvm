@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
+static lv_obj_t *rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
                  uint32_t color_hex, int32_t radius)
 {
     /* Absolutely-positioned flat rect used inside monitor tiles. Modeled
@@ -18,7 +18,36 @@ static void rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
     lv_obj_set_size(o, w, h);
     lv_obj_set_pos(o, x, y);
     lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
 }
+
+/* Tile edge chevrons as line Vs at the Slint MonitorCard coordinates
+ * (10x10 boxes beside the lit bars). Points live in a small static
+ * pool; tiles are few and glyphs are created once. */
+static lv_point_precise_t chev_pool[128][3];
+static int chev_pool_n;
+static lv_obj_t *tile_chev(lv_obj_t *parent, int32_t x, int32_t y,
+                           const lv_point_precise_t pts[3], uint32_t color_hex)
+{
+    lv_point_precise_t *slot = chev_pool[chev_pool_n++];
+    for(int i = 0; i < 3; i++) slot[i] = pts[i];
+    lv_obj_t *o = lv_line_create(parent);
+    lv_line_set_points(o, slot, 3);
+    lv_obj_set_style_line_color(o, th_color(color_hex), LV_PART_MAIN);
+    lv_obj_set_style_line_width(o, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, 10, 10);
+    return o;
+}
+
+/* Per-tile edge bar/chevron refs (LVGL 9.3 has no object-name API);
+ * stashed in the tile's user_data for set_edges. */
+typedef struct {
+    lv_obj_t *bar_xl, *bar_xr, *bar_el, *bar_er;
+    lv_obj_t *chev_xl, *chev_xr, *chev_el, *chev_er;
+} tile_edges_t;
 
 /* Status dot, no green: bullseye = grey outline ring + inner white
  * dot with a clear gap (active); hollow ring alone (idle). The ring
@@ -159,16 +188,27 @@ lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,
     lv_obj_set_pos(sc, 7, 7);
     lv_obj_clear_flag(sc, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Lit edge bars (3px): green exits, teal entries, with chevrons. */
-    if(opts->exit_right) {
-        rect(sc, 143, 14, 3, 52, TH_HEX_GREEN, 1);
-        lv_obj_t *ch = th_label(sc, ">", th_font(10, TH_FONT_BOLD), TH_HEX_GREEN);
-        lv_obj_set_pos(ch, 131, 34);
-    }
-    if(opts->enter_left) {
-        rect(sc, 0, 14, 3, 52, TH_HEX_TEAL, 1);
-        lv_obj_t *ch = th_label(sc, ">", th_font(10, TH_FONT_BOLD), TH_HEX_TEAL);
-        lv_obj_set_pos(ch, 6, 34);
+    /* Lit edge bars (3px): green exits, teal entries, with chevrons.
+     * All four horizontal bars + chevrons always exist (tracked in
+     * user_data) so the arrangement mesh can flip a tile's lit side
+     * via set_edges. */
+    {
+        static const lv_point_precise_t c_xl[3] = { {8, 2}, {3, 5}, {8, 8} };
+        static const lv_point_precise_t c_el[3] = { {3, 2}, {8, 5}, {3, 8} };
+        static const lv_point_precise_t c_xr[3] = { {2, 2}, {7, 5}, {2, 8} };
+        static const lv_point_precise_t c_er[3] = { {8, 2}, {3, 5}, {8, 8} };
+        tile_edges_t *te = (tile_edges_t *)malloc(sizeof(tile_edges_t));
+        te->bar_xl = rect(sc, 0, 14, 3, 52, TH_HEX_GREEN, 1);
+        te->chev_xl = tile_chev(sc, 7, 35, c_xl, TH_HEX_GREEN);
+        te->bar_xr = rect(sc, 143, 14, 3, 52, TH_HEX_GREEN, 1);
+        te->chev_xr = tile_chev(sc, 129, 35, c_xr, TH_HEX_GREEN);
+        te->bar_el = rect(sc, 0, 14, 3, 52, TH_HEX_TEAL, 1);
+        te->chev_el = tile_chev(sc, 7, 35, c_el, TH_HEX_TEAL);
+        te->bar_er = rect(sc, 143, 14, 3, 52, TH_HEX_TEAL, 1);
+        te->chev_er = tile_chev(sc, 129, 35, c_er, TH_HEX_TEAL);
+        lv_obj_set_user_data(tile, te);
+        ui_widgets_monitor_tile_set_edges(tile, opts->exit_left, opts->exit_right,
+                                          opts->enter_left, opts->enter_right);
     }
     if(opts->exit_top)     rect(sc, 47, 0, 52, 3, TH_HEX_GREEN, 1);
     if(opts->enter_bottom) rect(sc, 47, 77, 52, 3, TH_HEX_TEAL, 1);
@@ -193,6 +233,29 @@ lv_obj_t *ui_widgets_monitor_tile(lv_obj_t *parent, const char *name,
     rect(tile, 72, 100, 16, 9, stand, 1);
     rect(tile, 56, 109, 48, 4, stand, 1);
     return tile;
+}
+
+void ui_widgets_monitor_tile_set_edges(lv_obj_t *tile, int exit_left,
+                                       int exit_right, int enter_left,
+                                       int enter_right)
+{
+    if(!tile) return;
+    tile_edges_t *te = (tile_edges_t *)lv_obj_get_user_data(tile);
+    if(!te) return;
+    const struct { lv_obj_t *bar; lv_obj_t *chev; int on; } m[4] = {
+        { te->bar_xl, te->chev_xl, exit_left },
+        { te->bar_xr, te->chev_xr, exit_right },
+        { te->bar_el, te->chev_el, enter_left },
+        { te->bar_er, te->chev_er, enter_right },
+    };
+    for(int i = 0; i < 4; i++) {
+        lv_obj_t *objs[2] = { m[i].bar, m[i].chev };
+        for(int k = 0; k < 2; k++) {
+            if(!objs[k]) continue;
+            if(m[i].on) lv_obj_clear_flag(objs[k], LV_OBJ_FLAG_HIDDEN);
+            else        lv_obj_add_flag(objs[k], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 /* --- peer row ---------------------------------------------------------- */

@@ -168,13 +168,13 @@
 - **Guide**: 27/800 titles, 15 px bodies, 36 px footer
   (Back 84 disabled on p0 / Skip 92 / Next 84→150), radar timer paused
   off page 0.
-- Still deferred (audit items, next segments): arrangement mesh
-  arrows/chevrons/settle animation, inline pairing surfaces +
-  floating banners, guide MonitorCard diagrams + expanding-ring
-  radar, overflow menu/details/delete/rename, discovery sheet, hover
-  cursor shaping, light theme, custom overlay scrollbars. (Guide
-  numbered step circles and Connect/Scan spinner arcs landed in
-  round 2; the custom role dropdown popup landed in round 3.)
+- Still deferred (audit items, next segments): inline pairing
+  surfaces + floating banners, guide MonitorCard diagrams +
+  expanding-ring radar, overflow menu/details/delete/rename,
+  discovery sheet, hover cursor shaping, light theme, custom overlay
+  scrollbars. (Guide numbered step circles and Connect/Scan spinner
+  arcs landed in round 2; the custom role dropdown popup landed in
+  round 3; the arrangement mesh landed in round 4.)
 
 ## Round 2: clipboard root causes + LAN security hardening
 - **Clipboard baseline**: polls consumed their startup baseline on
@@ -214,6 +214,61 @@
   pick uses the same CLICKED dispatch as every LVGL button
   (synthetic mouse events do not reach the SDL window in this
   harness, so the pick itself was not click-verified).
+- **LVGL arrangement mesh (round 4)**: the Devices page's mock 2x2
+  flex grid is now the Slint ArrangementMesh: 166px panel, THIS PC /
+  LINKED monitors at the 52px margins, near (green) + far (teal)
+  crossing arrows landing exactly on the lit bar centres with heads
+  on both ends, 38px chevron buttons with 450ms press flash, drag
+  with vacated-slot ghost + magnetic target + centre-crossing swap
+  preview, and 200ms ease-in-out settle on release/chevron/
+  double-click. Monitor tiles gained all four named edge bars with
+  line chevrons + `set_edges` so lit sides flip with the arrangement.
+  Verified: offscreen devices screenshot; SDL keyboard probe (Tab to
+  left chevron, Enter) captured the green flash, cards mid-slide
+  with arrows tracking, and the settled flipped state with bars on
+  the correct sides. Drag itself shares the verified CLICKED/PRESS
+  dispatch (synthetic mouse cannot reach the SDL window here).
+
+## Drag-and-drop bridge design (not yet implemented)
+True file drag-and-drop across the edge needs a bridge between the
+two OS drag protocols; copy/paste (the implemented path) must not
+regress. Sketch, to build in phases after physical-test sign-off:
+
+- **Protocol** (episode stream, versioned alongside StateSync):
+  `DragBegin{transfer_id, formats[], source_os}`,
+  `DragEnter/Move{x,y,accepted}`, `DragLeave`, `DragDrop{format}` /
+  `DragCancel`. A drag is an episode-scoped state machine owned by
+  the driving side; the receiving side mirrors it and must time out
+  (2s without a Move ends the drag, button state force-released).
+- **Windows side**: while the pointer is captured outbound with the
+  left button held, a drag impersonator watches for OLE drag entry
+  (`DoDragDrop` shadowing is not introspectable directly, so the
+  practical route is: raw-input/hook detection of button-held +
+  movement, then offer `CF_HDROP` from the source app's data object
+  via `IDataObject` on Explorer/windows we can query; on the target
+  side, synthesize `DoDragDrop` with a staging `IDataObject` serving
+  the transferred files, with `IDropTarget` feedback driving the
+  DragEnter/Move messages). Known hard cases: elevated targets
+  (UIPI blocks drops), locked desktop (no bridge; drag cancels).
+- **Linux side**: X11 XDND: source side forwards `XdndEnter/Position`
+  with `text/uri-list`; the bridge stages files (same relay
+  staging dir as clipboard) and answers `XdndDrop` by fetching
+  file contents over the episode stream (`DragDataRequest`/
+  `DragDataChunk` with per-file size+hash, mirroring the clipboard
+  file transfer limits). Target side becomes an XDND target window
+  proxy following the remote pointer. Wayland is out of scope
+  (matches the rest of the X11-only Linux input path).
+- **Phasing**: (1) protocol + timeouts + cancel safety with a fake
+  local harness; (2) Windows target-only (Linux drag -> Windows
+  Explorer drop) then flip; (3) copy-link/move modifiers (Ctrl/Shift
+  sampled at drop) only if time permits - default effect follows
+  the source OS convention. File-size/count limits reuse the
+  clipboard file limits; oversize drops refuse with a status note,
+  never a partial copy.
+- Open decisions: whether text/image drags ride the same bridge
+  (recommend files-only v1); staging-dir retention/cleanup policy;
+  behaviour when the pointer crosses back mid-drag (drag returns
+  home and cancels remotely, local drag continues).
 
 ## Deploys this round
 - Final (round 2): Windows daemon `E5AC031E…`, UI `6A05CFD3…`
