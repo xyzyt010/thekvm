@@ -780,7 +780,9 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     size_t used = 0;
     opts[0] = '\0';
     for(int i = 0; i < n; i++) {
-        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s \xE2\x80\x93 %s",
+        /* Slint discovery label: "name | both ways – ip:port". */
+        int w = snprintf(opts + used, sizeof(opts) - used,
+                         "%s%s | both ways \xE2\x80\x93 %s",
                          i ? "\n" : "", nearby[i].name, nearby[i].address);
         if(w > 0) used += (size_t)w;
         st.peer_connected[i] = nearby[i].connected;

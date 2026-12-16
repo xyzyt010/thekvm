@@ -263,6 +263,11 @@ fn main() -> Result<()> {
     }
 
     let ui = AppWindow::new()?;
+    // Canonical native window icon (title bar / taskbar / Alt-Tab / X11
+    // _NET_WM_ICON) on every platform, from the same embedded logo the tray
+    // uses. Runs on a helper thread because the native window only exists
+    // after the first show.
+    apply_window_icon();
     // Internal verification aid: launch the installed binary with
     // THEKVM_START_VIEW=settings to capture the Settings screen on machines
     // where synthetic mouse input is unavailable. Normal launches are
@@ -6806,6 +6811,402 @@ fn set_peer_address_field(weak: &slint::Weak<AppWindow>, address: &str) {
     });
 }
 
+/// Give the native window the canonical product icon (title bar, taskbar,
+/// Alt-Tab, X11 `_NET_WM_ICON`) from the same embedded logo the tray uses.
+///
+/// Slint's own `Window.icon` property is not used: its winit backend only
+/// re-applies the icon when the image's cache key changes, programmatic
+/// images have no cache key (and `@image-url` data only decodes with an
+/// optional image-crate feature), so the update is skipped and winit clears
+/// the window's icons — on Windows that leaves the generic placeholder and on
+/// X11 an empty `_NET_WM_ICON`. Setting the icon directly on the native
+/// window once it exists works identically on both platforms.
+fn apply_window_icon() {
+    let Some((rgba, width, height)) = crate::tray::logo_rgba() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("thekvm-window-icon".into())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            linux_window_icon::install(&rgba, width, height);
+            #[cfg(target_os = "windows")]
+            windows_window_icon::install(&rgba, width, height);
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let _ = (rgba, width, height);
+        });
+}
+
+/// Box-filter downscale of an opaque RGBA8 image by an integer factor
+/// (256 -> 128 / 32 keeps the icon crisp at taskbar sizes without exceeding
+/// the core X11 ChangeProperty request size on servers without BIG-REQUESTS).
+#[allow(dead_code)]
+fn downscale_rgba(rgba: &[u8], width: u32, height: u32, factor: u32) -> (Vec<u8>, u32, u32) {
+    let dw = width / factor;
+    let dh = height / factor;
+    let f = factor as usize;
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh as usize {
+        for x in 0..dw as usize {
+            let mut sum = [0u32; 4];
+            for sy in 0..f {
+                let row = ((y * f + sy) * width as usize + x * f) * 4;
+                for sx in 0..f {
+                    let p = row + sx * 4;
+                    for c in 0..4 {
+                        sum[c] += rgba[p + c] as u32;
+                    }
+                }
+            }
+            let o = (y * dw as usize + x) * 4;
+            let n = (f * f) as u32;
+            for c in 0..4 {
+                out[o + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    (out, dw, dh)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_window_icon {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{self, ConnectionExt as XprotoConnectionExt};
+    // change_property32 lives on the wrapper extension trait.
+    use x11rb::wrapper::ConnectionExt as _;
+
+    enum Outcome {
+        /// No X11 display (Wayland): the .desktop app_id supplies the icon.
+        NoDisplay,
+        /// Window not mapped yet or the request failed this round.
+        Pending,
+        Set(u32),
+        AlreadySet(u32),
+    }
+
+    pub fn install(rgba: &[u8], width: u32, height: u32) {
+        // 128x128 is plenty for a window/taskbar icon and keeps the
+        // ChangeProperty request well under the core X11 256 KB limit.
+        let (icon, iw, ih) = if width >= 256 && width % 128 == 0 {
+            super::downscale_rgba(rgba, width, height, width / 128)
+        } else {
+            (rgba.to_vec(), width, height)
+        };
+        let target_pid = std::process::id();
+        let mut logged = false;
+        // Keep watching for the whole process lifetime: the icon can only be
+        // set once the native window exists, and Slint/winit re-asserts its
+        // own (empty) window icon whenever window properties change, which
+        // would wipe a one-shot set. A single cheap property check every
+        // 1.5 s re-applies ours whenever it goes missing or changes.
+        loop {
+            match try_set(&icon, iw, ih, target_pid) {
+                Outcome::NoDisplay => return,
+                Outcome::Set(win) => {
+                    if !logged {
+                        logged = true;
+                        super::ui_log(&format!(
+                            "window icon: _NET_WM_ICON set on X11 window 0x{win:x}"
+                        ));
+                    }
+                }
+                Outcome::AlreadySet(win) => {
+                    if !logged {
+                        logged = true;
+                        super::ui_log(&format!(
+                            "window icon: _NET_WM_ICON present on X11 window 0x{win:x}"
+                        ));
+                    }
+                }
+                Outcome::Pending => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+
+    fn try_set(icon: &[u8], iw: u32, ih: u32, target_pid: u32) -> Outcome {
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return Outcome::NoDisplay;
+        };
+        let Some(root) = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .map(|screen| screen.root)
+        else {
+            return Outcome::NoDisplay;
+        };
+        let intern = |name: &[u8]| -> Option<xproto::Atom> {
+            conn.intern_atom(false, name)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|reply| reply.atom)
+        };
+        let (
+            Some(atom_client_list),
+            Some(atom_wm_name),
+            Some(atom_wm_pid),
+            Some(atom_icon),
+            Some(atom_utf8),
+        ) = (
+            intern(b"_NET_CLIENT_LIST"),
+            intern(b"_NET_WM_NAME"),
+            intern(b"_NET_WM_PID"),
+            intern(b"_NET_WM_ICON"),
+            intern(b"UTF8_STRING"),
+        )
+        else {
+            return Outcome::Pending;
+        };
+        let mut candidates: Vec<xproto::Window> = Vec::new();
+        if let Some(reply) = conn
+            .get_property(
+                false,
+                root,
+                atom_client_list,
+                xproto::AtomEnum::WINDOW,
+                0,
+                4096,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            for chunk in reply.value.chunks_exact(4) {
+                candidates.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        if candidates.is_empty() {
+            // No window manager (or _NET_CLIENT_LIST not published yet):
+            // the client windows are direct children of the root.
+            if let Some(reply) = conn
+                .query_tree(root)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            {
+                candidates.extend(reply.children);
+            }
+        }
+        for win in candidates {
+            let Some(name) = conn
+                .get_property(false, win, atom_wm_name, atom_utf8, 0, 64)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.value)
+            else {
+                continue;
+            };
+            if !name.starts_with(b"TheKVM") {
+                continue;
+            }
+            if let Some(pid) = conn
+                .get_property(false, win, atom_wm_pid, xproto::AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .filter(|reply| reply.value.len() >= 4)
+                .map(|reply| {
+                    u32::from_le_bytes([
+                        reply.value[0],
+                        reply.value[1],
+                        reply.value[2],
+                        reply.value[3],
+                    ])
+                })
+            {
+                if pid != target_pid {
+                    continue;
+                }
+            }
+            // Already the icon we want? Ask for just the first two 32-bit
+            // values (width, height) and let bytes_after tell the length.
+            let want_bytes = (2 + iw * ih) * 4;
+            if let Some(reply) = conn
+                .get_property(false, win, atom_icon, xproto::AtomEnum::CARDINAL, 0, 2)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            {
+                if reply.format == 32 && reply.value.len() >= 8 {
+                    let w = u32::from_le_bytes([
+                        reply.value[0],
+                        reply.value[1],
+                        reply.value[2],
+                        reply.value[3],
+                    ]);
+                    let h = u32::from_le_bytes([
+                        reply.value[4],
+                        reply.value[5],
+                        reply.value[6],
+                        reply.value[7],
+                    ]);
+                    let total = reply.value.len() as u32 + reply.bytes_after;
+                    if w == iw && h == ih && total == want_bytes {
+                        return Outcome::AlreadySet(win);
+                    }
+                }
+            }
+            let mut data: Vec<u32> = Vec::with_capacity(2 + (iw * ih) as usize);
+            data.push(iw);
+            data.push(ih);
+            for px in icon.chunks_exact(4) {
+                data.push(
+                    0xFF00_0000
+                        | ((px[0] as u32) << 16)
+                        | ((px[1] as u32) << 8)
+                        | px[2] as u32,
+                );
+            }
+            let Ok(cookie) = conn.change_property32(
+                xproto::PropMode::REPLACE,
+                win,
+                atom_icon,
+                xproto::AtomEnum::CARDINAL,
+                &data,
+            ) else {
+                return Outcome::Pending;
+            };
+            // Round-trip so the write is confirmed (and not lost when this
+            // short-lived connection closes) before reporting success.
+            let _ = cookie.check();
+            return Outcome::Set(win);
+        }
+        Outcome::Pending
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_window_icon {
+    use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIcon, EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, HICON,
+        IsWindowVisible, SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
+    };
+
+    struct Search {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, param: LPARAM) -> BOOL {
+        let search = &mut *(param.0 as *mut Search);
+        let mut window_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+        if window_pid != search.pid
+            || !IsWindowVisible(hwnd).as_bool()
+            || GetWindowTextLengthW(hwnd) == 0
+        {
+            return true.into();
+        }
+        search.found = hwnd;
+        false.into()
+    }
+
+    fn make_icon(rgba: &[u8], w: u32, h: u32) -> Option<HICON> {
+        let mut color = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            // CreateIcon wants 32bpp BGRA.
+            color.push(px[2]);
+            color.push(px[1]);
+            color.push(px[0]);
+            color.push(px[3]);
+        }
+        // AND mask: 1 bit per pixel, rows padded to 16 bits. Windows ignores
+        // it for 32bpp icons with alpha, but CreateIcon requires the pointer.
+        let stride = ((w + 15) / 16 * 2) as usize;
+        let and_mask = vec![0u8; stride * h as usize];
+        unsafe {
+            CreateIcon(
+                HINSTANCE::default(),
+                w as i32,
+                h as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                color.as_ptr(),
+            )
+            .ok()
+        }
+    }
+
+    pub fn install(rgba: &[u8], width: u32, height: u32) {
+        let (big, bw, bh) = if width >= 256 && width % 128 == 0 {
+            super::downscale_rgba(rgba, width, height, width / 128)
+        } else {
+            (rgba.to_vec(), width, height)
+        };
+        let (small, sw, sh) = if width >= 256 && width % 32 == 0 {
+            super::downscale_rgba(rgba, width, height, width / 32)
+        } else {
+            (rgba.to_vec(), width, height)
+        };
+        let Some(big_icon) = make_icon(&big, bw, bh) else {
+            return;
+        };
+        let Some(small_icon) = make_icon(&small, sw, sh) else {
+            return;
+        };
+        let want_small = small_icon.0 as isize;
+        let want_big = big_icon.0 as isize;
+        let target_pid = std::process::id();
+        let mut logged = false;
+        // Keep watching for the process lifetime: winit clears the window and
+        // taskbar icons when it creates the window with no icon, and any later
+        // Slint window-property update can re-assert that empty icon. One
+        // cheap WM_GETICON round-trip every 1.5 s re-applies ours if needed.
+        loop {
+            let mut search = Search {
+                pid: target_pid,
+                found: HWND::default(),
+            };
+            unsafe {
+                let _ = EnumWindows(
+                    Some(enum_proc),
+                    LPARAM(&mut search as *mut Search as isize),
+                );
+            }
+            if !search.found.0.is_null() {
+                let cur_small = unsafe {
+                    SendMessageW(
+                        search.found,
+                        WM_GETICON,
+                        WPARAM(ICON_SMALL as usize),
+                        LPARAM(0),
+                    )
+                }
+                .0;
+                let cur_big = unsafe {
+                    SendMessageW(search.found, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0))
+                }
+                .0;
+                if cur_small != want_small || cur_big != want_big {
+                    unsafe {
+                        if cur_small != want_small {
+                            SendMessageW(
+                                search.found,
+                                WM_SETICON,
+                                WPARAM(ICON_SMALL as usize),
+                                LPARAM(want_small),
+                            );
+                        }
+                        if cur_big != want_big {
+                            SendMessageW(
+                                search.found,
+                                WM_SETICON,
+                                WPARAM(ICON_BIG as usize),
+                                LPARAM(want_big),
+                            );
+                        }
+                    }
+                    if !logged {
+                        logged = true;
+                        super::ui_log("window icon: WM_SETICON applied (small 32px + big 128px)");
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+}
+
 fn render_invite_qr(invite: &str) -> Result<slint::Image> {
     let code = qrcode::QrCode::new(invite.as_bytes())
         .map_err(|error| anyhow::anyhow!("QR encode failed: {error}"))?;
@@ -7205,6 +7606,26 @@ fn ensure_user_daemon() -> Result<()> {
             .map(|status| status.success())
             .unwrap_or(false);
         if installed {
+            // The app must never run without the background service, so a
+            // stopped-but-installed service gets an automatic, prompt-free
+            // second chance here: ask SCM to re-enable and start it. A
+            // non-elevated session usually cannot start a LocalSystem
+            // service, in which case this is a no-op and the banner's
+            // Start service button stays the one-click (UAC) recovery.
+            // The command is fire-and-forget; the poll re-checks within
+            // seconds and adopts the service as soon as it answers.
+            let _ = std::process::Command::new("sc.exe")
+                .args(["config", "TheKVM", "start=", "auto"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("sc.exe")
+                .args(["start", "TheKVM"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
             anyhow::bail!(
                 "the packaged background service is installed but not answering; press Start service in the banner (or run elevated: sc config TheKVM start= auto && sc start TheKVM)"
             );

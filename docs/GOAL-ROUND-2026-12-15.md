@@ -558,3 +558,97 @@ regress. Sketch, to build in phases after physical-test sign-off:
   locked-screen crossing with the UI closed, sleep/resume, trackpad
   double-click 20/20, disabled-service Start-service recovery, peer
   vanishes within 20s of shutdown, same-IP different-device refusal.
+
+## Round 13b (2026-12-17) — window icon and Linux tray icon actually canonical
+
+Round 13's `Window.icon: @image-url(...)` / `image-default-formats`
+change did **not** actually deliver the icon; the live checks below
+found the real causes and replaced it.
+
+### Root causes (all verified on the live machines)
+- **Linux tray icon showed the old keyboard-and-mouse logo.**
+  `kvm-ui/src/tray.rs` embeds `packaging/windows/assets/tray-256.png`.
+  The Mint build tree still carried the pre-restore copy
+  (`6371edb6…` instead of canonical `b369fbfe…`); only
+  `packaging/linux/thekvm.png` had been refreshed. The published tray
+  PNG `/run/user/1000/tao/tray-icon-1.png` had purple 0 / teal 0 and
+  rendered as the old mark (`dist/_mint-tray-icon-view.png`). The Mint
+  tree is now synced from the repo (tar of Cargo.toml, Cargo.lock,
+  LICENSE, kvm-*, packaging) before builds.
+- **tray-icon's Linux backend publishes a fixed temp path.**
+  `$XDG_RUNTIME_DIR/tao/tray-icon-1.png` is handed to the panel as the
+  icon name on every launch, so panels that cache by name (Xfce
+  status-notifier) keep first-seen artwork. `build_tray_handles` now
+  passes a per-process temp dir
+  (`$XDG_RUNTIME_DIR/thekvm-tray-<pid>`); the icon name changes every
+  launch.
+- **Slint `Window.icon` cannot feed the window icon in 1.17.1.**
+  `winitwindowadapter::update_window_properties` only calls
+  `set_window_icon` when `ImageCacheKey::new(window_item.icon())`
+  changes; programmatic images (`Image::from_rgba8`) and lazily
+  embedded `@image-url` data both yield `None`, so the update is
+  skipped, and winit's window creation / later property updates clear
+  the icons (Windows showed the generic placeholder; X11 got an empty
+  `_NET_WM_ICON`). Enabling `image-default-formats` did not help (the
+  image still reached `icon_to_winit` as non-decodable data).
+- **One-shot native set was wiped later.** A Python Xlib probe proved
+  the lookup and write work (`_NET_CLIENT_LIST` → window 0x2400003
+  "TheKVM", pid match; `change_property(_NET_WM_ICON, CARDINAL, 32,
+  16386 values)` persisted). The first native Rust build set the icon
+  once and logged it, but a later Slint/winit window-property update
+  cleared the property again.
+
+### Fix
+- `apply_window_icon()` (in `kvm-ui/src/main.rs`) spawns a
+  process-lifetime watcher thread from `AppWindow::new()`:
+  - X11 (`linux_window_icon`): connects via `x11rb::connect`, finds the
+    window through `_NET_CLIENT_LIST` (`query_tree` fallback) with
+    `_NET_WM_NAME` starting "TheKVM" and `_NET_WM_PID == pid`, checks
+    `_NET_WM_ICON` size via `bytes_after`, and sets it with
+    `change_property32(REPLACE, …, CARDINAL)` + cookie `check()` from a
+    128×128 box-downscaled RGBA copy (`x11rb::wrapper::ConnectionExt`,
+    `PropMode::REPLACE`), every 1.5 s; logs
+    `window icon: _NET_WM_ICON set/present on X11 window 0x…` once.
+  - Windows (`windows_window_icon`): `EnumWindows` finds the visible
+    titled top-level window of this process, builds 32 px (ICON_SMALL)
+    and 128 px (ICON_BIG) HICONs with `CreateIcon` (BGRA + zero AND
+    mask), sends `WM_SETICON`, and re-checks with `WM_GETICON` every
+    1.5 s; logs `window icon: WM_SETICON applied (small 32px + big 128px)`.
+- `app.slint` no longer touches `Window.icon`; `tray::logo_rgba()`
+  (extracted from `build_icon`) decodes the canonical embedded PNG once
+  for both the tray and the window icon. `image-default-formats` removed
+  again (no `image` crate in the UI binary).
+- **Service auto-start**: `ensure_user_daemon` on Windows now fires a
+  prompt-free `sc.exe config TheKVM start= auto` + `sc.exe start TheKVM`
+  when the packaged service is installed but not answering; the offline
+  banner's Start service button keeps the UAC enable→start→wait→verify
+  →restart recovery.
+- **LVGL parity touch-up**: mock peers/self show `ip:42110`, Connect
+  dropdown uses `name | both ways – ip:port`; LVGL rebuilt, ctest 6/6.
+- Mint builds use thin LTO + 4 codegen units + 1 job: fat LTO was
+  OOM-killed (3.2 GB RSS against 7.6 GB RAM with the desktop active).
+
+### Live verification (this round)
+- Mint X11 window icon: `ui.log` → `window icon: _NET_WM_ICON set on
+  X11 window 0x2400003`; Xlib readback → `_NET_WM_ICON 128x128 pixels
+  16384 purple 740 bg 14357`.
+- Mint tray icon: `/run/user/1000/thekvm-tray-920221/tray-icon-1.png`
+  → 256×256, purple 4369, teal 672, bg 59863 (canonical logo), SNI item
+  `:1.21321/org/ayatana/NotificationItem/tray_icon_tray_app`.
+- Windows: `%APPDATA%\TheKVM\ui.log` → `window icon: WM_SETICON
+  applied (small 32px + big 128px)`; title-bar capture
+  `dist/_titlebar-zoom5.png` shows the purple arrow on `#0B0F14`.
+- Windows exe icon resource canonical (bg `(11,15,20)` 884 px, purple
+  `(168,85,247)` 50 px, teal `(45,212,191)` 10 px in the 32 px icon).
+
+### Deploys (13b)
+- Windows: daemon `0f508f37…`, UI
+  `4e25a23693dfa923b115de5fc2776c787c07e29d7ef8d9d441c03d59be450e9d`,
+  setup `e3694068…`; silent install verified.
+- Mint: daemon `24bcb760…`, UI
+  `58463d655fefc61f92d0ece24b2b138a2209daa9e68c0a1bf759d9e87bc1167f`;
+  deploy script verified, service active.
+- Assets: zip `fd2c8d01…` (16,056,456 B), setup `e3694068…` (11,303,706 B),
+  tar `56bb3f85…` (20,713,225 B), deb `b13b802a…` (15,730,452 B), APK
+  unchanged `54cc6e3c…`; `SHA256SUMS.txt` regenerated.
+- `cargo test -p kvm-ui`: 17 passed; LVGL ctest 6/6.

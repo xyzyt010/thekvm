@@ -1778,10 +1778,13 @@ component Disclosure inherits Rectangle {
 // press Connect. Everything advanced lives under Devices and Settings.
 export component AppWindow inherits Window {
     title: "TheKVM" + title-alert;
-    // Canonical product logo for the native title bar, taskbar and Alt-Tab.
-    // Without an explicit icon Slint's winit backend applies its own default
-    // gradient placeholder, which overrides the .ico embedded in the exe.
-    icon: @image-url("../../packaging/linux/thekvm.png");
+    // The native window icon is set from Rust on the real window after it
+    // exists (see `apply_window_icon` in main.rs) from the same canonical
+    // embedded logo as the tray icon. Slint's own `Window.icon` property is
+    // deliberately left unset: its winit backend only re-applies the icon
+    // when the image cache key changes, and programmatic images have no
+    // cache key — the update is skipped and winit clears the Windows
+    // title-bar/taskbar icons to the generic placeholder.
 
     // The layout is designed for ~1200 logical px (two panels + the
     // allowed-connections block). Opening smaller silently clips the

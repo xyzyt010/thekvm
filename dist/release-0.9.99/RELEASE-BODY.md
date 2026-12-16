@@ -4,13 +4,16 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 
 ## December 17, 2026 update (current assets below)
 
-- **Canonical window icon everywhere**: the native title bar, taskbar and Alt-Tab now show the product's purple-arrow mark on Windows and on Linux/X11. Slint's winit backend applies its own default gradient icon from the `Window.icon` property, which silently overrode the `.ico` embedded in the exe; the production Slint UI now sets that property to the same canonical PNG the tray icon uses.
+- **Canonical window and tray icons on both Windows and Linux/X11**. Two separate problems were found and fixed with live evidence:
+  - The Linux tray icon was still the old keyboard-and-mouse mark because the Mint build tree carried a pre-restore `packaging/windows/assets/tray-256.png` (only `packaging/linux/thekvm.png` had been refreshed); the embedded file is now the canonical purple-arrow artwork and the Mint tree is synced from the repository before builds. In addition, `tray-icon`'s Linux backend publishes its icon as a fixed-path temp PNG (`$XDG_RUNTIME_DIR/tao/tray-icon-1.png`) on every launch, so panels that cache icons by name (Xfce status-notifier) kept showing first-seen artwork; each UI process now gets its own `$XDG_RUNTIME_DIR/thekvm-tray-<pid>/` directory so the icon name is unique per launch. Verified live: the tray PNG is 256×256 with 4369 purple / 672 teal / 59863 background pixels.
+  - The native window icon is now installed directly on the platform window from the canonical embedded logo (128×128 box-downscaled): `_NET_WM_ICON` on X11 (found via `_NET_CLIENT_LIST` + `_NET_WM_NAME`/`_NET_WM_PID`, re-asserted if cleared) and `WM_SETICON` (ICON_SMALL 32 px + ICON_BIG 128 px) on Windows. Slint's `Window.icon` route was unusable here: its winit adapter skips the update for images without a cache key and then winit clears the window/taskbar icons to the generic placeholder. Verified live: Mint `_NET_WM_ICON` = 128×128 with 740 purple / 14357 background pixels; Windows title bar shows the purple arrow.
+- **Service auto-start**: on Windows, when the packaged `TheKVM` service is installed but not answering, the app now fires a prompt-free `sc.exe config TheKVM start= auto` + `sc.exe start TheKVM` attempt (poll adopts the service within seconds); the offline banner's Start service button remains the one-click UAC recovery path (enable → start → wait for RUNNING → verify control endpoint → restart if wedged).
 - **Truthful stall logs**: the receiver's hot-path stall detector warned whenever a loop iteration took over 100 ms, but the loop owns a 250 ms drag-bridge timer — so every idle tick logged "receiver input loop stalled; injected input was delayed" four times a second, for the whole session, on *both* machines. The threshold now sits above the timer period (700 ms), so only genuine injector/clipboard stalls are recorded. Verified: an active link now logs zero of them while idle.
 - **Watchdog gating**: the local-input suppression watchdog only acts on a stale heartbeat while a task actually holds suppression. Previously an idle daemon "recovered" from a wedge every 30 s, forcing a release of local input on a healthy desktop.
 - **Speed sliders neutral by default**: per-peer pointer/scroll speeds left at the round-12 probe values (7 / 6) on both machines' peer books were reset to 5 / 5 (native 1.0x) through the live `SetPeerSpeeds` control request, which also re-proved last-writer-wins (a stale revision was rejected).
-- **Devices / Connect junctions**: name–IP separators in the production Devices and Connect rosters use the centred en dash `–` (Android connected rows and LAN discovery labels too), matching the LVGL mock.
-- **LVGL (design C) parity pass**: real system fonts now load through TinyTTF at the requested px/weights (the `lv_fs` loader had no registered driver, so every font silently fell back to Montserrat); keyboard-style dropdown chevron from the symbol font; stray textarea scrollbar removed; devices note and card heights fixed so nothing clips; role dropdown widened with vertically centred rows; screen-arrangement wrap note shows both lines; en-dash labels throughout.
-- **Tests**: daemon 133, platform 63 (+3 ignored live), protocol 60, UI 17; LVGL screenshot suite 6/6 on both the fresh and SDL builds.
+- **Devices / Connect junctions**: name–IP separators in the production Devices and Connect rosters use the centred en dash `–` (Android connected rows and LAN discovery labels too).
+- **LVGL (design C) parity pass**: real system fonts now load through TinyTTF at the requested px/weights (the `lv_fs` loader had no registered driver, so every font silently fell back to Montserrat); keyboard-style dropdown chevron from the symbol font; stray textarea scrollbar removed; devices note and card heights fixed so nothing clips; role dropdown widened with vertically centred rows; screen-arrangement wrap note shows both lines; mock peers carry the `:42110` port and the Connect dropdown uses the production discovery label (`name | both ways – ip:port`); en-dash labels throughout.
+- **Tests**: daemon 133, platform 63 (+3 ignored live), protocol 60, UI 17; LVGL screenshot suite 6/6 on the fresh build.
 
 ## December 10, 2026 update
 
@@ -51,10 +54,10 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `5c6b13121051760c1dc7800ea2ee5f3652f38817530942cc36cdb9a992486524` |
-| thekvm-0.9.99-setup.exe | `156339da03bb9e92947b9ec1378da1b31d8376d566c809e9b7e470eedc9f173d` |
-| TheKVM-Linux-x86_64.tar.gz | `f43812ee227ffd3aa014230c7d1ac8afeb6ad514259cbc8f764c5bf184cc7531` |
-| thekvm_0.9.99_amd64.deb | `104df58c8b335a47886289cb5f85da7cb7d5e5a5fd7600e325f27b0b5507128f` |
+| TheKVM-Windows-x86_64.zip | `fd2c8d010cee3f9354b39da8f5e0a0ce8287da65783edc7ceb2803bc48612e11` |
+| thekvm-0.9.99-setup.exe | `e36940684ae2c25a505680419819576bb4e0acb1b3ef35198003929cf6aecd66` |
+| TheKVM-Linux-x86_64.tar.gz | `56bb3f8593c2341c5f26681c4f810d632963386fdbb24abd549969897cb744e2` |
+| thekvm_0.9.99_amd64.deb | `b13b802a5187bd328b57886628177c950818733107d8dba513702ed231f8e42d` |
 | TheKVM-Android-Material3.apk | `54cc6e3ca8ea7ba0c2d7b08248d0dcbb38c3395675fca33329a751eddc0c6fe5` |
 
 ## Notes

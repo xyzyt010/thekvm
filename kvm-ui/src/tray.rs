@@ -277,12 +277,28 @@ fn build_tray_handles() -> Option<TrayHandles> {
     menu.append_items(&[&show, &disconnect, &logs, &quit]);
     // Canonical logo mark (see build_icon below).
     let icon = build_icon();
-    let tray = TrayIconBuilder::new()
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("TheKVM")
-        .with_icon(icon)
-        .build()
-        .ok()?;
+        .with_icon(icon);
+    // Linux: the appindicator backend publishes the icon as a PNG file
+    // (tray-icon-<n>.png) in a temp dir and hands the panel that absolute
+    // path as the icon name. The default location is the SAME on every
+    // launch ($XDG_RUNTIME_DIR/tao/tray-icon-1.png), so panels that cache
+    // icons by name (Xfce's status-notifier plugin) keep showing the logo
+    // from the first run even after the artwork in the binary changed. A
+    // per-process directory makes the icon name unique per launch, so the
+    // panel always loads the current embedded canonical logo fresh.
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("thekvm-tray-{}", std::process::id()));
+        builder = builder.with_temp_dir_path(dir);
+    }
+    let tray = builder.build().ok()?;
     Some(TrayHandles {
         _tray: tray,
         show_id,
@@ -293,41 +309,7 @@ fn build_tray_handles() -> Option<TrayHandles> {
 }
 
 fn build_icon() -> Icon {
-    // ONE canonical mark everywhere: the embedded logo PNG derived from
-    // packaging/windows/assets/logo.png (same source as the exe ICO,
-    // installer, Linux desktop icon and the Android launcher icon).
-    // The old code-drawn glyph (grey/green rectangles) was a fifth
-    // different logo.
-    const LOGO_PNG: &[u8] = include_bytes!("../../packaging/windows/assets/tray-256.png");
-    let decoded = (|| -> Option<(Vec<u8>, u32, u32)> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().ok()?;
-        let (width, height, color_type, bit_depth) = {
-            let info = reader.info();
-            (info.width, info.height, info.color_type, info.bit_depth)
-        };
-        if bit_depth != png::BitDepth::Eight {
-            return None;
-        }
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let frame = reader.next_frame(&mut buf).ok()?;
-        buf.truncate(frame.buffer_size());
-        let rgba = match color_type {
-            png::ColorType::Rgba => buf,
-            png::ColorType::Rgb => {
-                let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
-                for px in buf.chunks_exact(3) {
-                    out.extend_from_slice(px);
-                    out.push(0xff);
-                }
-                out
-            }
-            _ => return None,
-        };
-        Some((rgba, width, height))
-    })();
-    if let Some((rgba, width, height)) = decoded {
+    if let Some((rgba, width, height)) = logo_rgba() {
         if let Ok(icon) = Icon::from_rgba(rgba, width, height) {
             return icon;
         }
@@ -339,6 +321,40 @@ fn build_icon() -> Icon {
         .collect();
     Icon::from_rgba(solid, 24, 24)
         .unwrap_or_else(|_| unreachable!("solid 24x24 RGBA icon is always valid"))
+}
+
+/// The ONE canonical mark, decoded once: the embedded logo PNG derived from
+/// packaging/windows/assets/logo.png (same source as the exe ICO, installer,
+/// Linux desktop icon and the Android launcher icon). Shared by the tray
+/// icon and the native window icon so every surface shows the same artwork.
+pub(crate) fn logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    const LOGO_PNG: &[u8] = include_bytes!("../../packaging/windows/assets/tray-256.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height, color_type, bit_depth) = {
+        let info = reader.info();
+        (info.width, info.height, info.color_type, info.bit_depth)
+    };
+    if bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(frame.buffer_size());
+    let rgba = match color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for px in buf.chunks_exact(3) {
+                out.extend_from_slice(px);
+                out.push(0xff);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((rgba, width, height))
 }
 
 // ---------------------------------------------------------------------------
