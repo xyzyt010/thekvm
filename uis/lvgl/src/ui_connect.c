@@ -152,7 +152,7 @@ static void scan_timer_cb(lv_timer_t *t)
         st.scan_timer = NULL;
         int n = 0;
         backend_stub_nearby(&n);
-        snprintf(buf, sizeof(buf), "-> %s", backend_stub_scan_text(n));
+        snprintf(buf, sizeof(buf), "\xE2\x86\x92 %s", backend_stub_scan_text(n));
         lv_label_set_text(st.scan_status_lbl, buf);
         if(st.scan_btn) {
             lv_obj_t *lbl = lv_obj_get_child(st.scan_btn, 0);
@@ -403,7 +403,7 @@ static void build_role_popup(void)
     lv_obj_add_flag(st.role_backdrop, LV_OBJ_FLAG_HIDDEN);
 
     st.role_popup = lv_obj_create(top);
-    lv_obj_set_size(st.role_popup, 340, 214);
+    lv_obj_set_size(st.role_popup, 400, 216);
     lv_obj_set_style_bg_color(st.role_popup, th_color(TH_HEX_PANEL), 0);
     lv_obj_set_style_bg_opa(st.role_popup, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(st.role_popup, th_color(TH_HEX_BORDER), 0);
@@ -491,11 +491,11 @@ static void open_role_popup(void)
     lv_obj_t *scr = lv_screen_active();
     int32_t sw = lv_obj_get_width(scr);
     int32_t sh = lv_obj_get_height(scr);
-    int32_t x = a.x2 - 340 + 1;   /* right-aligned under the pill */
+    int32_t x = a.x2 - 400 + 1;   /* right-aligned under the pill */
     if(x < 8) x = 8;
-    if(x + 340 > sw - 8) x = sw - 348;
+    if(x + 400 > sw - 8) x = sw - 408;
     int32_t y = a.y2 + 6;
-    if(y + 214 > sh - 8) y = a.y1 - 220;
+    if(y + 216 > sh - 8) y = a.y1 - 222;
     lv_obj_set_pos(st.role_backdrop, 0, 0);
     lv_obj_set_pos(st.role_popup, x, y);
     lv_obj_clear_flag(st.role_backdrop, LV_OBJ_FLAG_HIDDEN);
@@ -726,7 +726,7 @@ void ui_connect_on_pairing_denied(void)
 void ui_connect_set_self_name(const char *name)
 {
     char buf[160];
-    snprintf(buf, sizeof(buf), "This computer - %s - %s", name, backend_stub_self_address());
+    snprintf(buf, sizeof(buf), "This computer \xE2\x80\x93 %s \xE2\x80\x93 %s", name, backend_stub_self_address());
     lv_label_set_text(st.self_lbl, buf);
 }
 
@@ -767,7 +767,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     st.scan_btn = scan;
     lv_obj_add_event_cb(scan, scan_clicked, LV_EVENT_CLICKED, NULL);
 
-    st.scan_status_lbl = th_label(card, "-> 2 computers found | pick one, then Connect",
+    st.scan_status_lbl = th_label(card, "\xE2\x86\x92 2 computers found | pick one, then Connect",
                                   th_font(13, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(st.scan_status_lbl, lv_pct(100));
     lv_obj_set_height(st.scan_status_lbl, 20);
@@ -780,7 +780,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     size_t used = 0;
     opts[0] = '\0';
     for(int i = 0; i < n; i++) {
-        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s - %s",
+        int w = snprintf(opts + used, sizeof(opts) - used, "%s%s \xE2\x80\x93 %s",
                          i ? "\n" : "", nearby[i].name, nearby[i].address);
         if(w > 0) used += (size_t)w;
         st.peer_connected[i] = nearby[i].connected;
@@ -798,6 +798,7 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_set_width(row, lv_pct(100));
     lv_obj_set_height(row, 36);
     lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     /* Custom role pill (140x36): glyph + name + chevron, Slint parity. */
     st.role_pill = lv_obj_create(row);
@@ -870,13 +871,13 @@ lv_obj_t *ui_connect_create(lv_obj_t *parent)
     lv_obj_set_width(self_row, lv_pct(100));
     lv_obj_set_height(self_row, 40);
     lv_obj_set_style_pad_column(self_row, 8, 0);
-    lv_obj_set_style_align(self_row, LV_ALIGN_CENTER, 0);
+    lv_obj_set_flex_align(self_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     st.self_dot = ui_widgets_dot_state(self_row, 1, 10);
     lv_obj_t *one = th_label(self_row, "0.", th_font(18, TH_FONT_BOLD), TH_HEX_MUTED);
     lv_obj_set_width(one, 28);
     char selfbuf[160];
-    snprintf(selfbuf, sizeof(selfbuf), "This computer - %s - %s",
+    snprintf(selfbuf, sizeof(selfbuf), "This computer \xE2\x80\x93 %s \xE2\x80\x93 %s",
              backend_stub_self_name(), backend_stub_self_address());
     st.self_lbl = th_label(self_row, selfbuf, th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT_2);
 

@@ -472,3 +472,89 @@ regress. Sketch, to build in phases after physical-test sign-off:
   expected Single to round-trip through config load; Double-only
   forcing (earlier round) broke it — updated to Double-only reality.
   Daemon tests 115/115, platform tests 58/58, LVGL ctest 5/5.
+
+## Round 13 (2026-12-17) — production polish, canonical window icon, LVGL rendering
+
+### Production Slint UI
+- **Canonical window icon (Windows + Linux/X11)**: `AppWindow` now sets
+  `icon: @image-url("../../packaging/linux/thekvm.png")` (the canonical
+  256px purple-arrow/teal-bar artwork, same bytes as `tray-256.png`).
+  The `.ico` embedded by `kvm-ui/build.rs` was correct, but Slint's
+  winit backend applies its own default gradient icon from the
+  `Window.icon` property, which overrode it at runtime. Verified with a
+  live PrintWindow capture of the production window: title bar now
+  shows the purple arrow on `#0B0F14` (`dist/_titlebar-zoom.png`).
+- **Devices/Connect dash junctions**: connected-peer rows in Devices and
+  the linked-peer row use a centred en dash between name and IP; the
+  Android connected-row labels in `kvm-ui/src/main.rs` and the
+  `scan_lan_devices_full` discovery labels (`name | role – address`)
+  match. Existing parsers only consume the segment before `" | "`, so
+  discovery parsing is unchanged; no test asserted the old separators.
+
+### Daemon
+- **Watchdog gating**: `TASK_SUPPRESSION_ACTIVE` is set only while a
+  task actually holds local-input suppression (set/stamped on arm,
+  cleared on release and in `CaptureGuard::Drop`). The 30s watchdog now
+  skips entirely when suppression is off, so a healthy idle desktop is
+  never force-released / latched. All direct
+  `ServiceCaptureProxy::set_exclusive` calls in the Windows service
+  controller go through `set_controller_exclusive`, which stamps the
+  heartbeat before and after arming.
+- **Truthful stall detector**: the receiver loop logs
+  "receiver input loop stalled" only for gaps ≥ 700 ms. The old 100 ms
+  threshold was below the loop's own 250 ms drag-bridge timer, so every
+  idle timer wake warned four times a second, for the whole session,
+  on both machines. Verified post-deploy with an active two-way link:
+  zero stall lines while idle, while the pre-deploy log held 34,958.
+
+### LVGL (design C) rendering parity
+- **Real system fonts**: TinyTTF fonts are loaded with stdio
+  (`read_font_blob` + `lv_tiny_ttf_create_data`, cached). The previous
+  `lv_tiny_ttf_create_file` path goes through LVGL's `lv_fs` layer,
+  which has no registered driver (`LV_USE_FS_STDIO=0`), so every font
+  silently fell back to Montserrat on both OSes. Candidates: Windows
+  Segoe UI regular/semibold/bold/black + Consolas + Segoe UI Symbol;
+  Linux Noto Sans first, then Ubuntu/Liberation/DejaVu; DejaVu Sans
+  Mono. Screenshot-verified crisp text at the requested Slint px/weights.
+- **Widget fixes**: dropdown indicator uses the built-in Montserrat 16
+  symbol face (system TTFs carry no LVGL private-use glyph); textarea
+  scrollbar disabled; Devices multi-node card and wrap note given
+  explicit heights so two-line wraps never clip; role dropdown widened
+  to 400x216 with vertically centred rows; peer/self rows use flex
+  cross-axis centring; en-dash (`\xE2\x80\x93`) labels in Devices,
+  Settings and Connect, em dash in the speed-slider note.
+- Screenshot suite passes 6/6 on `build-fresh` (Release) and the SDL
+  build; the full 17-screen sheet was re-captured and reviewed.
+
+### Tests
+- `cargo test -p kvm-daemon -p kvm-platform -p kvm-protocol -p kvm-ui`:
+  daemon 133 passed, platform 63 passed (+3 ignored live), protocol 60,
+  UI 17. LVGL `ctest`: 6/6.
+
+### Deploys this round
+- Windows: daemon `0f508f3713ba653a11c3e2f5ab2c5535bc8801c31108da0bec7a44fe3f4e153e`,
+  UI `e5535350c879a06a29ba98d545c4e77a91b84aca1e6dccc3f058a84668999710`;
+  installed via the silent Inno setup, SHA-256-verified, service
+  Running/Automatic.
+- Mint: daemon `24bcb76018aaefccb692fdda11e86af86379fd578ce9aba03c010b612d48f420`,
+  UI `ade25fa825599002c368000f5ac60a51876fb13215c87fafb5e0aaab857579db`;
+  install-script verified; service active, UI relaunched on `:0`.
+- Peer speed books normalised to 5/5 (native 1.0x) through live
+  `SetPeerSpeeds`; stale-revision write rejected (LWW verified).
+- Release assets refreshed under tag `v0.9.99`: Windows zip
+  `5c6b1312…`, setup `156339da…`, Linux tarball `f43812ee…`, deb
+  `104df58c…`, Android APK unchanged `54cc6e3c…`; `SHA256SUMS.txt`
+  `a3762910…` regenerated, uploaded and cross-checked against the
+  local files; release notes updated with this round.
+- Observed, not user-visible: Mint's legacy *user* peer book still
+  contains an old duplicate `LAPTOP-A1JUOKI0` identity with a null
+  address (`de90d091…`). The authoritative service book
+  (`/var/lib/thekvm/peers.json`) has exactly one Windows entry and the
+  installed UI uses the service socket, so rosters are unaffected.
+
+### Pending physical verification (user hardware)
+- Windows→Mint held-button file drag on the desktop, Mint→Windows file
+  drag bytes, Mint greeter control after restart in both directions,
+  locked-screen crossing with the UI closed, sleep/resume, trackpad
+  double-click 20/20, disabled-service Start-service recovery, peer
+  vanishes within 20s of shutdown, same-IP different-device refusal.

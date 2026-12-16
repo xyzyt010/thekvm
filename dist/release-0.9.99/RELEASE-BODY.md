@@ -2,7 +2,17 @@
 
 One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four assets: one Windows zip, one Linux tarball, one `.deb`, and the Android controller `.apk`.
 
-## December 10, 2026 update (current assets below)
+## December 17, 2026 update (current assets below)
+
+- **Canonical window icon everywhere**: the native title bar, taskbar and Alt-Tab now show the product's purple-arrow mark on Windows and on Linux/X11. Slint's winit backend applies its own default gradient icon from the `Window.icon` property, which silently overrode the `.ico` embedded in the exe; the production Slint UI now sets that property to the same canonical PNG the tray icon uses.
+- **Truthful stall logs**: the receiver's hot-path stall detector warned whenever a loop iteration took over 100 ms, but the loop owns a 250 ms drag-bridge timer — so every idle tick logged "receiver input loop stalled; injected input was delayed" four times a second, for the whole session, on *both* machines. The threshold now sits above the timer period (700 ms), so only genuine injector/clipboard stalls are recorded. Verified: an active link now logs zero of them while idle.
+- **Watchdog gating**: the local-input suppression watchdog only acts on a stale heartbeat while a task actually holds suppression. Previously an idle daemon "recovered" from a wedge every 30 s, forcing a release of local input on a healthy desktop.
+- **Speed sliders neutral by default**: per-peer pointer/scroll speeds left at the round-12 probe values (7 / 6) on both machines' peer books were reset to 5 / 5 (native 1.0x) through the live `SetPeerSpeeds` control request, which also re-proved last-writer-wins (a stale revision was rejected).
+- **Devices / Connect junctions**: name–IP separators in the production Devices and Connect rosters use the centred en dash `–` (Android connected rows and LAN discovery labels too), matching the LVGL mock.
+- **LVGL (design C) parity pass**: real system fonts now load through TinyTTF at the requested px/weights (the `lv_fs` loader had no registered driver, so every font silently fell back to Montserrat); keyboard-style dropdown chevron from the symbol font; stray textarea scrollbar removed; devices note and card heights fixed so nothing clips; role dropdown widened with vertically centred rows; screen-arrangement wrap note shows both lines; en-dash labels throughout.
+- **Tests**: daemon 133, platform 63 (+3 ignored live), protocol 60, UI 17; LVGL screenshot suite 6/6 on both the fresh and SDL builds.
+
+## December 10, 2026 update
 
 - **Precise Deskflow-style motion**: sender sampling now uses the OS-accelerated hook point in the daemon's logical pixel space (the physical/logical DPI mix previously added a constant drift that fired instant returns). Centre-park sampling with pre-warp discard and bogus-zone guard; receiver places the tracked cursor absolutely, so acceleration never desyncs visible and routed cursors.
 - **Elevated foregrounds no longer blind crossings**: Windows sender capture runs in a SYSTEM helper, so edge crossings work while an elevated terminal (or any high-integrity window) is focused — no need to foreground TheKVM. `THEKVM_SYSTEM_CAPTURE=0` restores in-process capture.
@@ -41,10 +51,11 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `4c10d8b1be2291b967b770ee45f5c1465cf05f7c378670ba464870847cc80fdf` |
-| TheKVM-Linux-x86_64.tar.gz | `8b81bdf563784fa8b15d133d1f561a87e8630f37e35fa6ae30c9787b3e36d3e2` |
-| thekvm_0.9.99_amd64.deb | `18d5a230749f6300b1a6fe08fd9eac9045203d403a7368102bf8665d8e364f2f` |
-| TheKVM-Android-Material3.apk | `b8752eea38e8fd64bca5092c97649bfdab49b59eb3c8683d0ea980ef8088148e` |
+| TheKVM-Windows-x86_64.zip | `5c6b13121051760c1dc7800ea2ee5f3652f38817530942cc36cdb9a992486524` |
+| thekvm-0.9.99-setup.exe | `156339da03bb9e92947b9ec1378da1b31d8376d566c809e9b7e470eedc9f173d` |
+| TheKVM-Linux-x86_64.tar.gz | `f43812ee227ffd3aa014230c7d1ac8afeb6ad514259cbc8f764c5bf184cc7531` |
+| thekvm_0.9.99_amd64.deb | `104df58c8b335a47886289cb5f85da7cb7d5e5a5fd7600e325f27b0b5507128f` |
+| TheKVM-Android-Material3.apk | `54cc6e3ca8ea7ba0c2d7b08248d0dcbb38c3395675fca33329a751eddc0c6fe5` |
 
 ## Notes
 - This is the only published release. Older releases (including the former Android-controller release and its tag) and stale assets were removed.

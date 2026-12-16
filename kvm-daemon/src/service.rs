@@ -3762,6 +3762,25 @@ pub async fn connect(
     }
 }
 
+/// Service-controller wrapper around `ServiceCaptureProxy::set_exclusive`
+/// that keeps the process-wide suppression watchdog state truthful: the
+/// watchdog may only force-release while suppression is actually armed.
+#[cfg(target_os = "windows")]
+fn set_controller_exclusive(capture: &mut ServiceCaptureProxy, enabled: bool) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if enabled {
+        stamp_task_heartbeat();
+    } else {
+        TASK_SUPPRESSION_ACTIVE.store(false, Ordering::Release);
+    }
+    let result = capture.set_exclusive(enabled);
+    if enabled && result.is_ok() {
+        stamp_task_heartbeat();
+        TASK_SUPPRESSION_ACTIVE.store(true, Ordering::Release);
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "windows")]
 async fn run_windows_service_controller(
@@ -3824,7 +3843,7 @@ async fn run_windows_service_controller(
                 // capture; at a bare login with no app yet, local input is
                 // simply free) and drop `ServiceCaptureProxy` so no
                 // duplicate low-level hooks remain.
-                let _ = capture.set_exclusive(false);
+                let _ = set_controller_exclusive(&mut capture, false);
                 return Ok(());
             }
             let peer_book = peers.read().await.clone();
@@ -3876,12 +3895,12 @@ async fn run_windows_service_controller(
                         router
                     });
                     if router.is_some() {
-                        let _ = capture.set_exclusive(false);
+                        let _ = set_controller_exclusive(&mut capture, false);
                     } else {
                         tracing::warn!(
                             "service controller has no screen arrangement; falling back to exclusive greeter capture"
                         );
-                        capture.set_exclusive(true)?;
+                        set_controller_exclusive(&mut capture, true)?;
                     }
                     let result = run_windows_service_capture_stream(
                         connection,
@@ -3899,7 +3918,7 @@ async fn run_windows_service_controller(
                         router,
                     )
                     .await;
-                    let _ = capture.set_exclusive(false);
+                    let _ = set_controller_exclusive(&mut capture, false);
                     let helpers_closed = result.as_ref().err().is_some_and(|error| {
                         matches!(
                             error.to_string().as_str(),
@@ -4133,7 +4152,7 @@ async fn run_windows_service_capture_stream(
                                         let _ = router.restore_local(target);
                                         park_inside(router, edge);
                                     } else {
-                                        match capture.set_exclusive(true) {
+                                        match set_controller_exclusive(capture, true) {
                                             Ok(()) => {
                                                 let handed = handoff_wire_target(
                                                     router,
@@ -4184,7 +4203,7 @@ async fn run_windows_service_capture_stream(
                                                             %error,
                                                             "service controller handoff send failed; staying local"
                                                         );
-                                                        let _ = capture.set_exclusive(false);
+                                                        let _ = set_controller_exclusive(capture, false);
                                                         let _ = router.restore_local(target);
                                                         park_inside(router, edge);
                                                     }
@@ -4212,7 +4231,7 @@ async fn run_windows_service_capture_stream(
                                     // Release BEFORE the warp (same-stream
                                     // order in the helper: suppression off,
                                     // then the landing warp sticks).
-                                    let _ = capture.set_exclusive(false);
+                                    let _ = set_controller_exclusive(capture, false);
                                     let (lx, ly) = router.cursor_position();
                                     capture.warp_cursor(lx, ly);
                                     let _ = write_frame_bounded(
@@ -4402,7 +4421,7 @@ async fn run_windows_service_capture_stream(
                             dy,
                             "service controller receiver-hop return at greeter; control is local"
                         );
-                        let _ = capture.set_exclusive(false);
+                        let _ = set_controller_exclusive(capture, false);
                         if let Some(router) = router.as_mut() {
                             if let Some(from) = drive_target {
                                 let _ = router.restore_local(from);
@@ -7147,6 +7166,14 @@ fn stale_hold_needs_release(drive_active: bool, suppression_requested: bool) -> 
 /// or paths that never suppress).
 static TASK_HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether any task in THIS process currently holds local-input suppression.
+/// The watchdog must only act on a stale heartbeat while this is true: after
+/// a drive ends nothing stamps the heartbeat anymore, so without this gate
+/// the idle daemon would "recover" from a wedge every 30s forever — forcing
+/// a local-input release (and latching it) on a healthy idle desktop.
+static TASK_SUPPRESSION_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Last watchdog actuation, same clock. Bounds the loud log + any forced
 /// release to one volley per 30s while a wedge persists.
 static WATCHDOG_ACTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7198,6 +7225,9 @@ fn spawn_suppression_watchdog() {
             .name("thekvm-suppression-watchdog".into())
             .spawn(|| loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                if !TASK_SUPPRESSION_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
                 let Some(stale_ms) = task_heartbeat_stale_ms() else {
                     continue;
                 };
@@ -13621,6 +13651,14 @@ impl CaptureGuard {
     fn set_exclusive(&self, enabled: bool) -> Result<()> {
         self.exclusive
             .store(enabled, std::sync::atomic::Ordering::Release);
+        if enabled {
+            // A reviving drive must not inherit the idle gap's stale stamp,
+            // or the watchdog fires before this task's first hot-path tick.
+            stamp_task_heartbeat();
+            TASK_SUPPRESSION_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            TASK_SUPPRESSION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        }
         kvm_platform::capture::set_exclusive(enabled);
         Ok(())
     }
@@ -13750,6 +13788,7 @@ impl Drop for CaptureGuard {
             .store(false, std::sync::atomic::Ordering::Release);
         self.release
             .store(true, std::sync::atomic::Ordering::Release);
+        TASK_SUPPRESSION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
         kvm_platform::capture::set_exclusive(false);
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(join) = self.join.take() {
@@ -15948,7 +15987,15 @@ async fn handle_connection(
                 if !remote_idle {
                     let now = Instant::now();
                     let stalled = now.saturating_duration_since(hot_stamp);
-                    if stalled >= Duration::from_millis(100) {
+                    // The select below owns a 250 ms drag-bridge timer, so
+                    // every idle timer wake looks like a ≥100 ms gap when
+                    // the stall check is taken at the top of the loop. A
+                    // threshold under that period logged a false "injected
+                    // input was delayed" warning four times a second for
+                    // the whole session on both machines. Only gaps well
+                    // beyond one timer tick are real stalls (a blocking
+                    // injector write or a wedged clipboard apply).
+                    if stalled >= Duration::from_millis(700) {
                         tracing::warn!(
                             stalled_ms = stalled.as_millis().min(u128::from(u64::MAX)) as u64,
                             "receiver input loop stalled; injected input was delayed"

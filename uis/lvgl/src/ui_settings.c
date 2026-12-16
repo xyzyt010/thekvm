@@ -169,13 +169,13 @@ lv_obj_t *ui_settings_create(lv_obj_t *parent)
         lv_obj_set_style_pad_row(mouse_card, 6, 0);
         lv_obj_t *note = th_label(
             mouse_card,
-            "One virtual adapter per connection. Speeds apply on the controlled computer; change them here or there - the last change wins.",
+            "One virtual adapter per connection. Speeds apply on the controlled computer; change them here or there \xE2\x80\x94 the last change wins.",
             th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
         lv_obj_set_width(note, lv_pct(100));
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         for(int i = 0; i < nn; i++) {
             char hdr[128];
-            snprintf(hdr, sizeof(hdr), "%s - %s", nearby2[i].name, nearby2[i].address);
+            snprintf(hdr, sizeof(hdr), "%s \xE2\x80\x93 %s", nearby2[i].name, nearby2[i].address);
             th_label(mouse_card, hdr, th_font(16, TH_FONT_SEMIBOLD), TH_HEX_TEXT_2);
             const char *labels[2] = { "Pointer speed", "Scroll speed" };
             const int defaults[2] = { 4 + i, 5 };

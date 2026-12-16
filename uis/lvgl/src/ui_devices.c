@@ -627,9 +627,9 @@ static void build_allowed_row(lv_obj_t *parent, int idx, const backend_peer_t *p
                            th_font(17, TH_FONT_SEMIBOLD), TH_HEX_TEXT);
     lv_label_set_long_mode(r->name_lbl, LV_LABEL_LONG_CLIP);
 
-    /* SET-04 revised: centred dash between name and IP (plain
-     * hyphen-minus: the LVGL font set lacks U+2013 — tofu box). */
-    th_label(row, "-", th_font(17, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
+    /* SET-04 revised: centred en dash between name and IP (TinyTTF
+     * system fonts carry U+2013; built-in Montserrat did not). */
+    th_label(row, "\xE2\x80\x93", th_font(17, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
 
     lv_obj_t *ipwrap = th_flat(row);
     lv_obj_set_height(ipwrap, 48);
@@ -896,7 +896,7 @@ static void disc_populate(void)
         lv_obj_add_event_cb(row, disc_row_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if(lv_group_get_default()) lv_group_add_obj(lv_group_get_default(), row);
         char buf[128];
-        snprintf(buf, sizeof(buf), "%s - %s", nearby[i].name, nearby[i].address);
+        snprintf(buf, sizeof(buf), "%s \xE2\x80\x93 %s", nearby[i].name, nearby[i].address);
         lv_obj_t *lbl = th_label(row, buf, th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
         lv_obj_set_width(lbl, lv_pct(100));
         lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
@@ -1182,6 +1182,10 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
         "teal bars are entries on the linked computer. (Mock layout | drag a screen sideways to move it, double-click to swap.)",
         th_font(15, TH_FONT_REGULAR), TH_HEX_TEXT_2);
     lv_obj_set_width(sub, lv_pct(100));
+    /* Explicit two-line height: LVGL measures a wrapping label before
+     * the flex parent settles its width, so auto-height stayed one line
+     * and the paragraph clipped mid-sentence. */
+    lv_obj_set_height(sub, 42);
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
     /* Arrangement mesh: THIS PC (left, exit right) <-> LINKED (right,
@@ -1324,7 +1328,7 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
     th_hairline(page);
     lv_obj_t *mcard = th_card(page);
     lv_obj_set_width(mcard, lv_pct(100));
-    lv_obj_set_height(mcard, 298);
+    lv_obj_set_height(mcard, 326);
     ui_widgets_toggle_row(mcard, "Multi-node grid (up to 15 computers, 5 x 3)", 0, multi_toggle, NULL);
     ui_widgets_toggle_row(mcard, "Horizontal edges (left / right)", 1, multi_toggle, NULL);
     ui_widgets_toggle_row(mcard, "Vertical edges (top / bottom)", 1, multi_toggle, NULL);
@@ -1334,6 +1338,8 @@ lv_obj_t *ui_devices_create(lv_obj_t *parent)
         "row/column. Wrap off: outer edges clamp, like a real desk edge. (Mock toggles)",
         th_font(14, TH_FONT_REGULAR), TH_HEX_FAINT);
     lv_obj_set_width(mnote, lv_pct(100));
+    /* Explicit two-line height so the wrapping note is never cut off. */
+    lv_obj_set_height(mnote, 38);
     lv_label_set_long_mode(mnote, LV_LABEL_LONG_WRAP);
 
     /* ---- Allowed devices (SET-06 rows with overflow menus) ---------- */

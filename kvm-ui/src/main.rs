@@ -7657,14 +7657,14 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
                 && is_linked(addr, fp),
         })
         .collect();
-    // Android controllers: unnumbered dash rows of "name | address"
+    // Android controllers: unnumbered dash rows of "name – address"
     // (the Slint row appends the "Android controller" label).
     let connected_androids: Vec<SharedString> = names
         .iter()
         .zip(addresses.iter())
         .zip(states.iter())
         .filter(|(_, state)| *state == "Android | Live")
-        .map(|((name, addr), _)| SharedString::from(format!("{name} | {addr}")))
+        .map(|((name, addr), _)| SharedString::from(format!("{name} – {addr}")))
         .collect();
     // Same rows as the Settings list, but with the live-link flag the
     // allowed-connection green dot reads. Rebuilt only on roster/link
@@ -9569,7 +9569,7 @@ fn scan_lan_devices_full() -> Vec<(String, String, String, kvm_core::Mode, bool)
         .map(|(address, peer)| {
             (
                 format!(
-                    "{} | {} | {address}",
+                    "{} | {} – {address}",
                     peer.node_name,
                     kvm_protocol::discovery::role_label(peer.mode)
                 ),

@@ -289,7 +289,7 @@ lv_obj_t *ui_widgets_peer_row(lv_obj_t *parent, int number, const char *name,
     lv_obj_set_width(row, lv_pct(100));
     lv_obj_set_height(row, 40);
     lv_obj_set_style_pad_column(row, 6, 0);
-    lv_obj_set_style_align(row, LV_ALIGN_CENTER, 0);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
     ui_widgets_dot_state(row, driving, 10);
@@ -300,9 +300,13 @@ lv_obj_t *ui_widgets_peer_row(lv_obj_t *parent, int number, const char *name,
     lv_obj_set_width(n, 28);
 
     th_label(row, name, th_font(16, TH_FONT_REGULAR), TH_HEX_TEXT);
-    /* Address left-packed right after the name (Slint parity), not
+    /* Centre dash between name and IP (Slint Devices parity). */
+    lv_obj_t *dash = th_label(row, "\xE2\x80\x93", th_font(16, TH_FONT_SEMIBOLD), TH_HEX_MUTED);
+    lv_obj_set_style_pad_left(dash, 2, 0);
+    lv_obj_set_style_pad_right(dash, 2, 0);
+    /* Address left-packed right after the dash (Slint parity), not
      * pinned to the far edge. */
     lv_obj_t *ad = th_label(row, address, th_font(16, TH_FONT_REGULAR), TH_HEX_FAINT);
-    lv_obj_set_style_pad_left(ad, 10, 0);
+    lv_obj_set_style_pad_left(ad, 6, 0);
     return row;
 }
