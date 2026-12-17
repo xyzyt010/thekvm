@@ -5029,33 +5029,57 @@ fn ensure_user_pin(fingerprint: &str, name: &str, address: Option<&str>) {
     }
 }
 
-/// Adopt the live fingerprint for one arranged screen name: rewrite the
-/// screen's pinned fingerprint when it differs. Ghost pins (an older
+/// Adopt the live linked peer into the saved arrangement: heal a screen
+/// whose name matches but whose fingerprint differs, replace a stale
+/// two-machine peer slot in place, or append a missing linked screen to a
+/// larger mesh on the fingerprint-reciprocal side. Ghost pins (an older
 /// identity of the same machine, kept by re-pairing) misroute every
 /// handoff, so the arrangement must follow the identity that actually
-/// verifies — never the other way round. Never adds screens (pairing and
-/// the default arrangement own that); never touches anything else.
+/// verifies — never the other way round. Existing screen ids, positions
+/// and geometry are preserved.
 fn adopt_layout_fingerprint(peer_name: &str, fingerprint_hex: &str) {
     let config = match control_request(ControlRequest::GetConfig) {
         Ok(ControlResponse::Config(config)) => config,
         _ => return,
     };
+    let my_fingerprint = match control_request(ControlRequest::Status) {
+        Ok(ControlResponse::Status(status)) => status.fingerprint_hex,
+        _ => return,
+    };
+    let side = reciprocal_peer_side(&my_fingerprint, fingerprint_hex);
     let mut layout = config.layout.clone();
-    let mut changed = false;
-    for screen in &mut layout.screens {
-        if screen.name == peer_name && screen.peer_fingerprint.as_deref() != Some(fingerprint_hex) {
-            screen.peer_fingerprint = Some(fingerprint_hex.to_owned());
-            changed = true;
+    let before = layout.screens.len();
+    let had_fingerprint = layout.screens.iter().any(|screen| {
+        screen
+            .peer_fingerprint
+            .as_deref()
+            .is_some_and(|fp| fp.eq_ignore_ascii_case(fingerprint_hex))
+    });
+    match layout.adopt_linked_peer(peer_name, fingerprint_hex, side) {
+        Ok(true) => {
+            let added = layout.screens.len() > before;
+            match write_arrangement(layout) {
+                Ok(_) => {
+                    if added {
+                        ui_log(&format!(
+                            "arrange: adopted linked screen {peer_name} on the {}",
+                            edge_name(side)
+                        ));
+                    } else if had_fingerprint {
+                        ui_log(&format!(
+                            "arrange: refreshed live name for {peer_name}; ghost pins healed"
+                        ));
+                    } else {
+                        ui_log(&format!(
+                            "arrange: adopted live fingerprint for {peer_name}; ghost pins healed"
+                        ));
+                    }
+                }
+                Err(error) => ui_log(&format!("arrange: fingerprint adopt failed: {error:#}")),
+            }
         }
-    }
-    if !changed {
-        return;
-    }
-    match write_arrangement(layout) {
-        Ok(_) => ui_log(&format!(
-            "arrange: adopted live fingerprint for {peer_name}; ghost pins healed"
-        )),
-        Err(error) => ui_log(&format!("arrange: fingerprint adopt failed: {error:#}")),
+        Ok(false) => {}
+        Err(error) => ui_log(&format!("arrange: linked screen adopt failed: {error:#}")),
     }
 }
 
@@ -5436,11 +5460,7 @@ fn ensure_link_arrangement() {
 /// place each other on OPPOSITE sides — the only physically consistent
 /// arrangement.
 fn reciprocal_peer_side(my_fingerprint: &str, peer_fingerprint: &str) -> kvm_core::Edge {
-    if my_fingerprint.trim().to_ascii_lowercase() < peer_fingerprint.trim().to_ascii_lowercase() {
-        kvm_core::Edge::Right
-    } else {
-        kvm_core::Edge::Left
-    }
+    kvm_core::reciprocal_peer_side(my_fingerprint, peer_fingerprint)
 }
 
 /// The peer fingerprint when the saved layout is exactly the legacy
@@ -8768,6 +8788,7 @@ fn mirror_user_config(
     }
     config.mode = mode;
     config.allow_lock_screen_control = allow_lock_screen;
+    config.allow_prelogin_auto_connect = allow_lock_screen;
     config.clipboard_enabled = clipboard_enabled;
     // Same preserve rule as layout/edge: only an explicit Settings save
     // writes the cap, so role/edge/arrange presses can never reset it.

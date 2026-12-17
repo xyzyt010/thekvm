@@ -177,6 +177,9 @@ pub struct X11Capture {
     /// rate). Bounded: past the cap the extra step drops, motion is
     /// superseded by the next report anyway.
     pending_events: std::collections::VecDeque<InputEvent>,
+    /// Evdev capture + EVIOCGRAB fallback while an external X grab
+    /// (lock screen) refuses our XI/Core grabs.
+    evdev_fallback: Option<crate::evdev_capture::EvdevCapture>,
 }
 
 /// Initial hold before the first synthesized repeat, then the steady rate.
@@ -545,6 +548,12 @@ enum GrabKind {
     /// XGrabPointer succeeds. Raw XI event selection is unaffected by
     /// either hold, so capture keeps flowing either way.
     Core,
+    /// Kernel EVIOCGRAB fallback used when another client (a lock
+    /// screen / screensaver) already owns the X pointer+keyboard grab.
+    /// XI2/Core grabs are refused in that state, which used to fail the
+    /// crossing and tear down the link at the login/lock screen. The
+    /// evdev backend owns capture and suppression while active.
+    Evdev,
 }
 
 /// Recenter target when the grabbed-core cursor crowds an edge: the
@@ -708,6 +717,7 @@ impl X11Capture {
             mt_pinch: crate::mt_pinch::MtPinchTap::open(),
             held_keys: HashMap::new(),
             pending_events: std::collections::VecDeque::new(),
+            evdev_fallback: None,
         };
         let left_ptr = capture.ensure_left_ptr();
         if left_ptr != 0 {
@@ -1108,11 +1118,14 @@ impl X11Capture {
         // Query-on-miss (see is_own_source): fresh own devices count
         // from their first event, so the auto-yield works inside the
         // refresh window too.
-        if self.grab_kind != GrabKind::None {
-            if let Some(source) = raw_source_id(&event) {
-                if self.is_own_source(source) {
-                    INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
-                }
+        // Count own-injector arrivals whenever they happen (not only
+        // while grabbed): while the peer drives THIS local machine our
+        // capture is ungrabbed, and this echo growth is the signal the
+        // topology child's native-reclaim uses to return control to a
+        // local human who starts moving/typing (notably at a lock screen).
+        if let Some(source) = raw_source_id(&event) {
+            if self.is_own_source(source) {
+                INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
             }
         }
         match event {
@@ -1296,6 +1309,24 @@ impl CaptureBackend for X11Capture {
             if stop.load(Ordering::Acquire) {
                 return Err(PlatformError::Capture("capture stopped".into()));
             }
+            if self.grab_kind == GrabKind::Evdev {
+                if stop.load(Ordering::Acquire) {
+                    return Err(PlatformError::Capture("capture stopped".into()));
+                }
+                if release.swap(false, Ordering::AcqRel)
+                    || !exclusive.load(Ordering::Acquire)
+                {
+                    self.release()?;
+                    continue;
+                }
+                if let Some(fallback) = self.evdev_fallback.as_mut() {
+                    let grab = AtomicBool::new(true);
+                    let no_release = AtomicBool::new(false);
+                    return fallback.next_event(stop, &grab, &no_release);
+                }
+                self.grab_kind = GrabKind::None;
+                self.exclusive = false;
+            }
             if let Some(gesture) = self.mt_pinch.take_pending() {
                 return Ok(gesture);
             }
@@ -1435,6 +1466,7 @@ impl CaptureBackend for X11Capture {
                     tracing::info!(%xi_error, "XIGrabDevice refused; falling back to core pointer+keyboard grab");
                     self.grab_kind = GrabKind::None;
                     let mut attempts = 0;
+                    let mut core_error_last = None;
                     loop {
                         match core_grab(&self.connection, self.grab_window, cursor) {
                             Ok(()) => {
@@ -1443,10 +1475,44 @@ impl CaptureBackend for X11Capture {
                             }
                             Err(core_error) => {
                                 attempts += 1;
+                                core_error_last = Some(core_error);
                                 if attempts >= 2 {
-                                    return Err(core_error);
+                                    break;
                                 }
                                 std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                        }
+                    }
+                    if self.grab_kind == GrabKind::None {
+                        // Another client owns the X grab (typical at a
+                        // lock screen / screensaver). X11 grabs are
+                        // refused; fall back to kernel EVIOCGRAB via
+                        // the evdev backend so capture, suppression and
+                        // forwarding keep working while locked.
+                        let fallback = crate::evdev_capture::EvdevCapture::create()
+                            .and_then(|mut capture| {
+                                capture.set_exclusive(true)?;
+                                Ok(capture)
+                            });
+                        match fallback {
+                            Ok(capture) => {
+                                self.evdev_fallback = Some(capture);
+                                self.grab_kind = GrabKind::Evdev;
+                                tracing::info!(
+                                    "X11 grab refused (another client holds it, e.g. lock screen); using evdev EVIOCGRAB fallback"
+                                );
+                            }
+                            Err(evdev_error) => {
+                                tracing::warn!(
+                                    %evdev_error,
+                                    "evdev fallback also unavailable after X grab refusal"
+                                );
+                                if let Some(error) = core_error_last {
+                                    return Err(error);
+                                }
+                                return Err(PlatformError::Capture(
+                                    "input suppression grab refused".into(),
+                                ));
                             }
                         }
                     }
@@ -1490,6 +1556,12 @@ impl CaptureBackend for X11Capture {
                 GrabKind::Xi if !held.is_empty() => xi_ungrab_selectors(&self.connection, &held),
                 GrabKind::Xi => xi_ungrab_selectors(&self.connection, &XI_UNGRAB_SWEEP),
                 GrabKind::Core => core_ungrab(&self.connection),
+                GrabKind::Evdev => {
+                    if let Some(mut fallback) = self.evdev_fallback.take() {
+                        let _ = fallback.set_exclusive(false);
+                    }
+                    Ok(())
+                }
                 GrabKind::None => Ok(()),
             };
             released?;

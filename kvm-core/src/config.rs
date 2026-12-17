@@ -38,16 +38,12 @@ pub struct Config {
     pub layout: crate::layout::Layout,
     #[serde(default = "default_allow_lock_screen_control")]
     pub allow_lock_screen_control: bool,
-    /// Pre-login / lock-screen unattended auto-connect (opt-in). When a
-    /// machine boots at the greeter with nobody logged in, the background
-    /// service would otherwise dial out to its paired peer on its own and
-    /// open a control channel on the lock screen — which strands the local
-    /// user ("controlling the lock screen from the peer" is a trap for
-    /// machines that nobody is sitting at). Default OFF: the link only
-    /// re-appears once the app (UI) itself launches, i.e. at login or on a
-    /// deliberate relaunch. Set true only on a station that is deliberately
-    /// controlled from another machine before login (kiosk, wall display,
-    /// pre-configured service controller).
+    /// Pre-login / lock-screen unattended auto-connect. When a machine
+    /// boots at the greeter with nobody logged in, the background service
+    /// may dial its paired peer and serve the login/lock screen. Default
+    /// ON (matching the Settings "Control login, lock and startup screens"
+    /// switch): lock-screen control works out of the box; either side can
+    /// still switch it off in Settings.
     #[serde(default = "default_allow_prelogin_auto_connect")]
     pub allow_prelogin_auto_connect: bool,
     /// Optional fixed peer for the boot-time / startup controller path.
@@ -169,7 +165,7 @@ impl Default for Config {
             edge_mode: EdgeMode::Double,
             layout: Default::default(),
             allow_lock_screen_control: true,
-            allow_prelogin_auto_connect: false,
+            allow_prelogin_auto_connect: true,
             auto_connect_address: None,
             auto_connect_enabled: true,
             idle_home_secs: default_idle_home_secs(),
@@ -197,7 +193,7 @@ fn default_allow_lock_screen_control() -> bool {
 }
 
 fn default_allow_prelogin_auto_connect() -> bool {
-    false
+    true
 }
 
 fn default_auto_connect_enabled() -> bool {
@@ -206,7 +202,7 @@ fn default_auto_connect_enabled() -> bool {
 
 /// Current persisted config schema revision (see
 /// [`Config::config_version`]).
-const CONFIG_VERSION: u32 = 1;
+const CONFIG_VERSION: u32 = 2;
 /// The idle auto-home default before schema revision 1, migrated to 0
 /// (disabled): a stored 10 could only ever be that old default because no
 /// UI or CLI ever set the field.
@@ -268,6 +264,15 @@ impl Config {
         if config.config_version < CONFIG_VERSION {
             if config.idle_home_secs == LEGACY_IDLE_HOME_SECS {
                 config.idle_home_secs = 0;
+            }
+            // Schema revision 2: the Settings toggle ties lock-screen and
+            // pre-login control together, but pre-v2 files could carry the
+            // old pre-login-off default beside lock-screen on. Upgrade that
+            // combination to the new default-on policy so lock/startup
+            // control works after updating. An explicit off (both flags
+            // off) or a v2 file's explicit false is preserved.
+            if config.config_version < 2 && config.allow_lock_screen_control {
+                config.allow_prelogin_auto_connect = true;
             }
             config.config_version = CONFIG_VERSION;
         }
@@ -536,8 +541,9 @@ mod tests {
         assert_eq!(config.double_edge_style, DoubleEdgeStyle::Mirror);
         // A config without the manual-control field never opts in.
         assert!(!config.manual_control_enabled);
-        // A config without the pre-login auto-connect field never opts in.
-        assert!(!config.allow_prelogin_auto_connect);
+        // Lock/login-screen control is on by default, including the
+        // pre-login flag paired with it.
+        assert!(config.allow_prelogin_auto_connect);
         assert!(config.validate().is_ok());
     }
 
@@ -592,20 +598,9 @@ mod tests {
     }
 
     #[test]
-    fn prelogin_auto_connect_requires_explicit_opt_in() {
-        // Files carrying the explicit false keep it.
-        let config: Config = serde_json::from_str(
-            r#"{
-                "device_name": "station",
-                "listen_port": 42110,
-                "mode": "Bidirectional",
-                "allow_prelogin_auto_connect": false
-            }"#,
-        )
-        .unwrap();
-        assert!(!config.allow_prelogin_auto_connect);
-        // Default without the field is OFF — a fresh greeter/lock screen
-        // is always local until the app launches.
+    fn lock_screen_and_prelogin_default_on_with_explicit_opt_out() {
+        // Default without the field is ON — a fresh install can control
+        // and be controlled at the login/lock screen out of the box.
         let config: Config = serde_json::from_str(
             r#"{
                 "device_name": "station",
@@ -614,20 +609,47 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert!(!config.allow_prelogin_auto_connect);
-        // Default::default() agrees, so gates that read it at boot agree.
-        assert!(!Config::default().allow_prelogin_auto_connect);
-        // A station that wants it can opt in explicitly.
-        let config: Config = serde_json::from_str(
-            r#"{
-                "device_name": "station",
-                "listen_port": 42110,
-                "mode": "Bidirectional",
-                "allow_prelogin_auto_connect": true
-            }"#,
+        assert!(config.allow_lock_screen_control);
+        assert!(config.allow_prelogin_auto_connect);
+        assert!(Config::default().allow_prelogin_auto_connect);
+        // A pre-v2 file with lock-screen on but the old pre-login false
+        // migrates to the paired default-on policy.
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-lock-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":true,"allow_prelogin_auto_connect":false,"auto_connect_enabled":true}"#,
         )
         .unwrap();
-        assert!(config.allow_prelogin_auto_connect);
+        let migrated = Config::load(&path).unwrap();
+        assert!(migrated.allow_lock_screen_control);
+        assert!(migrated.allow_prelogin_auto_connect);
+        // A current-schema explicit false keeps the user's choice.
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":true,"allow_prelogin_auto_connect":false,"config_version":2}"#,
+        )
+        .unwrap();
+        let explicit = Config::load(&path).unwrap();
+        assert!(!explicit.allow_prelogin_auto_connect);
+        // A fully disabled lock-screen config stays disabled.
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":false,"allow_prelogin_auto_connect":false,"auto_connect_enabled":true}"#,
+        )
+        .unwrap();
+        let disabled = Config::load(&path).unwrap();
+        assert!(!disabled.allow_lock_screen_control);
+        assert!(!disabled.allow_prelogin_auto_connect);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

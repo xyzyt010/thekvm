@@ -737,10 +737,17 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
 /// console). Callers treat None as "unknown", never as locked.
 #[cfg(target_os = "linux")]
 pub fn x11_screensaver_active() -> Option<bool> {
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
+    x11_screensaver_active_on(Some(&display))
+}
+
+/// MIT-SCREEN-SAVER state on an explicit display (session sidecar for a
+/// headless service process). `None` = no display/extension/permission.
+#[cfg(target_os = "linux")]
+pub fn x11_screensaver_active_on(display: Option<&str>) -> Option<bool> {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::screensaver::ConnectionExt as _;
-    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
-    let (connection, screen) = x11rb::connect(Some(&display)).ok()?;
+    let (connection, screen) = x11rb::connect(display).ok()?;
     let root = connection.setup().roots.get(screen)?.root;
     let reply = connection.screensaver_query_info(root).ok()?.reply().ok()?;
     // MIT-SCREEN-SAVER state: 0 Off, 1 On, 2 Disabled.

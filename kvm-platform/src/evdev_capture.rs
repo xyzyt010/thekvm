@@ -302,8 +302,10 @@ impl Device {
                         self.touchpad.tap_two_finger = self.touchpad.tool_fingers >= 2;
                     } else if !down && self.touchpad.touch_down {
                         if let Some((started, _, _)) = self.touchpad.tap_start.take() {
-                            if started.elapsed() <= Duration::from_millis(180)
-                                && self.touchpad.tap_max_move <= 24
+                            let tap_limit = (self.touchpad.scroll_units_per_detent * 0.5)
+                                .max(40.0) as i32;
+                            if started.elapsed() <= Duration::from_millis(200)
+                                && self.touchpad.tap_max_move <= tap_limit
                                 && self.pressed_buttons.is_empty()
                             {
                                 let button = if self.touchpad.tap_two_finger {
@@ -942,10 +944,11 @@ impl CaptureBackend for EvdevCapture {
                     match read_event(&self.devices[index].file) {
                         Ok(Some(event)) => {
                             if self.devices[index].is_own_injector {
-                                if self.exclusive
-                                    && event.type_ == EV_SYN
-                                    && event.code == SYN_REPORT
-                                {
+                                // Count own-injector frames regardless of local
+                                // grab state: while the peer drives an
+                                // ungrabbed local machine this echo growth is
+                                // the native-presence reclaim signal.
+                                if event.type_ == EV_SYN && event.code == SYN_REPORT {
                                     EVDEV_INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
                                 }
                                 continue;

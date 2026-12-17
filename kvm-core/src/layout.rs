@@ -395,6 +395,109 @@ impl Layout {
         }
     }
 
+    /// Adopt a live linked peer into a saved arrangement without
+    /// flattening a custom multi-screen mesh.
+    ///
+    /// - A screen already carrying `fingerprint` (case-insensitive) keeps
+    ///   its position/geometry and is refreshed to the live device name.
+    /// - A missing fingerprint in a two-machine arrangement replaces the
+    ///   single stale peer slot in place (preserving its id, cell and
+    ///   geometry). This is the re-pair / ghost-identity shape: the old
+    ///   fingerprint can no longer verify, and leaving it makes every
+    ///   crossing target an offline identity.
+    /// - In any larger mesh a new linked screen is appended at the nearest
+    ///   free cell on `side` of self; existing screens are never moved or
+    ///   deleted.
+    ///
+    /// Returns whether the layout changed. Never persists; callers decide
+    /// whether the mutation is in-memory only (topology child) or saved
+    /// (UI arrangement sync).
+    pub fn adopt_linked_peer(
+        &mut self,
+        name: &str,
+        fingerprint: &str,
+        side: Edge,
+    ) -> Result<bool, String> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        if fp.is_empty() {
+            return Err("linked peer fingerprint is empty".into());
+        }
+        let live_name = match name.trim() {
+            "" => format!("peer-{}", fp.chars().take(8).collect::<String>()),
+            trimmed => trimmed.to_owned(),
+        };
+        let self_id = self
+            .self_screen
+            .filter(|id| self.screen(*id).is_some())
+            .ok_or_else(|| "layout has no local screen".to_string())?;
+        if let Some(screen) = self.screens.iter_mut().find(|screen| {
+            screen.id != self_id
+                && screen
+                    .peer_fingerprint
+                    .as_deref()
+                    .is_some_and(|stored| stored.eq_ignore_ascii_case(&fp))
+        }) {
+            let mut changed = false;
+            if screen.name != live_name {
+                screen.name = live_name;
+                changed = true;
+            }
+            if screen.peer_fingerprint.as_deref() != Some(fp.as_str()) {
+                screen.peer_fingerprint = Some(fp);
+                changed = true;
+            }
+            return Ok(changed);
+        }
+        let me = self
+            .screen(self_id)
+            .cloned()
+            .ok_or_else(|| "layout has no local screen".to_string())?;
+        // Pair layout with one stale peer slot: reuse the slot rather than
+        // growing a second peer screen beside an offline ghost.
+        if self.screens.len() == 2 {
+            if let Some(screen) = self
+                .screens
+                .iter_mut()
+                .find(|screen| screen.id != self_id)
+            {
+                screen.name = live_name;
+                screen.peer_fingerprint = Some(fp);
+                return Ok(true);
+            }
+        }
+        let mut x = me.x;
+        let mut y = me.y;
+        let mut placed = None;
+        for _ in 0..=self.screens.len() {
+            match side {
+                Edge::Left => x = x.saturating_sub(1),
+                Edge::Right => x = x.saturating_add(1),
+                Edge::Top => y = y.saturating_sub(1),
+                Edge::Bottom => y = y.saturating_add(1),
+            }
+            if !self
+                .screens
+                .iter()
+                .any(|screen| screen.x == x && screen.y == y)
+            {
+                placed = Some((x, y));
+                break;
+            }
+        }
+        let (x, y) = placed.ok_or_else(|| "no free cell beside the local screen".to_string())?;
+        let id = self.next_screen_id();
+        self.screens.push(Screen {
+            id,
+            name: live_name,
+            x,
+            y,
+            width: default_screen_width(),
+            height: default_screen_height(),
+            peer_fingerprint: Some(fp),
+        });
+        Ok(true)
+    }
+
     /// Next free screen id (one past the current maximum, starting at 1).
     /// Arrangement edits use this so added screens never collide, on any
     /// machine, under the global-id convention.
@@ -526,6 +629,18 @@ impl Layout {
             target_x,
             target_y,
         })
+    }
+}
+
+/// Deterministic side for a peer from BOTH fingerprints, so whichever
+/// machine arranges first the two always place each other on opposite
+/// sides (mirror-consistent). Used by arrival adoption and legacy-grid
+/// healing; pure for tests.
+pub fn reciprocal_peer_side(my_fingerprint: &str, peer_fingerprint: &str) -> Edge {
+    if my_fingerprint.trim().to_ascii_lowercase() < peer_fingerprint.trim().to_ascii_lowercase() {
+        Edge::Right
+    } else {
+        Edge::Left
     }
 }
 
@@ -4703,6 +4818,113 @@ mod tests {
             .screens
             .retain(|screen| screen.peer_fingerprint.is_none());
         assert!(layout.place_peer(fp, Edge::Left).is_err());
+    }
+
+    #[test]
+    fn adopt_linked_peer_replaces_a_stale_pair_slot_and_refreshes_names() {
+        let old_fp = "aa".repeat(32);
+        let live_fp = "bb".repeat(32);
+        let mut layout = Layout::pair_default("hs01", "OLD-LAPTOP", &old_fp);
+        layout.screens[1].width = 1536;
+        layout.screens[1].height = 864;
+        let stale_id = layout.screens[1].id;
+        // A two-machine pair with no matching fingerprint reuses the one
+        // stale peer slot in place (same id/cell/geometry), refreshing both
+        // name and fingerprint.
+        assert_eq!(
+            layout.adopt_linked_peer("ys01", &live_fp, Edge::Right),
+            Ok(true)
+        );
+        assert_eq!(layout.screens.len(), 2);
+        assert_eq!(layout.screens[1].id, stale_id);
+        assert_eq!(layout.screens[1].x, 1);
+        assert_eq!(layout.screens[1].y, 0);
+        assert_eq!(layout.screens[1].width, 1536);
+        assert_eq!(layout.screens[1].height, 864);
+        assert_eq!(layout.screens[1].name, "ys01");
+        assert_eq!(
+            layout.screens[1].peer_fingerprint.as_deref(),
+            Some(live_fp.as_str())
+        );
+        assert_eq!(layout.validate(), Ok(()));
+        // Idempotent afterwards: uppercase stored fingerprint still matches.
+        assert_eq!(
+            layout.adopt_linked_peer("ys01", &live_fp.to_uppercase(), Edge::Right),
+            Ok(false)
+        );
+        // Existing matching screen keeps its position while healing a name.
+        assert_eq!(
+            layout.adopt_linked_peer("ys01-renamed", &live_fp, Edge::Right),
+            Ok(true)
+        );
+        assert_eq!(layout.screens[1].name, "ys01-renamed");
+        assert_eq!(layout.screens[1].x, 1);
+    }
+
+    #[test]
+    fn adopt_linked_peer_appends_to_meshes_without_moving_existing_screens() {
+        let stale_fp = "aa".repeat(32);
+        let live_fp = "bb".repeat(32);
+        let mut layout = Layout {
+            screens: vec![
+                screen(1, "self", 0, 0),
+                screen(2, "left-peer", -1, 0),
+                Screen {
+                    id: ScreenId(3),
+                    name: "top-peer".into(),
+                    x: 0,
+                    y: -1,
+                    width: 1920,
+                    height: 1080,
+                    peer_fingerprint: Some("cc".repeat(32)),
+                },
+            ],
+            self_screen: Some(ScreenId(1)),
+            horizontal_edges: true,
+            vertical_edges: true,
+            wrap_edges: true,
+        };
+        layout.screens[1].peer_fingerprint = Some(stale_fp);
+        let snapshot: Vec<_> = layout.screens[..2].to_vec();
+        // Preferred side Right is free -> appended at (1,0) with next id,
+        // leaving every existing mesh screen untouched.
+        assert_eq!(
+            layout.adopt_linked_peer("live", &live_fp, Edge::Right),
+            Ok(true)
+        );
+        assert_eq!(layout.screens.len(), 4);
+        assert_eq!(layout.screens[..2], snapshot);
+        let added = layout.screens.last().unwrap();
+        assert_eq!(added.id, ScreenId(4));
+        assert_eq!(added.name, "live");
+        assert_eq!((added.x, added.y), (1, 0));
+        assert_eq!(added.peer_fingerprint.as_deref(), Some(live_fp.as_str()));
+        assert_eq!(layout.validate(), Ok(()));
+
+        // Adding another peer on an occupied side scans to the nearest
+        // free cell instead of colliding or replacing an existing screen.
+        let other_fp = "dd".repeat(32);
+        assert_eq!(
+            layout.adopt_linked_peer("other", &other_fp, Edge::Right),
+            Ok(true)
+        );
+        let added = layout.screens.last().unwrap();
+        assert_eq!(added.id, ScreenId(5));
+        assert_eq!((added.x, added.y), (2, 0));
+        assert_eq!(layout.validate(), Ok(()));
+
+        // No usable self screen is an error, never a destructive guess.
+        let mut orphan = Layout::default();
+        assert!(orphan
+            .adopt_linked_peer("live", &live_fp, Edge::Right)
+            .is_err());
+    }
+
+    #[test]
+    fn reciprocal_peer_sides_are_opposite_and_case_insensitive() {
+        assert_eq!(reciprocal_peer_side("0c07", "fb58"), Edge::Right);
+        assert_eq!(reciprocal_peer_side("fb58", "0c07"), Edge::Left);
+        assert_eq!(reciprocal_peer_side("0C07", "fb58"), Edge::Right);
     }
 
     #[test]

@@ -1907,7 +1907,7 @@ export component AppWindow inherits Window {
     // cleared when the queue empties.
     in-out property <string> incoming-link: "";
     in-out property <string> incoming-link-fingerprint: "";
-    in-out property <bool> lock-screen-control: false;
+    in-out property <bool> lock-screen-control: true;
     // Instant computer switching: Ctrl+Shift+1 returns here, Ctrl+Shift+2.. drives
     // the 2nd.. trusted computer. The daemon consumes the chord; this switch
     // is the persisted off-ramp.
@@ -5418,7 +5418,7 @@ export component AppWindow inherits Window {
                             alignment: start;
                             Text { text: "Clipboard, lock screens & everyday tips"; color: Theme.text; font-size: 27px; font-weight: 800; wrap: word-wrap; }
                             Text { text: "Clipboard: text (and small files) copy and paste between linked computers automatically. Sizes and the switch live in Settings > General."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
-                            Text { text: "Lock & login screens: the \"Control login, lock and startup screens\" switch (Settings > General) lets a linked computer reach this one even at the login screen | off by default."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
+                            Text { text: "Lock & login screens: the \"Control login, lock and startup screens\" switch (Settings > General) lets a linked computer reach this one even at the login screen | on by default."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "Stuck feeling? Ctrl+Shift+0 always brings control home. Logs for any problem are in Settings > General > Logs."; color: Theme.text-2; font-size: 16px; wrap: word-wrap; }
                             Text { text: "You can reopen this guide any time from Settings > General > Guide, at the very bottom."; color: Theme.faint; font-size: 15px; wrap: word-wrap; }
                             Text { text: "That is everything. Press Start | the screens are already connected the moment both apps are open."; color: Theme.accent-text; font-size: 16px; font-weight: 700; wrap: word-wrap; }

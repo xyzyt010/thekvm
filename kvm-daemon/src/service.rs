@@ -104,7 +104,10 @@ type NativeCaptureProxy = ();
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 type NativeCaptureEvent = crate::windows_helper::ServiceCaptureEvent;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+type NativeCaptureEvent = kvm_core::InputEvent;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 #[allow(dead_code)]
 type NativeCaptureEvent = ();
 
@@ -2171,7 +2174,14 @@ pub(crate) fn screen_locked() -> bool {
     // (same X server). Saver ON (blanked) reads as locked here: at a
     // blanked console nobody is present to approve a link, which is
     // the safety property the pre-login gate actually needs.
-    if kvm_platform::clipboard::x11_screensaver_active() == Some(true) {
+    seed_session_xauthority();
+    let display = receiver_display();
+    if kvm_platform::clipboard::x11_screensaver_active_on(display.as_deref()) == Some(true) {
+        return true;
+    }
+    if display.as_deref() != Some(":0")
+        && kvm_platform::clipboard::x11_screensaver_active_on(Some(":0")) == Some(true)
+    {
         return true;
     }
     false
@@ -4727,6 +4737,51 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                             "repaired grid: both facing edges lead to the linked peer"
                         );
                     }
+                }
+            }
+        }
+        // Adopt the live linked screen if the saved pair still carries a
+        // stale/ghost peer identity (or never added the peer). This is the
+        // topology-side safety net so a headless/CLI `connect` never loops
+        // forever waiting for an arrangement the UI has not healed yet: the
+        // in-memory layout changes only (saved file untouched; UI adopts and
+        // persists the same shape on `established`).
+        if let Some(link) = &link {
+            let fp = link.fingerprint.trim().to_ascii_lowercase();
+            let present = config.layout.screens.iter().any(|screen| {
+                screen
+                    .peer_fingerprint
+                    .as_deref()
+                    .is_some_and(|stored| stored.eq_ignore_ascii_case(&fp))
+            });
+            if !present {
+                let live_name = load_merged_peer_book(&dir)
+                    .peers
+                    .iter()
+                    .find(|peer| peer.fingerprint_hex.eq_ignore_ascii_case(&fp))
+                    .map(|peer| peer.name.trim().to_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("peer-{}", fp.chars().take(8).collect::<String>())
+                    });
+                let side =
+                    kvm_core::reciprocal_peer_side(identity.fingerprint_hex().as_str(), &fp);
+                let before = config.layout.screens.len();
+                match config.layout.adopt_linked_peer(&live_name, &fp, side) {
+                    Ok(true) => tracing::warn!(
+                        peer = %fp,
+                        name = %live_name,
+                        side = ?side,
+                        screens_before = before,
+                        screens_after = config.layout.screens.len(),
+                        "adopted linked peer screen into saved arrangement"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        %error,
+                        peer = %fp,
+                        "could not adopt linked peer screen into saved arrangement"
+                    ),
                 }
             }
         }
@@ -8224,6 +8279,66 @@ const DIVERT_SETTLE: Duration = Duration::from_millis(600);
 ///   >=96px accumulated with growth >=3, then re-baseline + cooldown so
 ///   one reclaim cannot spam the control pipe and a settling tail of
 ///   the ended drive cannot re-fire instantly.
+/// Passive evdev probe for Linux lock-screen native reclaim: observes
+/// physical devices (never grabbing them, own virtual injectors filtered
+/// by the backend) so a human moving the mouse or pressing a key at the
+/// locked receiver can reclaim control from the peer. Only armed when no
+/// UI child owns capture; the UI topology child's own capture handles the
+/// logged-in case.
+#[cfg(target_os = "linux")]
+struct LinuxNativeProbe {
+    rx: tokio::sync::mpsc::UnboundedReceiver<kvm_core::InputEvent>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxNativeProbe {
+    fn start() -> Option<Self> {
+        use kvm_platform::capture::CaptureBackend as _;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        std::thread::Builder::new()
+            .name("thekvm-lock-native-probe".into())
+            .spawn(move || {
+                let mut capture = match kvm_platform::capture::DefaultCapture::create() {
+                    Ok(capture) => capture,
+                    Err(error) => {
+                        tracing::warn!(%error, "lock-screen native reclaim probe unavailable");
+                        return;
+                    }
+                };
+                let never_exclusive = std::sync::atomic::AtomicBool::new(false);
+                let never_release = std::sync::atomic::AtomicBool::new(false);
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match capture.next_event(&thread_stop, &never_exclusive, &never_release) {
+                        Ok(event) => {
+                            if tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            if !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                tracing::debug!(%error, "lock-screen native probe ended");
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { rx, stop })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxNativeProbe {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[derive(Debug, Default)]
 struct NativeReclaim {
     seen_echo: u64,
@@ -15200,8 +15315,16 @@ async fn handle_connection(
             // the LIVE book, so the UI's Allowed connections row shows
             // the current IP within one poll cycle, not after a restart.
             if !peer_is_android {
-                let healed = std::net::SocketAddr::new(conn.remote_address().ip(), DEFAULT_PORT)
-                    .to_string();
+                // Use THIS daemon's configured listen port (custom-port
+                // installs / user-session daemons), never a hardcoded
+                // default: a wrong port here makes the peer dial a dead
+                // address on its two-way dial-back and prevents it from
+                // adopting the configured auto-connect address.
+                let healed = std::net::SocketAddr::new(
+                    conn.remote_address().ip(),
+                    config.listen_port,
+                )
+                .to_string();
                 let mut book = peers.write().await;
                 let stale = book
                     .peers
@@ -15344,6 +15467,7 @@ async fn handle_connection(
                                 &peer_fingerprint,
                                 &hello.node_name,
                                 conn.remote_address(),
+                                config.listen_port,
                             )
                         };
                         let request = kvm_protocol::control::PendingLink {
@@ -15669,6 +15793,7 @@ async fn handle_connection(
                     &peer_fingerprint,
                     &hello.node_name,
                     conn.remote_address(),
+                    config.listen_port,
                 )
             };
             if !peer_is_android {
@@ -15915,6 +16040,24 @@ async fn handle_connection(
             // takes over (see the arm below).
             let mut native_proxy: Option<NativeCaptureProxy> = None;
             let mut native_reclaim = NativeReclaim::default();
+            #[cfg(target_os = "linux")]
+            let mut linux_native_probe: Option<LinuxNativeProbe> =
+                if lock_screen_enabled && !ui_present() {
+                    let probe = LinuxNativeProbe::start();
+                    if probe.is_some() {
+                        tracing::info!(
+                            peer = %peer_fingerprint,
+                            "lock-screen native reclaim probe armed (evdev passive)"
+                        );
+                    }
+                    probe
+                } else {
+                    None
+                };
+            #[cfg(target_os = "linux")]
+            let mut linux_native_px: i64 = 0;
+            #[cfg(target_os = "linux")]
+            let mut linux_native_last_fire: Option<Instant> = None;
             #[cfg(target_os = "windows")]
             if lock_screen_enabled && !ui_present() && !service_controller_active() {
                 match tokio::task::spawn_blocking(|| {
@@ -17190,7 +17333,14 @@ async fn handle_connection(
                                 None => std::future::pending().await,
                             }
                         }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(target_os = "linux")]
+                        {
+                            match linux_native_probe.as_mut() {
+                                Some(probe) => probe.rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                         {
                             let _ = &native_proxy;
                             std::future::pending::<Option<NativeCaptureEvent>>().await
@@ -17250,7 +17400,57 @@ async fn handle_connection(
                                 }
                             }
                         }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(target_os = "linux")]
+                        {
+                            match native_event {
+                                Some(event) => {
+                                    // Only an actively-driven session yields:
+                                    // remote_idle parks the stream and an
+                                    // un-handoff pre-warm has remote_screen
+                                    // None. Physical events here are native
+                                    // by construction (own virtual injectors
+                                    // are filtered by the evdev backend).
+                                    if !remote_idle && remote_screen.is_some() {
+                                        let press = matches!(
+                                            &event,
+                                            InputEvent::Key(k) if k.pressed
+                                        ) || matches!(
+                                            &event,
+                                            InputEvent::MouseButton { pressed: true, .. }
+                                        );
+                                        if let InputEvent::MouseMove { dx, dy } = event {
+                                            linux_native_px = linux_native_px
+                                                .saturating_add(i64::from(dx.abs()))
+                                                .saturating_add(i64::from(dy.abs()));
+                                        }
+                                        let cooled = linux_native_last_fire.is_none_or(|at| {
+                                            at.elapsed() >= Duration::from_secs(5)
+                                        });
+                                        if cooled
+                                            && (press
+                                                || linux_native_px
+                                                    >= NATIVE_RECLAIM_MOTION_PX)
+                                        {
+                                            linux_native_px = 0;
+                                            linux_native_last_fire = Some(Instant::now());
+                                            end_reason =
+                                                "native input reclaim at lock screen";
+                                            tracing::info!(
+                                                peer = %peer_fingerprint,
+                                                "native input reclaim at lock screen"
+                                            );
+                                            break Ok(());
+                                        }
+                                    } else {
+                                        linux_native_px = 0;
+                                    }
+                                }
+                                None => {
+                                    linux_native_probe = None;
+                                }
+                            }
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                         {
                             let _ = &mut native_reclaim;
                             let _ = native_event;
@@ -18272,18 +18472,17 @@ async fn process_remote_input(
         *dropped_stale += 1;
         return Ok(false);
     }
-    if matches!(packet.event, InputEvent::MouseMove { .. })
-        && !motion_sequence.accept(packet.sequence)
-    {
-        // QUIC DATAGRAM is intentionally unordered and lossy. Applying an
-        // older motion after a newer one can visibly move the cursor backward,
-        // especially during a topology handoff, so stale motion is discarded.
-        // Wheel / SmoothWheel ride ordered QUIC streams (the motion lane or
-        // the episode stream when a key is held) and must NEVER be dropped
-        // here: cross-stream sequence interleaving between the bidi stream
-        // and the motion lane would otherwise eat scroll events.
-        *dropped_stale += 1;
-        return Ok(false);
+    if matches!(packet.event, InputEvent::MouseMove { .. }) {
+        // Keep the high-water mark for diagnostics, but DO NOT drop an
+        // out-of-order delta: UDP motion packets carry incremental
+        // displacement, so discarding a delayed packet permanently offsets
+        // the receiver cursor from the sender's virtual cursor (observed
+        // as a fixed 50px drift after ONE reordered datagram, breaking
+        // edge positions and clicks). Duplicates are already rejected by
+        // seen_sequences above; applying a delayed delta late preserves
+        // the total displacement and self-heals at the next event. Wheel /
+        // SmoothWheel are never gated here either.
+        let _ = motion_sequence.accept(packet.sequence);
     }
     while seen_sequences.len() > 4096 {
         let Some(oldest) = seen_sequences.first().copied() else {
@@ -18367,14 +18566,20 @@ async fn process_remote_input(
                     .context("remote pointer screen disappeared during handoff")?;
                 // Truth gate: never hand control back while the visible
                 // pointer is still mid-screen (see
-                // receiver_edge_truth_veto). Non-punitive on refusal:
-                // re-pin the tracker to visible truth and keep driving —
-                // the next reports retry at report rate.
-                if let Some((truth_x, truth_y)) =
-                    receiver_edge_truth_veto(config, screen_id, handoff.edge)
-                {
-                    *remote_cursor = Some((truth_x, truth_y));
-                    return Ok(false);
+                // receiver_edge_truth_veto). Skipped when the receiver
+                // places motion absolutely (Linux uinput): the tracked
+                // point IS the visible point and the X11 query lags our
+                // own placement by a frame, which vetoed genuine exits.
+                // Non-punitive on refusal: re-pin the tracker to visible
+                // truth and keep driving — the next reports retry at
+                // report rate.
+                if !injector.places_absolute() {
+                    if let Some((truth_x, truth_y)) =
+                        receiver_edge_truth_veto(config, screen_id, handoff.edge)
+                    {
+                        *remote_cursor = Some((truth_x, truth_y));
+                        return Ok(false);
+                    }
                 }
                 let next_x = i64::from(x) + i64::from(dx);
                 let next_y = i64::from(y) + i64::from(dy);
@@ -18716,6 +18921,21 @@ impl ReceiverInjector {
             Self::Native(native) => native.injector.send(event).map_err(Into::into),
             #[cfg(target_os = "windows")]
             Self::Service(proxy) => proxy.send(event),
+        }
+    }
+
+    /// True when this receiver places every pointer motion absolutely
+    /// through its own injector (Linux uinput absolute pointer). In that
+    /// mode the tracked cursor IS the placed cursor by construction; an
+    /// X11 pointer read right before injecting a motion reflects the
+    /// previous placement (one frame of lag) and must not be used as an
+    /// independent edge-truth veto — it was re-pinning legitimate edge
+    /// exits and causing sticky/glitchy crossings.
+    fn places_absolute(&self) -> bool {
+        match self {
+            Self::Native(_) => cfg!(target_os = "linux"),
+            #[cfg(target_os = "windows")]
+            Self::Service(_) => false,
         }
     }
 
@@ -19549,6 +19769,7 @@ fn dialable_peer_address(
     fingerprint: &str,
     peer_name: &str,
     inbound_remote: SocketAddr,
+    default_port: u16,
 ) -> String {
     if let Ok(saved) = resolve_peer_address(peers, fingerprint, peer_name) {
         // Preserve a custom listen port from the book, but always trust the
@@ -19562,7 +19783,7 @@ fn dialable_peer_address(
         // Unparseable saved value (hostname, etc.): keep today's behavior.
         return saved;
     }
-    std::net::SocketAddr::new(inbound_remote.ip(), DEFAULT_PORT).to_string()
+    std::net::SocketAddr::new(inbound_remote.ip(), default_port).to_string()
 }
 
 /// Resolve a dial address for a layout peer fingerprint: the exact entry's
@@ -20751,7 +20972,14 @@ fn wheel_use_lane(lane_open: bool, keys_held: bool, pinch_held: bool) -> bool {
     lane_open && !keys_held && !pinch_held
 }
 
-async fn send_state_sync(send: &mut quinn::SendStream, state: InputState) -> Result<()> {
+async fn send_state_sync(send: &mut quinn::SendStream, mut state: InputState) -> Result<()> {
+    // Carrying a held button across a crossing is only needed for
+    // left-button drags/selections. Right/middle/back/forward presses
+    // that happened to be down at the edge instant (touchpad two-finger
+    // emulation, accidental click) used to be replayed on the peer as an
+    // automatic right-click on entry. Keep Left only; all other presses
+    // start fresh on the peer.
+    state.pressed_buttons.retain(|button| *button == MouseButton::Left);
     // Bounded like every other drive-loop write (see send_input): an
     // unbounded sync pends forever on a half-dead association. Nothing
     // written (Ok(false)) and a partial frame (Err) both fail the sync
@@ -23141,7 +23369,7 @@ mod tests {
             speeds_revision: 0,
         });
         assert_eq!(
-            dialable_peer_address(&book, &fp, "mint", inbound),
+            dialable_peer_address(&book, &fp, "mint", inbound, DEFAULT_PORT),
             "192.168.1.6:42110"
         );
         // Same-named sibling (same machine, re-paired identity) heals a
@@ -23157,13 +23385,13 @@ mod tests {
             speeds_revision: 0,
         });
         assert_eq!(
-            dialable_peer_address(&book, &fp, "mint", inbound),
+            dialable_peer_address(&book, &fp, "mint", inbound, DEFAULT_PORT),
             "192.168.1.6:42110"
         );
         // Unknown peer: inbound IP on the standard daemon port — the
         // ephemeral source port (53622 here) must never come back out.
         book.peers.clear();
-        let dialed = dialable_peer_address(&book, &fp, "mint", inbound);
+        let dialed = dialable_peer_address(&book, &fp, "mint", inbound, DEFAULT_PORT);
         assert_eq!(dialed, "192.168.1.6:42110");
         assert!(!dialed.contains("53622"));
         // Stale book IP after a DHCP move: the live inbound IP wins, but
@@ -23179,12 +23407,12 @@ mod tests {
             speeds_revision: 0,
         });
         assert_eq!(
-            dialable_peer_address(&book, &fp, "mint", inbound),
+            dialable_peer_address(&book, &fp, "mint", inbound, DEFAULT_PORT),
             "192.168.1.6:42110"
         );
         book.peers[0].address = Some("192.168.1.7:43110".into());
         assert_eq!(
-            dialable_peer_address(&book, &fp, "mint", inbound),
+            dialable_peer_address(&book, &fp, "mint", inbound, DEFAULT_PORT),
             "192.168.1.6:43110"
         );
     }
