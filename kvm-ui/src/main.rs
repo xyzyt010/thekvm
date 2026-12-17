@@ -211,6 +211,27 @@ fn clear_autoconnect_ban(address: &str) {
 /// love 421xx) can never make this UI exit thinking another instance runs.
 const UI_LOCK_GREETING: [u8; 12] = *b"THEKVM-UI-1\n";
 
+/// The display this UI is showing on, as the small number that picks its
+/// single-instance lock port: 0 for the physical seat, 1 for a VNC/remote
+/// desktop session, and so on. Falls back to 0 when nothing parses.
+fn session_display_number() -> u32 {
+    let raw = std::env::var("DISPLAY")
+        .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
+        .or_else(|_| std::env::var("WAYLAND_SOCKET"))
+        .unwrap_or_default();
+    // "host:1.0", ":1", "unix:1": the number after the last ':' is the
+    // display; the ".0" screen suffix shares one server (one session).
+    // Wayland names are "wayland-1": keep the trailing digits there.
+    let tail = raw.rsplit(':').next().unwrap_or(&raw);
+    let number = tail.split('.').next().unwrap_or(tail);
+    let digits: String = number
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.chars().rev().collect::<String>().parse().unwrap_or(0)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -218,19 +239,29 @@ fn main() -> Result<()> {
         )
         .init();
 
-    // One UI per machine. A second window splits attention (an approval can
-    // sit unseen in the other one) and doubles daemon traffic. A loopback
-    // TCP bind is the lock: the OS holds it while we live and releases it
-    // on ANY death, so unlike a pidfile it can never go stale. Port 42109
-    // is reserved for this lock (42110 sessions, 42111 discovery).
+    // One UI per display session. A second window on the same display
+    // splits attention (an approval can sit unseen in the other one) and
+    // doubles daemon traffic - but a VNC/remote desktop session (:1) and
+    // the physical seat (:0) are separate sessions with separate windows
+    // and trays: a machine-wide lock let the first one to start own the
+    // port and the other exit silently, with no window and no tray icon
+    // (seen live: a KasmVNC :1 session blocking the physical :0 seat).
+    // A loopback TCP bind is the lock: the OS holds it while we live and
+    // releases it on ANY death, so unlike a pidfile it can never go
+    // stale. Display 0 keeps port 42109 (the historical lock; 42110
+    // sessions, 42111 discovery); other displays step by 1000.
     // THEKVM_UI_LOCK_PORT lets a sidecar/test instance use its own port;
-    // production launches always take the default.
+    // production launches always take the per-display default.
     // Fail-open: on exotic machines without loopback we run unguarded
     // rather than refuse to start.
     let lock_port: u16 = std::env::var("THEKVM_UI_LOCK_PORT")
         .ok()
         .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(42109);
+        .unwrap_or_else(|| {
+            // Below 65535 for every display number that can realistically
+            // exist; anything absurd clamps instead of wrapping.
+            42109u16.saturating_add((session_display_number().min(23) as u16) * 1000)
+        });
     let instance_lock = match std::net::TcpListener::bind(("127.0.0.1", lock_port)) {
         Ok(listener) => Some(listener),
         Err(error) => {
