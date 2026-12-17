@@ -1969,83 +1969,132 @@ pub(crate) fn interactive_session_active() -> bool {
     !name.is_empty() && !name.eq_ignore_ascii_case("SYSTEM")
 }
 
+/// Active session ids from `loginctl list-sessions --no-legend` output.
+///
+/// The STATE column is matched by VALUE (active/closing/opening/online)
+/// rather than fixed position so both column layouts in the wild work
+/// (SESSION UID USER SEAT TTY STATE IDLE SINCE and the variant with NAME
+/// after USER). Pure so the parser is unit-tested.
+#[cfg(any(target_os = "linux", test))]
+fn parse_loginctl_active_sessions(text: &str) -> Vec<String> {
+    const STATES: &[&str] = &["active", "closing", "opening", "online"];
+    let mut active = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(session_id) = fields.next() else {
+            continue;
+        };
+        let state = fields.find(|token| STATES.contains(token));
+        if !session_id.is_empty() && state == Some("active") {
+            active.push(session_id.to_owned());
+        }
+    }
+    active
+}
+
+/// Active session ids reported by systemd-logind (`loginctl
+/// list-sessions --no-legend`), or None when logind is unavailable.
+///
+/// Only active sessions are ever inspected in detail (one `show-session`
+/// each); a host that accumulates many `closing` sessions otherwise pays
+/// hundreds of subprocesses per probe (1.3s+ measured on a Mint host with
+/// 132 sessions). That scan ran every 2s on a Tokio worker and starved
+/// the receiver input loop in ~1.5s bursts — the periodic remote-cursor
+/// freeze.
 #[cfg(target_os = "linux")]
-pub(crate) fn interactive_session_active() -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    // 1. systemd-logind: any active x11/wayland/tty session means a human is
-    //    logged in (the greeter counts as nobody logged in).
-    let mut logind_answered = false;
-    if let Ok(output) = std::process::Command::new("loginctl")
+fn linux_logind_active_sessions() -> Option<Vec<String>> {
+    let output = std::process::Command::new("loginctl")
         .args(["list-sessions", "--no-legend"])
         .stderr(std::process::Stdio::null())
         .output()
-    {
-        if output.status.success() {
-            logind_answered = true;
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let Some(session_id) = line.split_whitespace().next() else {
-                    continue;
-                };
-                if session_id.is_empty() {
-                    continue;
-                }
-                let info = std::process::Command::new("loginctl")
-                    .args([
-                        "show-session",
-                        session_id,
-                        "-p",
-                        "State",
-                        "-p",
-                        "Type",
-                        "-p",
-                        "Name",
-                        "-p",
-                        "Remote",
-                    ])
-                    .stderr(std::process::Stdio::null())
-                    .output();
-                let Ok(info) = info else { continue };
-                if !info.status.success() {
-                    continue;
-                }
-                let fields = String::from_utf8_lossy(&info.stdout);
-                let mut state = String::new();
-                let mut kind = String::new();
-                let mut user = String::new();
-                for field in fields.lines() {
-                    if let Some(rest) = field.strip_prefix("State=") {
-                        state = rest.trim().to_owned();
-                    } else if let Some(rest) = field.strip_prefix("Type=") {
-                        kind = rest.trim().to_owned();
-                    } else if let Some(rest) = field.strip_prefix("Name=") {
-                        user = rest.trim().to_owned();
-                    }
-                }
-                // A display-manager greeter session (lightdm/gdm/sddm, or any
-                // service account) is NOT a person logged in: the pre-login
-                // controller must keep driving at the login screen.
-                let greeter = user.is_empty()
-                    || user.starts_with('_')
-                    || matches!(
-                        user.as_str(),
-                        "lightdm" | "gdm" | "sddm" | "greeter" | "nobody"
-                    );
-                if !greeter
-                    && state == "active"
-                    && matches!(kind.as_str(), "x11" | "wayland" | "tty" | "mirror")
-                {
-                    return true;
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_loginctl_active_sessions(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// One combined logind + locker + screensaver probe. Runs at most one
+/// `list-sessions` plus one `show-session` per ACTIVE session.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LinuxSessionState {
+    interactive_human: bool,
+    locked: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_session_state_now() -> LinuxSessionState {
+    use std::os::unix::fs::PermissionsExt;
+    let active_sessions = linux_logind_active_sessions();
+    let mut interactive_human = false;
+    let mut logind_locked = false;
+    if let Some(sessions) = active_sessions.as_ref() {
+        for session_id in sessions {
+            let Ok(info) = std::process::Command::new("loginctl")
+                .args([
+                    "show-session",
+                    session_id,
+                    "-p",
+                    "State",
+                    "-p",
+                    "Type",
+                    "-p",
+                    "Name",
+                    "-p",
+                    "LockedHint",
+                ])
+                .stderr(std::process::Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !info.status.success() {
+                continue;
+            }
+            let fields = String::from_utf8_lossy(&info.stdout);
+            let mut state = String::new();
+            let mut kind = String::new();
+            let mut user = String::new();
+            let mut locked_hint = false;
+            for field in fields.lines() {
+                if let Some(rest) = field.strip_prefix("State=") {
+                    state = rest.trim().to_owned();
+                } else if let Some(rest) = field.strip_prefix("Type=") {
+                    kind = rest.trim().to_owned();
+                } else if let Some(rest) = field.strip_prefix("Name=") {
+                    user = rest.trim().to_owned();
+                } else if let Some(rest) = field.strip_prefix("LockedHint=") {
+                    locked_hint = rest.trim() == "yes";
                 }
             }
+            if locked_hint {
+                logind_locked = true;
+            }
+            // A display-manager greeter session (lightdm/gdm/sddm, or any
+            // service account) is NOT a person logged in: the pre-login
+            // controller must keep driving at the login screen.
+            let greeter = user.is_empty()
+                || user.starts_with('_')
+                || matches!(
+                    user.as_str(),
+                    "lightdm" | "gdm" | "sddm" | "greeter" | "nobody"
+                );
+            if !greeter
+                && state == "active"
+                && matches!(kind.as_str(), "x11" | "wayland" | "tty" | "mirror")
+            {
+                interactive_human = true;
+            }
         }
-    }
-    // 2. Fallback for hosts without logind ONLY (logind answered above
-    //    and found no human: trust it — a greeter's own runtime dir has
-    //    a bus socket too, and classifying it as a logged-in human
-    //    dead-ends pre-login control on GDM/SDDM Wayland greeters).
-    //    Even here, only uid>=1000 non-greeter accounts count.
-    if !logind_answered {
+    } else {
+        // Fallback for hosts without logind ONLY (logind answered above and
+        // found no human: trust it — a greeter's own runtime dir has a bus
+        // socket too, and classifying it as a logged-in human dead-ends
+        // pre-login control on GDM/SDDM Wayland greeters). Even here, only
+        // uid>=1000 non-greeter accounts count.
         if let Ok(entries) = std::fs::read_dir("/run/user") {
             let usernames = linux_uid_usernames();
             for entry in entries.flatten() {
@@ -2062,13 +2111,55 @@ pub(crate) fn interactive_session_active() -> bool {
                 let bus = entry.path().join("bus");
                 if let Ok(metadata) = std::fs::metadata(&bus) {
                     if metadata.permissions().mode() & 0o600 != 0 {
-                        return true;
+                        interactive_human = true;
+                        break;
                     }
                 }
             }
         }
     }
-    false
+    let locked = logind_locked
+        || linux_desktop_locker_reports_locked()
+        || {
+            seed_session_xauthority();
+            let display = receiver_display();
+            kvm_platform::clipboard::x11_screensaver_active_on(display.as_deref()) == Some(true)
+                || (display.as_deref() != Some(":0")
+                    && kvm_platform::clipboard::x11_screensaver_active_on(Some(":0"))
+                        == Some(true))
+        };
+    LinuxSessionState {
+        interactive_human,
+        locked,
+    }
+}
+
+/// Short-lived cache: several gates ask for session/lock state in the
+/// same tick. Keeps the subprocess/X11 probe off the request path while
+/// still reflecting lock/login transitions within half a second.
+#[cfg(target_os = "linux")]
+fn linux_session_state_cached() -> LinuxSessionState {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, LinuxSessionState)>>,
+    > = std::sync::OnceLock::new();
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((at, state)) = *guard {
+            if at.elapsed() < std::time::Duration::from_millis(500) {
+                return state;
+            }
+        }
+    }
+    let fresh = linux_session_state_now();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((std::time::Instant::now(), fresh));
+    }
+    fresh
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn interactive_session_active() -> bool {
+    linux_session_state_cached().interactive_human
 }
 
 /// Pure classifier for the `/run/user/<uid>` fallback in
@@ -2147,64 +2238,12 @@ pub(crate) fn screen_locked() -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn screen_locked() -> bool {
-    // A greeter is already covered by !interactive_session_active(). Here we
-    // only need a locked graphical session.
-    //
-    // logind's LockedHint is set by systemd-aware lockers (GNOME, KDE,
-    // `loginctl lock-session`) but NOT by the ones most Mint/XFCE and
-    // lightweight desktops actually run: light-locker never sets it, so a
-    // locked XFCE session read as "attended" and the lock-screen opt-in
-    // could never engage. Ask the desktops' own lockers as well.
-    if linux_desktop_locker_reports_locked() {
-        return true;
-    }
-    let Ok(output) = std::process::Command::new("loginctl")
-        .args(["list-sessions", "--no-legend"])
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some(id) = line.split_whitespace().next() else {
-            continue;
-        };
-        let Ok(info) = std::process::Command::new("loginctl")
-            .args(["show-session", id, "-p", "LockedHint", "-p", "State"])
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&info.stdout);
-        let locked = text.lines().any(|f| f.trim() == "LockedHint=yes");
-        let active = text.lines().any(|f| f.trim() == "State=active");
-        if locked && active {
-            return true;
-        }
-    }
-    // Last signal: the X server's own MIT-SCREEN-SAVER state. This is
-    // the only one that works for light-locker from the service user
-    // (no session bus, no LockedHint): the session UI grants this user
-    // X access at startup (`xhost +SI:localuser:thekvm`), after which
-    // the query answers even with the UI closed and after sleep/resume
-    // (same X server). Saver ON (blanked) reads as locked here: at a
-    // blanked console nobody is present to approve a link, which is
-    // the safety property the pre-login gate actually needs.
-    seed_session_xauthority();
-    let display = receiver_display();
-    if kvm_platform::clipboard::x11_screensaver_active_on(display.as_deref()) == Some(true) {
-        return true;
-    }
-    if display.as_deref() != Some(":0")
-        && kvm_platform::clipboard::x11_screensaver_active_on(Some(":0")) == Some(true)
-    {
-        return true;
-    }
-    false
+    // One cached probe covers logind LockedHint, the desktop lockers
+    // (light-locker / xfce4-screensaver / ...), and the X server's
+    // MIT-SCREEN-SAVER state. logind's LockedHint is NOT set by
+    // light-locker on Mint/XFCE, and the X query is the only signal
+    // that works for the service user there.
+    linux_session_state_cached().locked
 }
 
 /// Ask the running desktop locker directly. `loginctl show-session` only
@@ -2230,23 +2269,14 @@ fn linux_desktop_locker_reports_locked() -> bool {
         ("xscreensaver-command", &["-time"], "locked"),
     ];
     for (program, args, locked_word) in LOCKER_QUERIES {
-        if std::process::Command::new(program)
-            .args(*args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_err()
-        {
-            // Not installed on this desktop: skip it.
-            continue;
-        }
-        // status() above discards stdout, so re-run capturing output. The
-        // command is a local, instantaneous query.
+        // One spawn per candidate: the old code called status() (which
+        // discards stdout) and then re-ran the command with output().
         let Ok(output) = std::process::Command::new(program)
             .args(*args)
             .stderr(std::process::Stdio::null())
             .output()
         else {
+            // Not installed on this desktop: skip it.
             continue;
         };
         if !output.status.success() {
@@ -14755,9 +14785,6 @@ pub async fn run() -> Result<()> {
                 // Locked console counts as unattended on both OSes: the
                 // lock-screen opt-in is exactly the permission to drive a
                 // machine nobody is sitting at.
-                let interactive = interactive_session_active();
-                let locked = screen_locked();
-                let unattended = !present && (!interactive || locked);
                 let target_address = cfg
                     .auto_connect_address
                     .clone()
@@ -14779,6 +14806,25 @@ pub async fn run() -> Result<()> {
                     && cfg.allow_lock_screen_control
                     && mode_allows_outgoing(cfg.mode)
                     && target_address.is_some();
+                // Only the configured-and-app-absent branch consumes
+                // session/lock state (app present -> Handoff; unconfigured
+                // -> Stop). Skipping the probe when the app is running
+                // keeps the normal logged-in path free of logind/X work,
+                // and the blocking worker keeps a slow logind/locker/X
+                // query from ever stalling the input runtime (the old
+                // inline scan blocked a Tokio worker ~1.5s every 2s on a
+                // host with many closing logind sessions, freezing remote
+                // injection in the same cadence).
+                let (interactive, locked) = if configured && !present {
+                    tokio::task::spawn_blocking(|| {
+                        (interactive_session_active(), screen_locked())
+                    })
+                    .await
+                    .unwrap_or((false, false))
+                } else {
+                    (false, false)
+                };
+                let unattended = !present && (!interactive || locked);
                 let action =
                     prelogin_child_action(configured, unattended, present, interactive, locked);
                 if action != PreloginChildAction::Run {
@@ -15290,10 +15336,15 @@ async fn handle_connection(
                 // peers and attended machines (logged-in user or open app)
                 // still refuse with the same message.
                 if !ui_present() {
+                    let unattended = tokio::task::spawn_blocking(|| {
+                        !interactive_session_active() || screen_locked()
+                    })
+                    .await
+                    .unwrap_or(false);
                     let prelogin_ok = prelogin_inbound_allowed(
                         &local_config,
                         peers.read().await.is_pinned(&peer_fingerprint),
-                        !interactive_session_active() || screen_locked(),
+                        unattended,
                     );
                     if !prelogin_ok {
                         reject(
@@ -15456,10 +15507,15 @@ async fn handle_connection(
                     // A pinned peer on a deliberate pre-login station is
                     // already trusted: at the greeter there is nobody to
                     // approve a queued link, so it must never queue.
+                    let unattended = tokio::task::spawn_blocking(|| {
+                        !interactive_session_active() || screen_locked()
+                    })
+                    .await
+                    .unwrap_or(false);
                     let prelogin_trusted = prelogin_inbound_allowed(
                         &config,
                         peers.read().await.is_pinned(&peer_fingerprint),
-                        !interactive_session_active() || screen_locked(),
+                        unattended,
                     );
                     let known = config.auto_connect_enabled
                         || prelogin_trusted
@@ -21670,6 +21726,24 @@ mod tests {
         )));
         // Display-case text never matches (the matcher is lowercase-only).
         assert!(!is_link_ended_rejection(&anyhow::anyhow!("Link ended")));
+    }
+
+    #[test]
+    fn loginctl_list_sessions_parses_only_active_sessions() {
+        // Real Mint output shape (8 columns, many leaked closing rows).
+        let text = "\
+887 1000 hs01 -     -     closing no -
+888 1000 hs01 -     -     closing no -
+c2 1000 hs01 seat0 tty7  active  no -
+";
+        assert_eq!(parse_loginctl_active_sessions(text), vec!["c2".to_owned()]);
+        // Variant with a NAME column between USER and SEAT.
+        let named = "\
+7 1000 hs01 hs01 seat0 tty7 active no -
+8 1000 hs01 hs01 seat0 tty7 closing no -
+";
+        assert_eq!(parse_loginctl_active_sessions(named), vec!["7".to_owned()]);
+        assert!(parse_loginctl_active_sessions("").is_empty());
     }
 
     #[test]

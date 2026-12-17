@@ -4150,9 +4150,13 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
                 } else {
                     peer.name.trim()
                 };
-                match peer.address.as_deref() {
-                    Some(address) if !address.is_empty() => format!("{name} | {address}"),
-                    _ => name.to_owned(),
+                let address = merged_display_address(
+                    &peer.fingerprint_hex,
+                    peer.address.as_deref().unwrap_or(""),
+                );
+                match address.as_str() {
+                    "" => name.to_owned(),
+                    address => format!("{name} | {address}"),
                 }
             })
             .collect::<Vec<_>>()
@@ -4178,7 +4182,12 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
         .map(|peer| peer.name.trim().to_owned())
         .unwrap_or_default();
     let detail_address = first
-        .and_then(|peer| peer.address.clone())
+        .map(|peer| {
+            merged_display_address(
+                &peer.fingerprint_hex,
+                peer.address.as_deref().unwrap_or(""),
+            )
+        })
         .unwrap_or_default();
     let detail_fingerprint = first
         .map(|peer| peer.fingerprint_hex.clone())
@@ -4201,7 +4210,10 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
         ));
         structured.push(TrustedPeer {
             name: SharedString::from(name),
-            address: SharedString::from(peer.address.clone().unwrap_or_default()),
+            address: SharedString::from(merged_display_address(
+                &peer.fingerprint_hex,
+                peer.address.as_deref().unwrap_or(""),
+            )),
             fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
             is_android: peer.kind == kvm_core::ClientKind::Android,
             // Live state is filled by refresh_roster, which runs right
@@ -7306,27 +7318,29 @@ fn refresh_invite(
     listen_port: u16,
     fingerprint_hex: &str,
 ) {
-    let address = match kvm_protocol::invite::lan_address() {
-        Some(ip) => format!("{ip}:{listen_port}"),
-        None => String::new(),
-    };
+    // Display every local address (LAN first, then Tailscale/CGNAT)
+    // joined with " | "; the invite/QR itself carries the primary dial
+    // address only. The stamp covers both so a newly-appeared second IP
+    // refreshes the label even when the invite string is unchanged.
+    let (local_display, address) = local_display_addresses(listen_port);
     let Ok(invite) = kvm_protocol::invite::build(&address, fingerprint_hex) else {
         return;
     };
+    let local_address = if local_display.is_empty() {
+        "address unknown".to_owned()
+    } else {
+        local_display
+    };
+    let stamp = format!("{invite}\n{local_address}");
     match last_invite.lock() {
         Ok(mut slot) => {
-            if *slot == invite {
+            if *slot == stamp {
                 return;
             }
-            *slot = invite.clone();
+            *slot = stamp;
         }
         Err(_) => return,
     }
-    let local_address = if address.is_empty() {
-        "address unknown".to_owned()
-    } else {
-        address
-    };
     // The invite string is Send; the QR image is rendered on the UI thread
     // because `slint::Image` must not cross thread boundaries.
     let weak = weak.clone();
@@ -8034,6 +8048,119 @@ fn set_roster_peers(peers: &[(String, String, String, bool, u8, u8)]) {
     }
 }
 
+/// Discovered addresses per peer fingerprint (lowercase fp -> ordered
+/// `ip:port` strings), replaced as a whole by every LAN scan. One device
+/// answering on LAN and Tailscale yields both addresses here; the roster
+/// merges them with the book/session address into one `" | "` row.
+static DISCOVERED_ADDRS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+> = std::sync::OnceLock::new();
+
+fn discovered_addrs_slot(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    DISCOVERED_ADDRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn replace_discovered_addrs(map: std::collections::HashMap<String, Vec<String>>) {
+    if let Ok(mut slot) = discovered_addrs_slot().lock() {
+        *slot = map;
+    }
+}
+
+fn discovered_addrs_for(fingerprint: &str) -> Vec<String> {
+    let key = fingerprint.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    discovered_addrs_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.get(&key).cloned())
+        .unwrap_or_default()
+}
+
+/// Merge a row's base address (book/session/dial string, possibly already
+/// `" | "` joined) with discovered addresses for the same fingerprint,
+/// ordered LAN first then Tailscale/CGNAT, deduped by host. Pure helper
+/// for tests; `merged_display_address` adds the discovered map.
+fn merge_addresses_for_display(base: &str, extra: &[String]) -> String {
+    let mut all: Vec<String> = base
+        .split(" | ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    all.extend(extra.iter().cloned());
+    kvm_protocol::discovery::ordered_unique_addresses(all).join(" | ")
+}
+
+fn merged_display_address(fingerprint: &str, base: &str) -> String {
+    let mut extra = discovered_addrs_for(fingerprint);
+    // The live session's dialed/dial-back address can be the other network
+    // (e.g. book says LAN, link came up over Tailscale): show both.
+    if let (Some(fp), Some(addr)) = (session_peer_fp(), session_peer_addr()) {
+        if !fp.is_empty()
+            && fp.eq_ignore_ascii_case(fingerprint.trim())
+            && !addr.trim().is_empty()
+        {
+            extra.push(addr);
+        }
+    }
+    let merged = merge_addresses_for_display(base, &extra);
+    if merged.is_empty() {
+        base.to_owned()
+    } else {
+        merged
+    }
+}
+
+/// This computer's display addresses `(joined "ip:port | ip:port",
+/// primary "ip:port")`, ordered LAN first then Tailscale/CGNAT. The
+/// default-route address (what `lan_address()` resolves) is pinned first
+/// so the invite/QR keeps dialling the physical LAN even when the host
+/// also has another private overlay interface.
+fn local_display_addresses(port: u16) -> (String, String) {
+    let route_primary = match kvm_protocol::invite::lan_address() {
+        Some(std::net::IpAddr::V4(v4)) => Some(v4),
+        _ => None,
+    };
+    let v4 = kvm_protocol::discovery::local_ipv4_addresses();
+    let ips: Vec<std::net::IpAddr> = if v4.is_empty() {
+        route_primary.iter().copied().map(std::net::IpAddr::V4).collect()
+    } else {
+        order_local_addresses(route_primary, v4)
+            .into_iter()
+            .map(std::net::IpAddr::V4)
+            .collect()
+    };
+    let Some(first) = ips.first() else {
+        return (String::new(), String::new());
+    };
+    let joined = ips
+        .iter()
+        .map(|ip| format!("{ip}:{port}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (joined, format!("{first}:{port}"))
+}
+
+/// Pin the default-route address first (when it is one of ours), keeping
+/// the discovery ordering (LAN, then Tailscale/CGNAT) for the rest. Pure
+/// for tests.
+fn order_local_addresses(
+    primary: Option<std::net::Ipv4Addr>,
+    addresses: Vec<std::net::Ipv4Addr>,
+) -> Vec<std::net::Ipv4Addr> {
+    let mut ordered = addresses;
+    if let Some(primary) = primary {
+        if let Some(index) = ordered.iter().position(|ip| *ip == primary) {
+            let ip = ordered.remove(index);
+            ordered.insert(0, ip);
+        }
+    }
+    ordered
+}
+
 /// One DEV-10 state label for a roster row.
 fn roster_state(
     linked: bool,
@@ -8096,7 +8223,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     for (name, addr, fp, android, ..) in &trusted {
         let linked = is_linked(addr, fp);
         names.push(name.clone());
-        addresses.push(addr.clone());
+        addresses.push(merged_display_address(fp, addr));
         states.push(roster_state(linked, verified, connecting, true, *android));
         fps.push(fp.clone());
     }
@@ -8107,7 +8234,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         let name = label.split(" | ").next().unwrap_or(label).trim().to_owned();
         let linked = is_linked(addr, fp);
         names.push(name);
-        addresses.push(addr.clone());
+        addresses.push(merged_display_address(fp, addr));
         states.push(roster_state(linked, verified, connecting, false, *android));
         fps.push(fp.clone());
     }
@@ -8122,7 +8249,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .filter(|(_, (_, addr, fp, android, ..))| !*android && verified && is_linked(addr, fp))
         .map(|(index, (name, addr, fp, ..))| ConnectedPeer {
             name: SharedString::from(name.clone()),
-            address: SharedString::from(addr.clone()),
+            address: SharedString::from(merged_display_address(fp, addr)),
             number: (index + 1) as i32,
             fingerprint: SharedString::from(fp.clone()),
             driving: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
@@ -8145,7 +8272,7 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .iter()
         .map(|(name, addr, fp, android, pointer, scroll)| TrustedPeer {
             name: SharedString::from(name.clone()),
-            address: SharedString::from(addr.clone()),
+            address: SharedString::from(merged_display_address(fp, addr)),
             fingerprint: SharedString::from(fp.clone()),
             is_android: *android,
             connected: verified && is_linked(addr, fp),
@@ -8343,10 +8470,8 @@ fn grant_daemon_x_access() {
 }
 
 fn set_local_address_direct(weak: &slint::Weak<AppWindow>) {
-    let address = kvm_protocol::invite::lan_address()
-        .map(|ip| format!("{ip}:42110"))
-        .unwrap_or_default();
-    let address = SharedString::from(address);
+    let (display, _) = local_display_addresses(kvm_protocol::DEFAULT_PORT);
+    let address = SharedString::from(display);
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
@@ -10040,27 +10165,59 @@ fn scan_lan_devices_full() -> Vec<(String, String, String, kvm_core::Mode, bool)
         Ok(ControlResponse::Status(status)) => Some(status.fingerprint_hex),
         _ => None,
     };
-    let mut found: Vec<(String, String, String, kvm_core::Mode, bool)> = peers
-        .iter()
-        .filter(|(_, peer)| {
-            local_fingerprint
-                .as_deref()
-                .is_none_or(|local| !peer.fingerprint_hex.eq_ignore_ascii_case(local))
-        })
-        .map(|(address, peer)| {
-            (
-                format!(
-                    "{} | {} – {address}",
-                    peer.node_name,
-                    kvm_protocol::discovery::role_label(peer.mode)
-                ),
-                address.to_string(),
-                peer.fingerprint_hex.clone(),
-                peer.mode,
-                peer.kind == kvm_core::ClientKind::Android,
-            )
-        })
-        .collect();
+    struct GroupedPeer {
+        fingerprint: String,
+        node_name: String,
+        mode: kvm_core::Mode,
+        android: bool,
+        addresses: Vec<String>,
+    }
+    // One device answering on LAN and Tailscale produces one reply per
+    // source IP (discovery dedupes by (fingerprint, source IP)). Group by
+    // identity so the device stays ONE row whose addresses are ordered
+    // LAN first, Tailscale next, joined with " | ".
+    let mut grouped: std::collections::HashMap<String, GroupedPeer> =
+        std::collections::HashMap::new();
+    for (address, peer) in &peers {
+        if local_fingerprint
+            .as_deref()
+            .is_some_and(|local| peer.fingerprint_hex.eq_ignore_ascii_case(local))
+        {
+            continue;
+        }
+        let key = peer.fingerprint_hex.to_ascii_lowercase();
+        let entry = grouped.entry(key).or_insert_with(|| GroupedPeer {
+            fingerprint: peer.fingerprint_hex.clone(),
+            node_name: peer.node_name.clone(),
+            mode: peer.mode,
+            android: peer.kind == kvm_core::ClientKind::Android,
+            addresses: Vec::new(),
+        });
+        entry.addresses.push(address.to_string());
+    }
+    let mut discovered_map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut found: Vec<(String, String, String, kvm_core::Mode, bool)> = Vec::new();
+    for (key, entry) in grouped {
+        let ordered = kvm_protocol::discovery::ordered_unique_addresses(entry.addresses);
+        let Some(primary) = ordered.first().cloned() else {
+            continue;
+        };
+        found.push((
+            format!(
+                "{} | {} – {}",
+                entry.node_name,
+                kvm_protocol::discovery::role_label(entry.mode),
+                ordered.join(" | ")
+            ),
+            primary,
+            entry.fingerprint,
+            entry.mode,
+            entry.android,
+        ));
+        discovered_map.insert(key, ordered);
+    }
+    replace_discovered_addrs(discovered_map);
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found
 }
@@ -10578,5 +10735,61 @@ mod tests {
             2,
             "WARN poll: status endpoint unreachable"
         ));
+    }
+
+    #[test]
+    fn merged_display_address_joins_lan_then_tailscale_once() {
+        // Book/session holds the LAN address; discovery saw LAN + Tailscale.
+        assert_eq!(
+            super::merge_addresses_for_display(
+                "192.168.1.12:42110",
+                &[
+                    "100.80.29.41:42110".to_owned(),
+                    "192.168.1.12:42110".to_owned(),
+                ],
+            ),
+            "192.168.1.12:42110 | 100.80.29.41:42110"
+        );
+        // Base is Tailscale, discovery found the LAN address: LAN still first.
+        assert_eq!(
+            super::merge_addresses_for_display(
+                "100.80.29.41:42110",
+                &["192.168.1.12:42110".to_owned()],
+            ),
+            "192.168.1.12:42110 | 100.80.29.41:42110"
+        );
+        // Already-joined base (second refresh pass) never duplicates.
+        assert_eq!(
+            super::merge_addresses_for_display(
+                "192.168.1.12:42110 | 100.80.29.41:42110",
+                &["192.168.1.12:42110".to_owned()],
+            ),
+            "192.168.1.12:42110 | 100.80.29.41:42110"
+        );
+        assert_eq!(super::merge_addresses_for_display("", &[]), "");
+    }
+
+    #[test]
+    fn local_addresses_pin_default_route_first() {
+        use std::net::Ipv4Addr;
+        let lan = Ipv4Addr::new(192, 168, 1, 12);
+        let tailscale = Ipv4Addr::new(100, 90, 53, 28);
+        // Discovery ordering already puts LAN before Tailscale.
+        assert_eq!(
+            super::order_local_addresses(Some(lan), vec![lan, tailscale]),
+            vec![lan, tailscale]
+        );
+        // Another private network sorting earlier must not displace the
+        // default-route LAN from the primary/invite slot.
+        let other = Ipv4Addr::new(10, 134, 47, 142);
+        assert_eq!(
+            super::order_local_addresses(Some(lan), vec![other, lan, tailscale]),
+            vec![lan, other, tailscale]
+        );
+        // Without a route answer the given order stays untouched.
+        assert_eq!(
+            super::order_local_addresses(None, vec![other, lan]),
+            vec![other, lan]
+        );
     }
 }

@@ -4,7 +4,7 @@
 /* backend_stub implementation: hardcoded mock rows (see header). */
 
 static backend_peer_t nearby_peers[] = {
-    { "Studio-PC",      "192.168.1.41:42110", "7c:2e:91:04:aa:17", 0, 0 },
+    { "Studio-PC",      "192.168.1.41:42110 | 100.80.29.41:42110", "7c:2e:91:04:aa:17", 0, 0 },
     { "Living-room-PC", "192.168.1.58:42110", "b4:11:0d:9e:52:c3", 0, 0 },
     { "Office-PC",      "192.168.1.66:42110", "e8:77:3a:10:5f:09", 1, 0 },
 };
@@ -20,7 +20,7 @@ void backend_stub_init(void)
 }
 
 const char *backend_stub_self_name(void)    { return "DESKTOP-STUDIO"; }
-const char *backend_stub_self_address(void) { return "192.168.1.24:42110"; }
+const char *backend_stub_self_address(void) { return "192.168.1.24:42110 | 100.80.29.24:42110"; }
 
 const backend_peer_t *backend_stub_nearby(int *count)
 {

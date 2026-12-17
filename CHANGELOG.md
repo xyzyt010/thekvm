@@ -4,6 +4,50 @@ All notable changes are recorded here. Versioning follows the workspace
 version in `Cargo.toml`; `0.9.99` is the current release line and its
 assets are refreshed in place under the existing GitHub tag.
 
+## Unreleased — smooth motion restored + multi-address display
+
+### Smooth motion (Deskflow/MWB feel)
+- **Periodic remote-cursor freezes fixed on Linux receivers.** The
+  pre-login/session supervisor probed lock state every 2 s inline on a
+  Tokio worker: `loginctl list-sessions` plus `loginctl show-session`
+  for *every* session (a Mint host with 132 leaked `closing` sessions
+  spent ~1.3 s in subprocesses), plus locker commands and X11 queries —
+  ~1.5 s blocked every 3.5 s. The receiver input loop logged thousands
+  of `receiver input loop stalled` warnings (stalled_ms 1.3–1.9 s) and
+  remote injection visibly stuttered in the same cadence. Session
+  probing now parses the STATE column from one `list-sessions` call,
+  inspects only `active` sessions, checks each locker command once, and
+  is cached for 500 ms; the supervisor skips the probe when the desktop
+  app is present (or pre-login control is unconfigured) and runs it on
+  a blocking worker, as do the admission gates.
+- **Windows capture-helper cursor relay is opt-in.** The helper used to
+  call `GetCursorPos`, serialize a `CursorPos` frame and take the pipe
+  lock for *every* captured event even though only the Session-0
+  service controller consumes it (the normal UI-child reader parsed and
+  discarded it) — doubling IPC frames on every Windows→peer motion
+  event. The service controller now enables the relay with an
+  `EnableCursorPos` control frame; the helper emits it only when opted
+  in, only while not driving, and at most ~30 Hz. The normal desktop
+  capture path pays nothing, restoring the per-event fast path of the
+  smoothness round.
+
+### Multi-address display
+- **One device, several networks, one row.** Discovery now dedupes
+  replies by `(fingerprint, source IP)` instead of fingerprint alone,
+  so a computer reachable on LAN and Tailscale returns both addresses.
+  A new `local_ipv4_addresses()` helper lists this machine's real
+  interface addresses (skipping loopback/link-local and virtual/overlay
+  adapters: docker/veth/bridges, VMnet/vEthernet/WSL, ZeroTier,
+  WireGuard, tun/tap).
+- Addresses for one device are deduped by host, ordered LAN (RFC1918)
+  first, Tailscale/CGNAT (`100.64.0.0/10`) next, and joined with
+  `" | "` — applied to This computer, the Connect roster, Connected
+  Computers, Settings allowed connections, details cards, Android
+  controller rows and LAN discovery labels. Discovery results are
+  grouped by fingerprint into one row, and the live session address
+  joins the same list when it came up on another network.
+- LVGL mock (design C) carries the same dual-address labels for parity.
+
 ## Unreleased — cross-device file sharing + login-handoff link drop
 
 ### Clipboard / file sharing

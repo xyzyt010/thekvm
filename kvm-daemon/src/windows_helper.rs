@@ -185,6 +185,15 @@ enum HelperMessage {
         transfer_id: u64,
         paths: Vec<PathBuf>,
     },
+    /// Service-to-capture-helper opt-in: relay CursorPos frames ahead
+    /// of Input. Only the service controller (Session-0 greeter router)
+    /// needs visible-cursor truth; the normal UI-child capture backend
+    /// ignores CursorPos, so the relay stays off unless requested (the
+    /// per-event GetCursorPos + extra IPC frame used to tax every
+    /// Windows→peer motion event). Unknown to older helpers (ignored).
+    EnableCursorPos {
+        enabled: bool,
+    },
     /// Service-to-input-helper: cancel the running loop (its next
     /// `QueryContinueDrag` poll returns DRAGDROP_S_CANCEL).
     CancelDragDrop {
@@ -957,6 +966,15 @@ impl ServiceCaptureProxy {
             }
         }
         drop(event_tx);
+        // The service controller consumes CursorPos for greeter router
+        // seeding; ask these helpers to relay it (throttled, and only
+        // while not driving). Helpers that predate the request simply
+        // ignore the unknown frame.
+        if let Ok(message) = serde_json::to_vec(&HelperMessage::EnableCursorPos { enabled: true }) {
+            for stream in &mut command_streams {
+                let _ = write_ipc_frame(stream, &message);
+            }
+        }
         tracing::info!(
             helpers = command_streams.len(),
             session_id,
@@ -1834,6 +1852,7 @@ pub fn run_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             | HelperMessage::CaptureCensus { .. } => {}
             HelperMessage::SetExclusive(_) => {}
             HelperMessage::CursorPos { .. } => {}
+            HelperMessage::EnableCursorPos { .. } => {}
         }
     }
 }
@@ -1909,9 +1928,11 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     let ack_stream = write_stream.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclusive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cursor_pos_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = std::sync::atomic::AtomicBool::new(false);
     let command_stop = stop.clone();
     let command_exclusive = exclusive.clone();
+    let command_cursor_pos = cursor_pos_enabled.clone();
     let command_reader = std::thread::spawn(move || {
         // Park-warp witness relay state (see ParkWarpCount).
         let mut last_park_sent: u64 = 0;
@@ -1954,6 +1975,10 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                         if let Err(error) = warp_cursor(x, y) {
                             tracing::debug!(%error, x, y, "capture helper landing warp failed");
                         }
+                    } else if let Ok(HelperMessage::EnableCursorPos { enabled }) =
+                        serde_json::from_slice::<HelperMessage>(&frame)
+                    {
+                        command_cursor_pos.store(enabled, std::sync::atomic::Ordering::Release);
                     } else if let Ok(HelperMessage::SetExclusive(enabled)) =
                         serde_json::from_slice::<HelperMessage>(&frame)
                     {
@@ -2007,6 +2032,7 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
     // (the resync then falls back to cursor truth, as it always could).
     let mut last_echo_sent: u64 = 0;
     let mut last_cursor_pos_sent: Option<(u32, u32)> = None;
+    let mut last_cursor_pos_sent_at: Option<std::time::Instant> = None;
     let mut last_census_sent: Option<std::time::Instant> = None;
     // Secure-desktop takeover state (see secure_takeover_releases): the
     // input-owner at the moment suppression began, and the previous
@@ -2118,31 +2144,39 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             if !owns_now {
                 continue;
             }
-            // Cursor truth relay (see HelperMessage::CursorPos): measure
-            // on THIS desktop (physical GetCursorPos, scaled to the
-            // logical space the daemon's geometry uses) and stream it
-            // home ahead of the Input frame it describes, on change
-            // only. The service controller seeds its greeter edge
-            // router from the first report and re-seeds when the
-            // visible cursor was moved by someone else (peer drive-in).
-            if let Ok(Some((px, py))) = kvm_platform::capture::current_cursor_position() {
-                let dpi = kvm_platform::inject::display_dpi().max(1);
-                let logical = |v: u32| -> u32 {
-                    if dpi <= 96 {
-                        v
-                    } else {
-                        ((u64::from(v) * 96 + u64::from(dpi) / 2) / u64::from(dpi)) as u32
-                    }
-                };
-                let pos = (logical(px), logical(py));
-                if last_cursor_pos_sent != Some(pos) {
-                    last_cursor_pos_sent = Some(pos);
-                    if let Ok(frame) = serde_json::to_vec(&HelperMessage::CursorPos {
-                        x: pos.0,
-                        y: pos.1,
-                    }) {
-                        if let Ok(mut sink) = write_stream.lock() {
-                            let _ = write_ipc_frame(&mut sink, &frame);
+            // Cursor truth relay (see HelperMessage::CursorPos): only
+            // when the service controller opted in, only while NOT driving
+            // (the controller ignores CursorPos during a drive), and at
+            // most ~30Hz. Measure on THIS desktop (physical GetCursorPos,
+            // scaled to the logical space the daemon's geometry uses) and
+            // stream it ahead of the Input frame it describes, on change
+            // only. The normal UI-child capture backend never opts in, so
+            // its per-event path pays nothing.
+            let send_cursor_pos = cursor_pos_enabled.load(std::sync::atomic::Ordering::Acquire)
+                && !exclusive.load(std::sync::atomic::Ordering::Acquire)
+                && last_cursor_pos_sent_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(33));
+            if send_cursor_pos {
+                if let Ok(Some((px, py))) = kvm_platform::capture::current_cursor_position() {
+                    let dpi = kvm_platform::inject::display_dpi().max(1);
+                    let logical = |v: u32| -> u32 {
+                        if dpi <= 96 {
+                            v
+                        } else {
+                            ((u64::from(v) * 96 + u64::from(dpi) / 2) / u64::from(dpi)) as u32
+                        }
+                    };
+                    let pos = (logical(px), logical(py));
+                    if last_cursor_pos_sent != Some(pos) {
+                        last_cursor_pos_sent = Some(pos);
+                        last_cursor_pos_sent_at = Some(std::time::Instant::now());
+                        if let Ok(frame) = serde_json::to_vec(&HelperMessage::CursorPos {
+                            x: pos.0,
+                            y: pos.1,
+                        }) {
+                            if let Ok(mut sink) = write_stream.lock() {
+                                let _ = write_ipc_frame(&mut sink, &frame);
+                            }
                         }
                     }
                 }

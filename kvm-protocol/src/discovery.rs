@@ -10,6 +10,120 @@ use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+/// Preferred display position for one IPv4 address of a device: private
+/// LAN ranges first, then Tailscale/CGNAT (100.64.0.0/10), then
+/// link-local, then any other IPv4, then non-IPv4 hosts. Pure for tests.
+pub fn ipv4_address_rank(ip: Ipv4Addr) -> u8 {
+    let octets = ip.octets();
+    if ip.is_private() {
+        0
+    } else if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+        1
+    } else if ip.is_link_local() {
+        2
+    } else {
+        3
+    }
+}
+
+/// Host part of an `ip:port` / `[v6]:port` / bare-host address string.
+fn address_host(address: &str) -> &str {
+    let trimmed = address.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host;
+        }
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port))
+            if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => trimmed,
+    }
+}
+
+/// Order one device's addresses for display: dedupe by host (first port
+/// wins), LAN addresses first, then Tailscale/CGNAT, stable inside each
+/// class. Returns `ip:port` strings ready to join with `" | "`.
+pub fn ordered_unique_addresses<I>(addresses: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut kept: Vec<(String, u8, u32)> = Vec::new();
+    let mut seen_hosts = std::collections::BTreeSet::new();
+    for raw in addresses {
+        let address = raw.trim().trim_matches('|').trim().to_owned();
+        if address.is_empty() {
+            continue;
+        }
+        let host = address_host(&address).to_ascii_lowercase();
+        if !seen_hosts.insert(host) {
+            continue;
+        }
+        let parsed = address_host(&address).parse::<Ipv4Addr>().ok();
+        let rank = parsed.map(ipv4_address_rank).unwrap_or(4);
+        let numeric = parsed.map(u32::from).unwrap_or(u32::MAX);
+        kept.push((address, rank, numeric));
+    }
+    kept.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    kept.into_iter().map(|(address, ..)| address).collect()
+}
+
+/// True for interface names that are container/VM virtual bridges rather
+/// than a physical LAN/Wi-Fi/Tailscale adapter.
+fn virtual_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "loopback",
+        "podman",
+        "cni",
+        "tun",
+        "tap",
+        "utun",
+        "zt",
+        "zerotier",
+        "wireguard",
+        "wg",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// This machine's display-worthy IPv4 addresses: every non-loopback,
+/// non-link-local address on a real interface (skipping obvious virtual
+/// bridges), deduped and ordered LAN first, Tailscale/CGNAT next.
+pub fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<Ipv4Addr> = Vec::new();
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        let ip = match interface.addr {
+            if_addrs::IfAddr::V4(v4) => v4.ip,
+            _ => continue,
+        };
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            continue;
+        }
+        if virtual_interface_name(&interface.name) {
+            continue;
+        }
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
+        }
+    }
+    addresses.sort_by_key(|ip| (ipv4_address_rank(*ip), u32::from(*ip)));
+    addresses
+}
+
 pub const DISCOVERY_PORT: u16 = 42111;
 const REQUEST: &[u8] = b"THEKVM-DISCOVER/1";
 const RESPONSE_PREFIX: &[u8] = b"THEKVM-ADVERTISE/1\0";
@@ -150,7 +264,9 @@ fn unicast_subnet_targets() -> Vec<Ipv4Addr> {
 /// directed broadcast (e.g. 192.168.1.255), plus a non-blocking unicast `/24`
 /// sweep on the second round so routers that drop broadcast UDP still deliver
 /// discovery across local IP changes. Replies are unicast and deduped by
-/// fingerprint.
+/// `(fingerprint, source IP)`: the same computer reachable on LAN and
+/// Tailscale yields one entry per address so the UI can show both joined
+/// with `" | "` while still treating them as one device.
 pub async fn scan(timeout: Duration) -> std::io::Result<Vec<(SocketAddr, Advertisement)>> {
     const ROUNDS: u32 = 3;
     let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -160,7 +276,8 @@ pub async fn scan(timeout: Duration) -> std::io::Result<Vec<(SocketAddr, Adverti
     let deadline = Instant::now() + timeout;
     let round_window = (timeout / ROUNDS).max(Duration::from_millis(150));
     let mut results = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<(String, std::net::IpAddr)> =
+        std::collections::BTreeSet::new();
     let mut buffer = [0u8; 2048];
     for round in 0..ROUNDS {
         for target in &targets {
@@ -186,7 +303,7 @@ pub async fn scan(timeout: Duration) -> std::io::Result<Vec<(SocketAddr, Adverti
             let Ok(advertisement) = decode_advertisement(&buffer[..length]) else {
                 continue;
             };
-            if seen.insert(advertisement.fingerprint_hex.clone()) {
+            if seen.insert((advertisement.fingerprint_hex.clone(), source.ip())) {
                 results.push((
                     SocketAddr::from((source.ip(), advertisement.listen_port)),
                     advertisement,
@@ -279,6 +396,70 @@ mod tests {
             assert!(seen.insert(*target), "duplicate broadcast target {target}");
             assert!(!target.is_loopback());
             assert!(!target.is_unspecified());
+        }
+    }
+
+    #[test]
+    fn address_ordering_prefers_lan_then_tailscale_and_dedupes() {
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(192, 168, 1, 8)), 0);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(10, 0, 0, 5)), 0);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(172, 16, 4, 2)), 0);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(100, 80, 29, 41)), 1);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(100, 127, 255, 1)), 1);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(169, 254, 1, 2)), 2);
+        assert_eq!(ipv4_address_rank(Ipv4Addr::new(8, 8, 8, 8)), 3);
+
+        let ordered = ordered_unique_addresses(vec![
+            "100.80.29.41:42110".into(),
+            "192.168.1.8:42110".into(),
+            "192.168.1.8:42110".into(), // duplicate LAN reply
+            "192.168.1.8:43110".into(), // same host, second port ignored
+            "peer.local:42110".into(),
+            "10.0.0.5:42110".into(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "10.0.0.5:42110",
+                "192.168.1.8:42110",
+                "100.80.29.41:42110",
+                "peer.local:42110",
+            ]
+        );
+        assert_eq!(
+            ordered_unique_addresses(["".to_string(), "  ".to_string()]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn virtual_interface_names_are_filtered_from_local_addresses() {
+        for name in [
+            "docker0",
+            "veth1a2b",
+            "br-1234",
+            "virbr0",
+            "VMware Network Adapter VMnet1",
+            "vEthernet (WSL)",
+            "Loopback Pseudo-Interface 1",
+            "zt3hheh6vf",
+            "wg0",
+            "tun0",
+            "utun4",
+        ] {
+            assert!(virtual_interface_name(name), "{name} should be virtual");
+        }
+        for name in [
+            "eth0",
+            "wlan0",
+            "enp3s0",
+            "wlp58s0",
+            "Wi-Fi",
+            "Ethernet",
+            "Tailscale",
+            "tailscale0",
+        ] {
+            assert!(!virtual_interface_name(name), "{name} should be real");
         }
     }
 

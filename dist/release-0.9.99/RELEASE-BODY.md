@@ -1,8 +1,16 @@
 # TheKVM v0.9.99 — Final
 
-One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four assets: one Windows zip, one Linux tarball, one `.deb`, and the Android controller `.apk`.
+One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five assets: Windows zip and setup installer, Linux tarball and `.deb`, and the Android controller `.apk`.
 
-## December 17, 2026 update (current assets below)
+## December 18, 2026 update (current assets below)
+
+- **Smooth Deskflow/MWB motion restored — periodic 1.5 s freezes fixed.** Live Mint logs showed thousands of `receiver input loop stalled; injected input was delayed` warnings (`stalled_ms` 1320–1870 ms) repeating every ~3.5 s during remote input. Root cause: the Linux pre-login/session supervisor woke every 2 s and ran blocking lock/session probes inline on a Tokio worker — `loginctl list-sessions` followed by `loginctl show-session` for *every* session (152 leaked `closing` sessions on the Mint host = ~1.5 s of subprocesses), plus locker commands and X11 screensaver queries. The probe now parses the STATE column from ONE `list-sessions` call, inspects only `active` sessions, spawns each locker query once, caches the combined result for 500 ms, is skipped while the app is present or pre-login is unconfigured, and runs on a blocking worker at every gate. Verified live: probe 0.04 s + 0.05 s; **zero** stall warnings since deploy; an active session applied 140 motion frames over 9 s with no stall line.
+- **Windows capture-helper per-event CursorPos relay is now opt-in.** Only the Session-0 service controller needs visible-cursor truth; the normal UI-child capture backend (which parsed and discarded the frames) no longer triggers `GetCursorPos` + JSON + an extra IPC frame + pipe lock on every motion event. The helper emits CursorPos only when enabled with the new `EnableCursorPos` control frame, only while not driving, and at most ~30 Hz.
+- **One device, multiple addresses joined with `" | "`.** Discovery now dedupes replies by `(fingerprint, source IP)` instead of fingerprint alone, so a computer reachable on LAN and Tailscale yields both addresses. The UI groups replies by fingerprint into one device row and merges the book/session/dialed/live addresses (LAN private first, then Tailscale/CGNAT, deduped by host) joined with `" | "` — applied to This computer, the Connect roster, Connected Computers, Settings allowed connections, details cards, Android controller rows and LAN discovery labels. "This computer" lists its LAN and Tailscale addresses (e.g. Mint `192.168.1.12:42110 | 100.90.53.28:42110`); the invite/QR keeps the default-route LAN address as primary. Virtual interfaces (docker/veth/bridge/VMnet/vEthernet/WSL/tun/tap/ZeroTier/WireGuard) are filtered from local addresses. LVGL mock carries the same dual-address labels.
+- **Includes rounds 14–16 since the previously published assets:** cross-device file sharing (clipboard default 16 MiB, ceiling 128 MiB, chunk/wire caps follow it, Windows-safe staging names), login-handoff link drop fix (adoption requires a different owning PID), divert-echo revert, per-display UI single-instance lock, Linux edge/lock-screen input fixes (X11 grab refusal falls back to evdev EVIOCGRAB, receiver truth veto skipped on Linux absolute placement, out-of-order incremental UDP motion accepted), stale-layout topology adoption, lock/login-screen control defaulting ON (config v2 migration), configured listen-port address healing, and LVGL parity updates.
+- **Tests:** core 93, daemon 134, platform 63 (+3 ignored live), protocol 62, UI 19; LVGL ctest 6/6.
+
+## December 17, 2026 update
 
 - **Canonical window and tray icons on both Windows and Linux/X11**. Two separate problems were found and fixed with live evidence:
   - The Linux tray icon was still the old keyboard-and-mouse mark because the Mint build tree carried a pre-restore `packaging/windows/assets/tray-256.png` (only `packaging/linux/thekvm.png` had been refreshed); the embedded file is now the canonical purple-arrow artwork and the Mint tree is synced from the repository before builds. In addition, `tray-icon`'s Linux backend publishes its icon as a fixed-path temp PNG (`$XDG_RUNTIME_DIR/tao/tray-icon-1.png`) on every launch, so panels that cache icons by name (Xfce status-notifier) kept showing first-seen artwork; each UI process now gets its own `$XDG_RUNTIME_DIR/thekvm-tray-<pid>/` directory so the icon name is unique per launch. Verified live: the tray PNG is 256×256 with 4369 purple / 672 teal / 59863 background pixels.
@@ -54,10 +62,10 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Four as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `fd2c8d010cee3f9354b39da8f5e0a0ce8287da65783edc7ceb2803bc48612e11` |
-| thekvm-0.9.99-setup.exe | `e36940684ae2c25a505680419819576bb4e0acb1b3ef35198003929cf6aecd66` |
-| TheKVM-Linux-x86_64.tar.gz | `56bb3f8593c2341c5f26681c4f810d632963386fdbb24abd549969897cb744e2` |
-| thekvm_0.9.99_amd64.deb | `b13b802a5187bd328b57886628177c950818733107d8dba513702ed231f8e42d` |
+| TheKVM-Windows-x86_64.zip | `726d657ec4b194d2c73d0bd03be167eba567972f32d74b9824ce1ee964ea1b39` |
+| thekvm-0.9.99-setup.exe | `c61ee897705f40e9c84c15d7cadab81794ba5c9c93dc185d84526ccb8ad0f491` |
+| TheKVM-Linux-x86_64.tar.gz | `448b0983e2a3166becdd15de72a582086fef094c991c6b521ecc5c890b815850` |
+| thekvm_0.9.99_amd64.deb | `5b1342d0c2e44c8a922ae8e2b8191f029e5e94f7f1b7ee8d47a9d31d80694876` |
 | TheKVM-Android-Material3.apk | `54cc6e3ca8ea7ba0c2d7b08248d0dcbb38c3395675fca33329a751eddc0c6fe5` |
 
 ## Notes
