@@ -4,6 +4,43 @@ All notable changes are recorded here. Versioning follows the workspace
 version in `Cargo.toml`; `0.9.99` is the current release line and its
 assets are refreshed in place under the existing GitHub tag.
 
+## Unreleased — cross-device file sharing + login-handoff link drop
+
+### Clipboard / file sharing
+- The 2 MiB clipboard default (and the Slint Settings field's `"2"`
+  initial value) silently refused *every* file copy-paste and
+  drag-and-drop over two megabytes — the main reason "file sharing does
+  not work". Default is now 16 MiB, the hard ceiling 128 MiB, and schema
+  revision 3 migrates any stored 2 (the old default, never a deliberate
+  choice) to the new default. The UI relay's pre-Status placeholder also
+  stops at 16 MiB instead of 2 MiB.
+- A configured cap above ~18 MiB still failed with "clipboard offer is
+  malformed": the daemon's control-chunk assembler rejected offers with
+  more than 512 × 48 KiB chunks (≈24 MiB of base64). The limit now
+  covers the 128 MiB wire ceiling.
+- Wire validator ceiling follows the config ceiling (128 MiB), so a
+  transfer the sender is allowed to make is never rejected on arrival.
+
+### Login handoff no longer drops the live link
+- The pre-login auto-connect child's supervisor decided "the desktop app
+  adopted the link" whenever the lease *id* changed on the same epoch.
+  The child's own reconnect (lease ping failure, slow evdev present) also
+  changes that id, so logging in while the pre-login child was alive
+  killed the only live link and hung it up on both sides — cross-device
+  input then simply did nothing. Adoption now requires a lease
+  registered by a *different* PID (Unix `SO_PEERCRED`), so only the
+  desktop app's real dial-back hands the link over.
+
+### Input
+- Reverted the round-14 "count own-injector arrivals even while
+  ungrabbed" change in the X11 and evdev capture backends. The
+  homecoming warp and injector-start frames were counted as
+  `INBOUND_DIVERTED`, so the divert-burst auto-yield fired within a
+  second of a crossing and bounced control back home (crossing appeared
+  not to work). The signal is again only counted while a local drive
+  grab is held. The lock-screen evdev fallback and Linux native probe
+  are unaffected (they have their own paths).
+
 ## Unreleased — reliability / scalability / packaging round
 
 Theme: nine deep-research subagents traced every connection type

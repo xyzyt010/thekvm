@@ -9146,8 +9146,13 @@ static CLIPBOARD_SYNC_ENABLED: std::sync::atomic::AtomicBool =
 
 /// File-copy cap (bytes) for the relay's pre-load check, refreshed from
 /// the take thread's Status echoes. Defaults to the config default.
-static CLIPBOARD_MAX_BYTES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(2 * 1024 * 1024);
+/// File-copy cap (bytes) for the relay's pre-load check, refreshed from
+/// the take thread's Status echoes. Defaults to the config default so a
+/// copy made before the first Status answer is not silently refused by
+/// the old 2 MiB placeholder.
+static CLIPBOARD_MAX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
+    kvm_core::config::DEFAULT_CLIPBOARD_MAX_MB as u64 * 1024 * 1024,
+);
 
 fn clipboard_max_bytes_for_relay() -> u64 {
     CLIPBOARD_MAX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
@@ -9200,7 +9205,10 @@ fn spawn_clipboard_relay() {
                     status.clipboard_enabled,
                     (status.clipboard_max_mb as u64) * 1024 * 1024,
                 ),
-                _ => (false, 2 * 1024 * 1024),
+                _ => (
+                    false,
+                    kvm_core::config::DEFAULT_CLIPBOARD_MAX_MB as u64 * 1024 * 1024,
+                ),
             };
             CLIPBOARD_SYNC_ENABLED.store(enabled_at_start, std::sync::atomic::Ordering::Relaxed);
             // The modern ClipboardUpdate carries no cap, so a configured

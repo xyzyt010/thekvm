@@ -6,13 +6,19 @@ use std::path::PathBuf;
 pub const MAX_DEVICE_NAME_BYTES: usize = 128;
 
 /// Default clipboard update limit (MiB) when the config predates the
-/// field. Matches the in-app default shown in Settings. 8 MiB covers
-/// ordinary photos/PDFs; the old 2 MiB default silently refused most
-/// real file copies. The wire hard ceiling remains 16 MiB.
-pub const DEFAULT_CLIPBOARD_MAX_MB: u32 = 8;
+/// field. Matches the in-app default shown in Settings.
+/// 16 MiB covers ordinary photos, PDFs and documents; the old 2 MiB
+/// default silently refused most real file copies (every copy-paste /
+/// drag-and-drop of a normal file failed), and even 8 MiB refused a
+/// single modern phone photo. Larger limits stay configurable up to the
+/// wire ceiling, but a copy rides the same link as input, so a very
+/// large transfer can briefly pause clicks/typing.
+pub const DEFAULT_CLIPBOARD_MAX_MB: u32 = 16;
 /// Absolute clipboard update limit (MiB): the wire protocol hard-caps
 /// here regardless of configuration (see MAX_CLIPBOARD_TEXT_BYTES).
-pub const MAX_CLIPBOARD_MAX_MB: u32 = 16;
+/// Bounded by the in-memory transfer shape (a sender loads the files
+/// and base64-encodes them), so deliberately not unbounded.
+pub const MAX_CLIPBOARD_MAX_MB: u32 = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -202,11 +208,16 @@ fn default_auto_connect_enabled() -> bool {
 
 /// Current persisted config schema revision (see
 /// [`Config::config_version`]).
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 /// The idle auto-home default before schema revision 1, migrated to 0
 /// (disabled): a stored 10 could only ever be that old default because no
 /// UI or CLI ever set the field.
 const LEGACY_IDLE_HOME_SECS: u32 = 10;
+/// The clipboard limit default before schema revision 3. Every stored 2
+/// came from that default (the Slint Settings field also shipped with "2"),
+/// so file copy-paste and drag-and-drop silently refused every file over
+/// two megabytes. Revision 3 lifts those to the current default.
+const LEGACY_CLIPBOARD_MAX_MB: u32 = 2;
 
 /// Idle auto-home is OFF by default: a drive is only returned home by a
 /// deliberate gesture, never by a timer. Reading or watching on the peer
@@ -273,6 +284,14 @@ impl Config {
             // off) or a v2 file's explicit false is preserved.
             if config.config_version < 2 && config.allow_lock_screen_control {
                 config.allow_prelogin_auto_connect = true;
+            }
+            // Schema revision 3: the old 2 MiB clipboard limit default is
+            // lifted. Nothing ever deliberately set 2 in the UI (the
+            // Settings field shipped with "2" as its initial value), and
+            // any stored 2 refused every file copy/paste and drag-and-drop
+            // over two megabytes with no visible reason.
+            if config.config_version < 3 && config.clipboard_max_mb == LEGACY_CLIPBOARD_MAX_MB {
+                config.clipboard_max_mb = DEFAULT_CLIPBOARD_MAX_MB;
             }
             config.config_version = CONFIG_VERSION;
         }
@@ -653,6 +672,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_two_megabyte_clipboard_limit_migrates_to_default() {
+        // Every stored 2 came from the old shipped default (the Settings
+        // field's initial value was "2"), and it silently refused every
+        // file copy/paste or drag-and-drop over two megabytes.
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-clipboard-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","clipboard_max_mb":2,"config_version":2}"#,
+        )
+        .unwrap();
+        let migrated = Config::load(&path).unwrap();
+        assert_eq!(migrated.clipboard_max_mb, DEFAULT_CLIPBOARD_MAX_MB);
+        assert_eq!(migrated.config_version, CONFIG_VERSION);
+        // A current-schema explicit 12 is the user's choice: preserved.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"device_name":"station","listen_port":42110,"mode":"Bidirectional","clipboard_max_mb":12,"config_version":{CONFIG_VERSION}}}"#
+            ),
+        )
+        .unwrap();
+        let explicit = Config::load(&path).unwrap();
+        assert_eq!(explicit.clipboard_max_mb, 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pre_style_single_configs_upgrade_to_double_mirror() {
         // Files written before the entry-style field existed carry the old
         // implicit Single default — upgrade them so both edges cross from
@@ -724,7 +779,10 @@ mod tests {
 
     #[test]
     fn clipboard_limit_defaults_and_rejects_out_of_range() {
-        assert_eq!(Config::default().clipboard_max_mb, 8);
+        assert_eq!(
+            Config::default().clipboard_max_mb,
+            DEFAULT_CLIPBOARD_MAX_MB
+        );
         let zero = Config {
             clipboard_max_mb: 0,
             ..Config::default()

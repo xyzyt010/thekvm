@@ -1213,6 +1213,10 @@ struct OutboundLease {
     address: String,
     link_id: Option<u64>,
     last_ping: Instant,
+    /// PID of the control-socket client that owns this link (Unix
+    /// SO_PEERCRED). Used only to distinguish the desktop app's
+    /// dial-back child from the pre-login child's own reconnects.
+    owner_pid: Option<i32>,
 }
 
 /// Facts the teardown needs, resolved from a lease record.
@@ -1239,7 +1243,12 @@ fn outbound_lease_slot() -> &'static std::sync::Mutex<HashMap<OutboundLeaseKey, 
 /// Register the verified facts of one outbound link. A fresh child for
 /// the same peer+epoch replaces any stale record (the old connection is
 /// already gone; its EOF teardown then finds its id superseded).
-pub(crate) fn lease_begin(fingerprint_hex: &str, address: &str, link_id: Option<u64>) -> u64 {
+pub(crate) fn lease_begin(
+    fingerprint_hex: &str,
+    address: &str,
+    link_id: Option<u64>,
+    owner_pid: Option<i32>,
+) -> u64 {
     let id = LEASE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut leases) = outbound_lease_slot().lock() {
         leases.insert(
@@ -1250,24 +1259,35 @@ pub(crate) fn lease_begin(fingerprint_hex: &str, address: &str, link_id: Option<
                 address: address.to_owned(),
                 link_id,
                 last_ping: Instant::now(),
+                owner_pid,
             },
         );
     }
     id
 }
 
-/// Live lease ids for one link epoch. A desktop dial-back on the same
-/// epoch replaces the pre-login child's record (new id), which the login
-/// handoff uses as its "the app owns this link now" signal. The epoch is
-/// unique, so this works even after the child heals a placeholder address.
+/// Live lease ids for one link epoch, excluding leases owned by
+/// `exclude_pid`. The login handoff uses this: the pre-login child's own
+/// reconnects replace its lease (new id) under the SAME epoch, which the
+/// old id-only comparison mis-read as "the desktop app adopted the link"
+/// and killed the only live link. Filtering by owner PID (SO_PEERCRED)
+/// makes a lease count as "the app owns it" only when a *different*
+/// process registered it.
 #[cfg(target_os = "linux")]
-fn outbound_lease_ids(link_id: u64) -> Vec<u64> {
+fn outbound_lease_ids_owned_by_other(link_id: u64, exclude_pid: Option<i32>) -> Vec<u64> {
     let Ok(leases) = outbound_lease_slot().lock() else {
         return Vec::new();
     };
     let mut ids: Vec<u64> = leases
         .values()
         .filter(|lease| lease.link_id == Some(link_id))
+        .filter(|lease| match (lease.owner_pid, exclude_pid) {
+            (Some(owner), Some(excluded)) => owner != excluded,
+            (Some(_), None) => true,
+            // Unknown owner (older client or a platform without
+            // peer-cred): never claim adoption on it.
+            (None, _) => false,
+        })
         .map(|lease| lease.id)
         .collect();
     ids.sort_unstable();
@@ -13191,6 +13211,13 @@ struct LocalClipboardOffer {
     height: u32,
 }
 
+/// Upper bound on 48 KiB control chunks in one clipboard offer/stash.
+/// 512 (the old limit) capped a transfer at ~24 MiB of payload, so a
+/// configured 16 MiB file cap could still fail with "clipboard offer
+/// is malformed" once base64 (4/3) and JSON overhead were counted.
+/// 8192 chunks covers the 128 MiB wire ceiling with room to spare.
+const MAX_OFFER_CHUNKS: u32 = 8192;
+
 #[derive(Debug)]
 struct OfferAssembly {
     generation: u64,
@@ -13228,7 +13255,7 @@ impl OfferAssembly {
         width: u32,
         height: u32,
     ) -> Result<Option<LocalClipboardOffer>, &'static str> {
-        if generation == 0 || total_chunks == 0 || total_chunks > 512 || index >= total_chunks {
+        if generation == 0 || total_chunks == 0 || total_chunks > MAX_OFFER_CHUNKS || index >= total_chunks {
             return Err("clipboard offer is malformed");
         }
         if data.len() > CLIPBOARD_CHUNK_BYTES {
@@ -14777,24 +14804,29 @@ pub async fn run() -> Result<()> {
                                         "pre-login child kept briefly: handing the live link to the desktop app"
                                     );
                                 }
-                                let current =
-                                    prelogin_epoch.map(outbound_lease_ids).unwrap_or_default();
-                                if handoff_leases.is_none() && !current.is_empty() {
-                                    // First sighting of the child's own
-                                    // lease: remember it and wait for the
-                                    // app's replacement.
-                                    handoff_leases = Some(current);
+                                let child_pid = Some(c.id() as i32);
+                                // Only a lease registered by a
+                                // DIFFERENT process counts as the app
+                                // owning the link: the pre-login child's
+                                // own reconnect replaces its lease id
+                                // under the same epoch, which the old
+                                // id-only comparison mis-read and killed
+                                // the only live link.
+                                let current = prelogin_epoch
+                                    .map(|epoch| {
+                                        outbound_lease_ids_owned_by_other(epoch, child_pid)
+                                    })
+                                    .unwrap_or_default();
+                                if current.is_empty() {
                                     now < deadline
-                                } else if handoff_leases
-                                    .as_ref()
-                                    .is_some_and(|held| held != &current)
-                                {
-                                    tracing::info!(
-                                        "desktop app adopted the pre-login link; stopping the child"
-                                    );
-                                    false
                                 } else {
-                                    now < deadline
+                                    if handoff_leases.is_none() {
+                                        tracing::info!(
+                                            "desktop app adopted the pre-login link; stopping the child"
+                                        );
+                                        handoff_leases = Some(current);
+                                    }
+                                    false
                                 }
                             }
                             // The user just logged in and the desktop app
@@ -21721,12 +21753,12 @@ mod tests {
     fn link_lease_lifecycle_is_epoch_scoped() {
         let fingerprint = "ab".repeat(32);
         let epoch = 0x5EED_0001_u64;
-        let first = lease_begin(&fingerprint, "192.168.1.7:42110", Some(epoch));
+        let first = lease_begin(&fingerprint, "192.168.1.7:42110", Some(epoch), None);
         assert!(lease_touch(&fingerprint, Some(epoch), first));
         assert!(!lease_touch(&fingerprint, Some(epoch), first + 7));
         // A fresh child for the same peer+epoch supersedes the old record:
         // the old connection's EOF must not tear down the new link.
-        let second = lease_begin(&fingerprint, "192.168.1.7:42110", Some(epoch));
+        let second = lease_begin(&fingerprint, "192.168.1.7:42110", Some(epoch), None);
         assert!(!lease_touch(&fingerprint, Some(epoch), first));
         assert!(lease_end(&fingerprint, Some(epoch), first).is_none());
         // Disconnect resolves the verified facts and removes the record,
@@ -21745,7 +21777,7 @@ mod tests {
         let dialed = "5a".repeat(32);
         let other = "5b".repeat(32);
         let epoch = 0x5EED_0002_u64;
-        let id = lease_begin(&dialed, "192.168.1.9:42110", Some(epoch));
+        let id = lease_begin(&dialed, "192.168.1.9:42110", Some(epoch), None);
         assert_eq!(
             outbound_epoch_owner(epoch).as_deref(),
             Some(dialed.as_str())

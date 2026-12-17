@@ -944,11 +944,10 @@ impl CaptureBackend for EvdevCapture {
                     match read_event(&self.devices[index].file) {
                         Ok(Some(event)) => {
                             if self.devices[index].is_own_injector {
-                                // Count own-injector frames regardless of local
-                                // grab state: while the peer drives an
-                                // ungrabbed local machine this echo growth is
-                                // the native-presence reclaim signal.
-                                if event.type_ == EV_SYN && event.code == SYN_REPORT {
+                                if self.exclusive
+                                    && event.type_ == EV_SYN
+                                    && event.code == SYN_REPORT
+                                {
                                     EVDEV_INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
                                 }
                                 continue;

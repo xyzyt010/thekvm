@@ -58,7 +58,7 @@ a 2-D grid with optional edge wrap-around.
 
 Clipboard sync covers text, images and **files** (copy in Explorer /
 Files, paste on the other machine — up to the Settings limit, default
-8 MiB; over-limit copies are refused with a notice). OS-level
+16 MiB; over-limit copies are refused with a notice). OS-level
 dragging a file from one desktop window onto the other is not
 supported — use copy/paste.
 

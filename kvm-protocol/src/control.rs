@@ -913,7 +913,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.edge_mode, EdgeMode::Double);
-        assert_eq!(status.clipboard_max_mb, 8);
+        assert_eq!(
+            status.clipboard_max_mb,
+            kvm_core::config::DEFAULT_CLIPBOARD_MAX_MB
+        );
         assert!(status.auto_discover);
         assert_eq!(status.double_edge_style, DoubleEdgeStyle::Mirror);
     }

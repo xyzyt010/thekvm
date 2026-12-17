@@ -1118,14 +1118,17 @@ impl X11Capture {
         // Query-on-miss (see is_own_source): fresh own devices count
         // from their first event, so the auto-yield works inside the
         // refresh window too.
-        // Count own-injector arrivals whenever they happen (not only
-        // while grabbed): while the peer drives THIS local machine our
-        // capture is ungrabbed, and this echo growth is the signal the
-        // topology child's native-reclaim uses to return control to a
-        // local human who starts moving/typing (notably at a lock screen).
-        if let Some(source) = raw_source_id(&event) {
-            if self.is_own_source(source) {
-                INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
+        // Count own-injector arrivals ONLY while a local drive grab is
+        // held (the original semantics). Counting them unconditionally
+        // made the homecoming warp and our own injector startup frames
+        // look like "the peer is driving us": the divert-burst yield
+        // fired within a second of a crossing and bounced control back
+        // home, which read as "crossing does not work at all".
+        if self.grab_kind != GrabKind::None {
+            if let Some(source) = raw_source_id(&event) {
+                if self.is_own_source(source) {
+                    INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         match event {

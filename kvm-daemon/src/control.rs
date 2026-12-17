@@ -594,6 +594,10 @@ async fn handle_connection<S>(
     revoked_peers: tokio::sync::broadcast::Sender<String>,
     pairing_approvals: PairingApprovals,
     instance_lease: Arc<std::sync::atomic::AtomicBool>,
+    // PID of the control-socket client (Unix SO_PEERCRED), when known.
+    // The login handoff uses it to tell the app's dial-back child from
+    // the pre-login child's own reconnects.
+    peer_pid: Option<i32>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -717,7 +721,7 @@ where
                 return Ok(());
             }
             let fingerprint_hex = fingerprint_hex.to_ascii_lowercase();
-            let id = crate::service::lease_begin(&fingerprint_hex, &address, link_id);
+            let id = crate::service::lease_begin(&fingerprint_hex, &address, link_id, peer_pid);
             write_response(
                 &mut stream,
                 &ControlResponse::Applied {
@@ -1789,6 +1793,7 @@ mod tests {
             revoked_tx,
             PairingApprovals::default(),
             instance_lease.clone(),
+            None,
         ));
 
         write_request(
@@ -2011,6 +2016,7 @@ async fn run_unix_server(
             _ = crate::service::shutdown_notifier().notified() => break,
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
                 let config = config.clone();
                 let peers = peers.clone();
                 let active_sessions = active_sessions.clone();
@@ -2032,6 +2038,7 @@ async fn run_unix_server(
                         revoked_peers,
                         pairing_approvals,
                         instance_lease.clone(),
+                        peer_pid,
                     )),
                     instance_lease,
                 ));
@@ -2238,6 +2245,7 @@ async fn windows_accept_worker(
                             revoked_peers,
                             pairing_approvals,
                             instance_lease.clone(),
+                            None,
                         )),
                         instance_lease,
                     )

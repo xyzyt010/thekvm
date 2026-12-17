@@ -316,7 +316,7 @@ the serving machine is configured for:
 ### Clipboard
 
 - Text copy on either machine is replicated on the other, bounded by
-  `clipboard_max_mb` (default 2 MB).
+  `clipboard_max_mb` (default 16 MB).
 - Image copy is same; the exact raster format preserved is OS-dependent.
 - A full image paste syncs across using the system's native clipboard,
   not through TheKVM's control channel.
@@ -393,7 +393,7 @@ bounded length; unknown keys are refused, not silently dropped.
 | `idle_home_secs` | u32 | 0 | Seconds of no outbound traffic before control auto-homes; `0` (default) disables the timer — a drive returns home only on a deliberate gesture, never after reading on the peer |
 | `allow_lock_screen_control` | bool | `true` | Permits peer to control from lock screen (logged-in sessions only) |
 | `clipboard_enabled` | bool | `true` | Sync clipboard both ways |
-| `clipboard_max_mb` | u32 | 2 | Hard cap (1–16) |
+| `clipboard_max_mb` | u32 | 16 | Hard cap (1–128) |
 | `reverse_scroll` | bool | `false` | Reverse scroll both directions for user's comfort |
 | `auto_discover` | bool | `true` | Ask the network "are you there?" every few seconds |
 | `edge_mode` | enum | `Double` | `Single`=1 facing edge, `Double`=both horizontal edges |

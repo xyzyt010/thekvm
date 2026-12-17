@@ -16,8 +16,10 @@ const MAX_REJECT_REASON_BYTES: usize = 1024;
 /// (see Config::clipboard_max_bytes) and always <= this.
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 48 * 1024;
 /// Largest single clipboard update any peer may announce, in bytes. Must
-/// stay in sync with Config::MAX_CLIPBOARD_MAX_MB.
-pub const MAX_CLIPBOARD_UPDATE_BYTES: u64 = 16 * 1024 * 1024;
+/// stay in sync with Config::MAX_CLIPBOARD_MAX_MB (currently 128 MiB):
+/// a lower wire ceiling silently rejected configured file transfers
+/// between the cap the sender allowed and the validator accepted.
+pub const MAX_CLIPBOARD_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
 /// Keep motion datagrams below the usual QUIC path-MTU budget. Key/button
 /// transitions remain on the reliable stream; motion and wheel updates may be
 /// dropped when the network is congested.
