@@ -246,7 +246,7 @@ begin
     end;
   end;
   SoftRun('sc.exe', 'description {#ServiceName} "TheKVM privileged receiver service"');
-  SoftRun('sc.exe', 'failure {#ServiceName} reset= 86400 actions= restart/5000/restart/5000/restart/10000');
+  SoftRun('sc.exe', 'failure {#ServiceName} reset= 86400 actions= restart/1000/restart/1000/restart/5000');
   if (not RunHidden('sc.exe', 'start {#ServiceName}', ResultCode)) or (ResultCode <> 0) then
   begin
     MsgBox('The service was registered but could not be started (exit code ' +

@@ -1,7 +1,12 @@
 [Unit]
 Description=TheKVM cross-OS KVM receiver daemon
-After=network-online.target systemd-udev-settle.service
-Wants=network-online.target
+# Start immediately at boot/login: no wait for network-online or the
+# deprecated systemd-udev-settle (which can stall for up to 2 minutes).
+# uinput is loaded by /etc/modules-load.d/thekvm.conf and the daemon binds
+# wildcard sockets, so the network stack only needs to come up by the time
+# a peer dials in.
+After=local-fs.target systemd-modules-load.service systemd-udevd.service
+Wants=network.target
 ConditionPathExists=/dev/uinput
 
 [Service]
@@ -15,11 +20,12 @@ RestartSec=1
 # Input latency is the product: this daemon is tiny and mostly asleep,
 # so give it the strongest scheduling position short of a real-time
 # class for the whole process — maximum CPU/IO weight, near-minimum
-# OOM score — keeping it ahead of background work and protecting it
-# from the OOM reaper under memory pressure. CAP_SYS_NICE (ambient,
-# unaffected by NoNewPrivileges) lets the capture thread itself take
-# SCHED_FIFO priority 1; everything else stays ordinary CFS at nice -15.
-Nice=-15
+# OOM score, and the maximum user-space nice (-20) — keeping it ahead
+# of background work and protecting it from the OOM reaper under memory
+# pressure. CAP_SYS_NICE (ambient, unaffected by NoNewPrivileges) lets
+# the capture thread itself take SCHED_FIFO priority 1; everything else
+# stays ordinary CFS at nice -20 (the in-process fallback matches).
+Nice=-20
 OOMScoreAdjust=-900
 CPUWeight=10000
 IOWeight=10000

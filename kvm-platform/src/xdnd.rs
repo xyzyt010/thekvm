@@ -180,6 +180,7 @@ pub fn drag_selection_uris() -> Option<Vec<PathBuf>> {
     };
     let xdnd_selection = intern(b"XdndSelection")?;
     let uri_list = intern(b"text/uri-list")?;
+    let gnome_copied = intern(b"x-special/gnome-copied-files")?;
     let prop = intern(b"THEKVM_XDND_DRIVER")?;
     let clock_prop = intern(b"THEKVM_XDND_CLOCK")?;
     let string_atom = intern(b"STRING")?;
@@ -236,46 +237,73 @@ pub fn drag_selection_uris() -> Option<Vec<PathBuf>> {
     }
 
     let result = (|| -> Option<Vec<PathBuf>> {
-        connection
-            .convert_selection(window, xdnd_selection, uri_list, prop, server_timestamp(offset))
-            .ok()?
-            .check()
-            .ok()?;
-        connection.flush().ok()?;
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut notified = false;
-        while Instant::now() < deadline {
-            match connection.poll_for_event() {
-                Ok(Some(x11rb::protocol::Event::SelectionNotify(event))) => {
-                    if event.property == 0 {
-                        return None;
+        // text/uri-list first; fall back to the GNOME copied-files target
+        // for sources (Thunar/Nautilus family) that expose only that one.
+        for target in selection_target_atoms(uri_list, gnome_copied) {
+            let Ok(cookie) = connection.convert_selection(
+                window,
+                xdnd_selection,
+                target,
+                prop,
+                server_timestamp(offset),
+            ) else {
+                continue;
+            };
+            if cookie.check().is_err() {
+                continue;
+            }
+            if connection.flush().is_err() {
+                return None;
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut notified = false;
+            while Instant::now() < deadline {
+                match connection.poll_for_event() {
+                    Ok(Some(x11rb::protocol::Event::SelectionNotify(event)))
+                        if event.requestor == window
+                            && event.selection == xdnd_selection
+                            && event.target == target =>
+                    {
+                        // property == 0 means the owner refused this target;
+                        // try the fallback target immediately.
+                        notified = event.property != 0;
+                        break;
                     }
-                    notified = true;
-                    break;
+                    Ok(Some(_)) => {}
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return None,
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => return None,
+            }
+            if !notified {
+                continue;
+            }
+            let Some(reply) = connection
+                .get_property(true, window, prop, 0u32, 0, 65536)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            else {
+                continue;
+            };
+            if reply.format != 8 || reply.value.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&reply.value).into_owned();
+            let paths = crate::clipboard::uri_list_paths(&text);
+            if !paths.is_empty() {
+                return Some(paths);
             }
         }
-        if !notified {
-            return None;
-        }
-        let reply = connection
-            .get_property(true, window, prop, 0u32, 0, 65536)
-            .ok()?
-            .reply()
-            .ok()?;
-        let text = String::from_utf8_lossy(&reply.value).into_owned();
-        let paths = crate::clipboard::uri_list_paths(&text);
-        if paths.is_empty() {
-            None
-        } else {
-            Some(paths)
-        }
+        None
     })();
     let _ = connection.destroy_window(window);
     result
+}
+
+/// Conversion targets to try, in order, when reading a live drag source's
+/// `XdndSelection` (text/uri-list, then the GNOME copied-files fallback).
+/// Pure for tests.
+fn selection_target_atoms(uri_list: u32, gnome_copied: u32) -> [u32; 2] {
+    [uri_list, gnome_copied]
 }
 
 /// Start an XDND impersonation for `paths` on `display` (None →
@@ -888,6 +916,26 @@ mod tests {
         assert_eq!(pos, [0x1234, 0, (640 << 16) | 480, 777, 0xABCD]);
         let drop = drop_words(0x1234, 888);
         assert_eq!(drop, [0x1234, 0, 888, 0, 0]);
+    }
+
+    #[test]
+    fn drag_selection_targets_prefer_uri_list_then_gnome_fallback() {
+        assert_eq!(selection_target_atoms(11, 22), [11, 22]);
+    }
+
+    #[test]
+    fn gnome_copied_files_payload_parses_as_uri_list_paths() {
+        // GNOME's x-special/gnome-copied-files starts with a copy/cut verb
+        // line followed by the same file:// URI list.
+        let payload = "copy\nfile:///tmp/stage/a.txt\r\nfile:///tmp/stage/with%20space.txt\r\n";
+        let paths = crate::clipboard::uri_list_paths(payload);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/tmp/stage/a.txt"),
+                PathBuf::from("/tmp/stage/with space.txt"),
+            ]
+        );
     }
 
     /// Live spec-sniff (manual): act as an XDND *target* window and

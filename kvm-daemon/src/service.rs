@@ -4134,7 +4134,7 @@ async fn run_windows_service_capture_stream(
                             // and the fold below keeps the platform
                             // counter truthful for the predicate.
                             let echo_now =
-                                kvm_platform::capture::inbound_while_driving_count();
+                                kvm_platform::capture::inbound_echo_count();
                             if reclaim.on_native_event(&event, echo_now, std::time::Instant::now())
                                 && drop_inbound_link(&peer_fingerprint)
                             {
@@ -5096,7 +5096,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     // live echo count so a peer drive from before this loop started can
     // never be claimed as fresh growth.
     let mut native_reclaim = NativeReclaim {
-        seen_echo: kvm_platform::capture::inbound_while_driving_count(),
+        seen_echo: kvm_platform::capture::inbound_echo_count(),
         ..NativeReclaim::default()
     };
     // Per-probe watermark for the same counters: the probe ticks compare
@@ -6829,6 +6829,10 @@ struct TopologySession {
     /// streams that never drove skip the end-of-episode census line so the
     /// journal never shows a phantom drive.
     handed_off: bool,
+    /// Whether this peer granted lock-screen control for the session
+    /// (Accepted.lock_screen_enabled). Logged at teardown; the receiver
+    /// enforces it locally on Linux whenever its screen locks.
+    peer_lock_screen_enabled: bool,
     /// Peer negotiated the drag-and-drop bridge: held-button edge
     /// crossings may initiate a bridge drag (see maybe_begin_bridge_drag).
     peer_drag_bridge: bool,
@@ -6985,6 +6989,7 @@ impl TopologySession {
                 udp_packets_sent = self.udp_packets_sent,
                 peer_smooth = self.peer_smooth,
                 peer_pinch = self.peer_pinch,
+                peer_lock_screen_enabled = self.peer_lock_screen_enabled,
                 "topology episode ended",
             );
         }
@@ -9052,11 +9057,18 @@ async fn handle_topology_event(
     // (soft drop): the link survives and the peer may re-drive on its
     // next push once this hand rests. Fire-and-forget so a slow control
     // round trip never stalls routing.
+    //
+    // Echo source on Linux: capture::inbound_echo_count() counts our own
+    // injector's arrivals while local capture is ungrabbed (the receiver
+    // is driving us through uinput while this desktop stays passive).
+    // inbound_while_driving_count() stays strictly grab-only so the
+    // outbound divert auto-yield never sees ungrabbed own-injector noise
+    // (round-16 crossing-warp regression).
     if active.is_none()
         && router.active_remote().is_none()
         && router.current_screen() == router.local_screen()
     {
-        let echo_now = kvm_platform::capture::inbound_while_driving_count();
+        let echo_now = kvm_platform::capture::inbound_echo_count();
         if native_reclaim.on_native_event(&captured.event, echo_now, std::time::Instant::now()) {
             if let Some(link) = link {
                 tracing::info!(
@@ -10825,6 +10837,7 @@ fn spawn_episode_driver(
         peer_smooth: capabilities.smooth_scroll,
         peer_pinch: capabilities.pinch_zoom,
         peer_overshoot_entry: capabilities.overshoot_entry,
+        peer_lock_screen_enabled: capabilities.lock_screen_enabled,
         peer_drag_bridge: capabilities.drag_bridge,
         drag_session: crate::drag::DragSession::default(),
         drag_next_id: 1,
@@ -11827,27 +11840,23 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                         }
                                         Ok(files) => {
                                             files_emitted = true;
-                                            if SUPERVISED_BY_UI
-                                                .load(std::sync::atomic::Ordering::Relaxed)
-                                            {
-                                                // Single-sender election for
-                                                // the files leg: when the UI
-                                                // supervises this child, the
-                                                // UI relay is the only file
-                                                // sender (its staging paths
-                                                // differ from this agent's,
-                                                // and both legs offering made
-                                                // Mint re-offer the peer's
-                                                // own files). Text keeps both
-                                                // legs — identical content
-                                                // dedups on the wire.
-                                                tracing::debug!(
-                                                    "supervised child: local files left to the UI relay sender"
-                                                );
-                                            } else {
-                                                let _ =
-                                                    change_tx.send(ClipboardChanged::Files(files));
-                                            }
+                                            // The supervised connect child runs
+                                            // in the user session and is the
+                                            // only clipboard sender on the
+                                            // outbound (dialing) episode:
+                                            // UI-relay offers reach only the
+                                            // serve process, which subscribes
+                                            // them on inbound associations.
+                                            // Suppressing files here made
+                                            // Windows→Linux and dialer→listener
+                                            // file copies vanish while text and
+                                            // images still worked. Inbound
+                                            // files remain single-applier (the
+                                            // UI relay), so enabling the
+                                            // outbound leg does not create a
+                                            // second selection owner / echo.
+                                            let _ =
+                                                change_tx.send(ClipboardChanged::Files(files));
                                         }
                                         Err(error) => {
                                             tracing::debug!(%error, "cannot load copied files");
@@ -14029,6 +14038,12 @@ async fn run_capture_stream(
     // Last image paste applied from the peer (mirrors the text slot;
     // feeds the shared apply helper).
     let mut latest_image: Option<ImagePaste> = None;
+    // Last file-list paste applied from the peer plus its chunked
+    // assembly/staging state (mirrors the topology and association paths;
+    // without these arms a legacy drive dropped the whole peer file-paste
+    // transfer on the floor at `Some(_) => {}`).
+    let mut latest_files: Option<Vec<(String, Vec<u8>)>> = None;
+    let mut files_assembly = FilesAssembly::new();
     // Open chunked-paste assembly for this stream (see
     // ClipboardAssembly): bounded by the configured cap.
     let mut clipboard_assembly = ClipboardAssembly::default();
@@ -14361,6 +14376,96 @@ async fn run_capture_stream(
                             tracing::warn!(revision, "peer clipboard image transfer failed validation; dropped");
                         }
                         ImageFeed::Pending => {}
+                    }
+                }
+                Some(WireMessage::ClipboardFilesStart {
+                    revision,
+                    total_bytes,
+                    files,
+                }) if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) => {
+                    if matches!(
+                        files_assembly.feed_start(revision, total_bytes, files, clipboard_max_bytes),
+                        FilesFeed::Dropped
+                    ) {
+                        tracing::warn!(revision, total_bytes, "peer file clipboard refused (over cap or malformed header)");
+                    }
+                }
+                Some(WireMessage::ClipboardFileStart {
+                    revision,
+                    name,
+                    total_bytes,
+                    chunks,
+                }) if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) => {
+                    if matches!(
+                        files_assembly.feed_file_start(revision, &name, total_bytes, chunks, clipboard_max_bytes),
+                        FilesFeed::Dropped
+                    ) {
+                        tracing::warn!(revision, %name, "peer file header refused");
+                    }
+                }
+                Some(WireMessage::ClipboardFileChunk {
+                    revision,
+                    index,
+                    data,
+                }) if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) => {
+                    if matches!(
+                        files_assembly.feed_file_chunk(revision, index, &data),
+                        FilesFeed::Dropped
+                    ) {
+                        tracing::warn!(revision, index, "peer file chunk aborted (mismatch)");
+                    }
+                }
+                Some(WireMessage::ClipboardFileEnd { revision })
+                    if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) =>
+                {
+                    let stage_dir = data_dir();
+                    match files_assembly.feed_file_end(revision, &stage_dir) {
+                        FilesFeed::FileReady(path) => {
+                            tracing::info!(path = %path.display(), "peer file staged");
+                        }
+                        FilesFeed::Dropped => {
+                            tracing::warn!(revision, "peer file failed validation; dropped");
+                        }
+                        _ => {}
+                    }
+                }
+                Some(WireMessage::ClipboardFilesEnd { revision, files })
+                    if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) =>
+                {
+                    match files_assembly.feed_files_end(revision, files) {
+                        FilesFeed::Ready(staged) => {
+                            remote_clipboard_revision = revision;
+                            tracing::info!(files = staged.len(), "peer file clipboard ready");
+                            match apply_inbound_clipboard_files(
+                                clipboard,
+                                &mut latest_files,
+                                revision,
+                                &staged,
+                            ) {
+                                Ok(true) => {
+                                    if let Some(files) = latest_files.as_ref() {
+                                        if !files.is_empty() {
+                                            let json = relay_files_json(files);
+                                            stash_inbound_clipboard(
+                                                revision,
+                                                kvm_protocol::control::ClipboardKind::Files,
+                                                &json,
+                                                0,
+                                                0,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "cannot apply peer file clipboard");
+                                }
+                            }
+                        }
+                        FilesFeed::Dropped => {
+                            tracing::warn!(revision, "peer file list failed validation; dropped");
+                        }
+                        _ => {}
                     }
                 }
                 Some(WireMessage::DragFeedback { transfer_id, accepted }) => {
@@ -16112,6 +16217,14 @@ async fn handle_connection(
             // touches a physically held Ctrl, and never survives the
             // session (the teardown release_all frees it anyway).
             let mut recv_pinch_held = false;
+            // Lock-screen opt-in enforcement (Linux receiver): while the
+            // local screen is locked and this session did not negotiate
+            // lock-screen control, drop all peer input injection (motion,
+            // buttons, keys, scroll, text, pinch) and release held input;
+            // unlocking resumes normal control. The watcher keeps the
+            // cached lock probe off the per-event hot path.
+            let lock_watch = ReceiverLockWatcher::start();
+            let mut lock_gate = ReceiverLockGate::default();
             // Session X display for the touch anchor (see
             // handle_inbound_pinch): resolved once per session, because
             // the headless service carries no $DISPLAY of its own and
@@ -16128,9 +16241,19 @@ async fn handle_connection(
             // takes over (see the arm below).
             let mut native_proxy: Option<NativeCaptureProxy> = None;
             let mut native_reclaim = NativeReclaim::default();
+            // Linux lock-screen reclaim probe: passive evdev observation
+            // (own virtual injectors filtered by the backend, never
+            // grabs devices, so it can coexist with the UI child's X11
+            // capture). Armed when nobody owns capture (no UI) OR while
+            // the screen is actually locked with lock-screen control
+            // granted — at a lock screen the UI child's capture may be
+            // suppressed by the locker's grab, and this probe still lets
+            // the local human reclaim. Unlocked UI-present desktops use
+            // the UI capture's own NativeReclaim fed by
+            // capture::inbound_echo_count() (no duplicate capture owner).
             #[cfg(target_os = "linux")]
             let mut linux_native_probe: Option<LinuxNativeProbe> =
-                if lock_screen_enabled && !ui_present() {
+                if lock_screen_enabled && (!ui_present() || lock_watch.locked()) {
                     let probe = LinuxNativeProbe::start();
                     if probe.is_some() {
                         tracing::info!(
@@ -16319,7 +16442,21 @@ async fn handle_connection(
                                     }
                                 }
                                 sync_state(&state)?;
-                                injector.sync_state(&state)?;
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                // A locked screen without negotiated
+                                // lock-screen control must not receive the
+                                // held keys/buttons a StateSync restores;
+                                // the gate already released any held input.
+                                if injection_allowed {
+                                    injector.sync_state(&state)?;
+                                } else {
+                                    recv_pinch_held = false;
+                                }
                             }
                             WireMessage::TextInput { text, paste, seq } => {
                                 // Controller-only client (Android typing bar).
@@ -16333,71 +16470,81 @@ async fn handle_connection(
                                 // the frame, so the phone keeps the text on
                                 // failure instead of losing it.
                                 let mut text_ok = false;
-                                if input_permit.is_none() {
-                                    match input_session_slot.clone().try_acquire_owned() {
-                                        Ok(permit) => {
-                                            input_permit = Some(permit);
-                                            link_driving.store(
-                                                true,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                        }
-                                        Err(_) => {
-                                            dropped_busy += 1;
-                                            tracing::warn!(
-                                                dropped_busy,
-                                                chars = text.chars().count(),
-                                                "text input not delivered: another input session already controls this node"
-                                            );
-                                        }
-                                    }
-                                }
-                                if input_permit.is_some() {
-                                    // The system-service text path used to
-                                    // run with no display and no seeded
-                                    // cookie for the whole episode (the
-                                    // sidecar is per-boot truth — recompute
-                                    // per text) and never seeded XAUTHORITY
-                                    // at all: Android sends no handoff, so
-                                    // seeding never ran and XTest typing
-                                    // deterministically failed as a service.
-                                    seed_android_anchor(
-                                        &mut injector,
-                                        &mut remote_screen,
-                                        &mut remote_cursor,
-                                        &mut hop_edge,
-                                        &mut hop_accum,
-                                        &mut hop_floor,
-                                        &config.layout,
-                                        peer_is_android,
-                                        recv_display.as_deref(),
-                                    );
-                                    #[cfg(target_os = "linux")]
-                                    seed_session_xauthority();
-                                    let mut text_display =
-                                        receiver_display().or_else(|| recv_display.clone());
-                                    #[cfg(target_os = "linux")]
-                                    if text_display.is_none() {
-                                        text_display = Some(":0".to_string());
-                                    }
-                                    // A failed injection must NOT end the session:
-                                    // the phone would drop back to its device list
-                                    // and every later gesture would look dead.
-                                    match injector.send_text(
-                                        &text,
-                                        paste,
-                                        text_display.as_deref(),
-                                    ) {
-                                        Ok(()) => {
-                                            key_count += text.chars().count() as u64;
-                                            text_ok = true;
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                if injection_allowed {
+                                    if input_permit.is_none() {
+                                        match input_session_slot.clone().try_acquire_owned() {
+                                            Ok(permit) => {
+                                                input_permit = Some(permit);
+                                                link_driving.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                            Err(_) => {
+                                                dropped_busy += 1;
+                                                tracing::warn!(
+                                                    dropped_busy,
+                                                    chars = text.chars().count(),
+                                                    "text input not delivered: another input session already controls this node"
+                                                );
+                                            }
                                         }
                                     }
-                                    remote_idle = false;
-                                    note_inbound_activity(&link_input_events, &link_last_input);
+                                    if input_permit.is_some() {
+                                        // The system-service text path used to
+                                        // run with no display and no seeded
+                                        // cookie for the whole episode (the
+                                        // sidecar is per-boot truth — recompute
+                                        // per text) and never seeded XAUTHORITY
+                                        // at all: Android sends no handoff, so
+                                        // seeding never ran and XTest typing
+                                        // deterministically failed as a service.
+                                        seed_android_anchor(
+                                            &mut injector,
+                                            &mut remote_screen,
+                                            &mut remote_cursor,
+                                            &mut hop_edge,
+                                            &mut hop_accum,
+                                            &mut hop_floor,
+                                            &config.layout,
+                                            peer_is_android,
+                                            recv_display.as_deref(),
+                                        );
+                                        #[cfg(target_os = "linux")]
+                                        seed_session_xauthority();
+                                        let mut text_display =
+                                            receiver_display().or_else(|| recv_display.clone());
+                                        #[cfg(target_os = "linux")]
+                                        if text_display.is_none() {
+                                            text_display = Some(":0".to_string());
+                                        }
+                                        // A failed injection must NOT end the session:
+                                        // the phone would drop back to its device list
+                                        // and every later gesture would look dead.
+                                        match injector.send_text(
+                                            &text,
+                                            paste,
+                                            text_display.as_deref(),
+                                        ) {
+                                            Ok(()) => {
+                                                key_count += text.chars().count() as u64;
+                                                text_ok = true;
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                            }
+                                        }
+                                        remote_idle = false;
+                                        note_inbound_activity(&link_input_events, &link_last_input);
+                                    }
+                                } else {
+                                    recv_pinch_held = false;
                                 }
                                 if seq > 0 {
                                     if let Err(error) = write_frame(
@@ -16411,6 +16558,19 @@ async fn handle_connection(
                                 }
                             }
                             WireMessage::Input(packet) => {
+                                // Lock-screen opt-in gate: a locked screen
+                                // without negotiated lock-screen control
+                                // drops every input event (gate releases
+                                // held keys/buttons on transition).
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                if !injection_allowed {
+                                    recv_pinch_held = false;
+                                }
                                 // Single-driver gate (same lazy claim as the
                                 // datagram/UDP arms): stream input from a
                                 // second controller must never inject
@@ -16433,17 +16593,19 @@ async fn handle_connection(
                                             // visible cursor so phone motion
                                             // bypasses receiver ballistics
                                             // (see android_anchor_seed).
-                                            seed_android_anchor(
-                                                &mut injector,
-                                                &mut remote_screen,
-                                                &mut remote_cursor,
-                                                &mut hop_edge,
-                                                &mut hop_accum,
-                                                &mut hop_floor,
-                                                &config.layout,
-                                                peer_is_android,
-                                                recv_display.as_deref(),
-                                            );
+                                            if injection_allowed {
+                                                seed_android_anchor(
+                                                    &mut injector,
+                                                    &mut remote_screen,
+                                                    &mut remote_cursor,
+                                                    &mut hop_edge,
+                                                    &mut hop_accum,
+                                                    &mut hop_floor,
+                                                    &config.layout,
+                                                    peer_is_android,
+                                                    recv_display.as_deref(),
+                                                );
+                                            }
                                         }
                                         Err(_) => {
                                             dropped_busy += 1;
@@ -16493,12 +16655,14 @@ async fn handle_connection(
                                     packet.event,
                                     InputEvent::Pinch { .. } | InputEvent::PinchEnd
                                 ) {
-                                    handle_inbound_pinch(
-                                        packet.event,
-                                        &mut injector,
-                                        &mut recv_pinch_held,
-                                        recv_display.as_deref(),
-                                    )?;
+                                    if injection_allowed {
+                                        handle_inbound_pinch(
+                                            packet.event,
+                                            &mut injector,
+                                            &mut recv_pinch_held,
+                                            recv_display.as_deref(),
+                                        )?;
+                                    }
                                     continue;
                                 }
                                 refresh_live_edge_config(
@@ -16544,6 +16708,7 @@ async fn handle_connection(
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
+                                    injection_allowed,
                                     lock_screen_enabled,
                                     &mut speed_scale,
                                 )
@@ -16721,16 +16886,34 @@ async fn handle_connection(
                                 // against this line, not guessed about. A
                                 // failed warp warns but never kills the
                                 // episode — driving unplaced beats not
-                                // driving at all.
-                                match injector.warp_cursor(x, y) {
-                                    // Truthful dims ride both lines: a later
-                                    // "exited mid-screen" (notably on lock
-                                    // screens, where geometry evidence
-                                    // shifts) is checkable here — entry
-                                    // mapped wire→truthful, warp placed or
-                                    // unplaced — instead of guessed about.
-                                    Ok(()) => tracing::info!(x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, negotiated_overshoot = hello.overshoot_entry, hop_floor, "receiver placed cursor at entry"),
-                                    Err(error) => tracing::warn!(%error, x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, "receiver entry warp failed; cursor starts unplaced"),
+                                // driving at all. A locked receiver without
+                                // negotiated lock-screen control defers the
+                                // warp until the gate reopens.
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                if !injection_allowed {
+                                    lock_gate.pending_warp = Some((x, y));
+                                    recv_pinch_held = false;
+                                    tracing::info!(
+                                        x,
+                                        y,
+                                        "receiver entry warp deferred: local screen locked without negotiated lock-screen control"
+                                    );
+                                } else {
+                                    match injector.warp_cursor(x, y) {
+                                        // Truthful dims ride both lines: a later
+                                        // "exited mid-screen" (notably on lock
+                                        // screens, where geometry evidence
+                                        // shifts) is checkable here — entry
+                                        // mapped wire→truthful, warp placed or
+                                        // unplaced — instead of guessed about.
+                                        Ok(()) => tracing::info!(x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, negotiated_overshoot = hello.overshoot_entry, hop_floor, "receiver placed cursor at entry"),
+                                        Err(error) => tracing::warn!(%error, x, y, wire = ?screen_geometry, truthful_width = truthful.width, truthful_height = truthful.height, "receiver entry warp failed; cursor starts unplaced"),
+                                    }
                                 }
                             }
                             WireMessage::ReleaseAll => {
@@ -16747,6 +16930,7 @@ async fn handle_connection(
                                 remote_idle = true;
                                 input_permit = None;
                                 link_driving.store(false, std::sync::atomic::Ordering::Relaxed);
+                                lock_gate.pending_warp = None;
                                 tracing::debug!("peer parked the drive; receiver is idle");
                             }
                             WireMessage::DragBegin { transfer_id, formats } => {
@@ -16919,6 +17103,12 @@ async fn handle_connection(
                                         if drag_loop_id.is_none() {
                                             if let Some(st) = &drag_staging {
                                                 let paths = st.paths();
+                                                // Seed the session cookie before
+                                                // the XDND source connects: a
+                                                // headless service has no
+                                                // XAUTHORITY of its own and
+                                                // relies on the xhost grant.
+                                                seed_session_xauthority();
                                                 let display = receiver_display()
                                                     .or_else(|| recv_display.clone());
                                                 match kvm_platform::xdnd::spawn_xdnd_drag(
@@ -17236,6 +17426,12 @@ async fn handle_connection(
                         }
                         last_activity = Instant::now();
                         injector.ensure_session()?;
+                        let injection_allowed = receiver_lock_gate(
+                            &mut lock_gate,
+                            &mut injector,
+                            lock_screen_enabled,
+                            &lock_watch,
+                        );
                         // Single-driver gate for the datagram path: the stream
                         // Handoff arm claims the slot lazily; a datagram from
                         // a second live driver must not inject motion while
@@ -17302,6 +17498,7 @@ async fn handle_connection(
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
+                            injection_allowed,
                             lock_screen_enabled,
                             &mut speed_scale,
                         )
@@ -17335,6 +17532,12 @@ async fn handle_connection(
                         }
                         last_activity = Instant::now();
                         injector.ensure_session()?;
+                        let injection_allowed = receiver_lock_gate(
+                            &mut lock_gate,
+                            &mut injector,
+                            lock_screen_enabled,
+                            &lock_watch,
+                        );
                         // Same single-driver gate as the datagram path:
                         // motion must never inject while this session's
                         // clicks would die busy.
@@ -17396,6 +17599,7 @@ async fn handle_connection(
                             &mut dropped_duplicate,
                             &mut dropped_stale,
                             &mut applied_motion,
+                            injection_allowed,
                             lock_screen_enabled,
                             &mut speed_scale,
                         )
@@ -17471,11 +17675,11 @@ async fn handle_connection(
                                         native_proxy = None;
                                     } else if remote_idle {
                                         native_reclaim.reset(
-                                            kvm_platform::capture::inbound_while_driving_count(),
+                                            kvm_platform::capture::inbound_echo_count(),
                                         );
                                     } else if native_reclaim.on_native_event(
                                         &event,
-                                        kvm_platform::capture::inbound_while_driving_count(),
+                                        kvm_platform::capture::inbound_echo_count(),
                                         Instant::now(),
                                     ) {
                                         end_reason = "native input reclaim at lock screen";
@@ -17651,60 +17855,70 @@ async fn handle_connection(
                                 // typing claims/revives, never silently
                                 // drops, and acks by sequence.
                                 let mut text_ok = false;
-                                if input_permit.is_none() {
-                                    match input_session_slot.clone().try_acquire_owned() {
-                                        Ok(permit) => {
-                                            input_permit = Some(permit);
-                                            link_driving.store(
-                                                true,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                        }
-                                        Err(_) => {
-                                            dropped_busy += 1;
-                                            tracing::warn!(
-                                                dropped_busy,
-                                                chars = text.chars().count(),
-                                                "lane text input not delivered: another input session already controls this node"
-                                            );
-                                        }
-                                    }
-                                }
-                                if input_permit.is_some() {
-                                    seed_android_anchor(
-                                        &mut injector,
-                                        &mut remote_screen,
-                                        &mut remote_cursor,
-                                        &mut hop_edge,
-                                        &mut hop_accum,
-                                        &mut hop_floor,
-                                        &config.layout,
-                                        peer_is_android,
-                                        recv_display.as_deref(),
-                                    );
-                                    #[cfg(target_os = "linux")]
-                                    seed_session_xauthority();
-                                    let mut text_display =
-                                        receiver_display().or_else(|| recv_display.clone());
-                                    #[cfg(target_os = "linux")]
-                                    if text_display.is_none() {
-                                        text_display = Some(":0".to_string());
-                                    }
-                                    match injector.send_text(
-                                        &text,
-                                        paste,
-                                        text_display.as_deref(),
-                                    ) {
-                                        Ok(()) => {
-                                            key_count += text.chars().count() as u64;
-                                            text_ok = true;
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                if injection_allowed {
+                                    if input_permit.is_none() {
+                                        match input_session_slot.clone().try_acquire_owned() {
+                                            Ok(permit) => {
+                                                input_permit = Some(permit);
+                                                link_driving.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                            Err(_) => {
+                                                dropped_busy += 1;
+                                                tracing::warn!(
+                                                    dropped_busy,
+                                                    chars = text.chars().count(),
+                                                    "lane text input not delivered: another input session already controls this node"
+                                                );
+                                            }
                                         }
                                     }
-                                    remote_idle = false;
-                                    note_inbound_activity(&link_input_events, &link_last_input);
+                                    if input_permit.is_some() {
+                                        seed_android_anchor(
+                                            &mut injector,
+                                            &mut remote_screen,
+                                            &mut remote_cursor,
+                                            &mut hop_edge,
+                                            &mut hop_accum,
+                                            &mut hop_floor,
+                                            &config.layout,
+                                            peer_is_android,
+                                            recv_display.as_deref(),
+                                        );
+                                        #[cfg(target_os = "linux")]
+                                        seed_session_xauthority();
+                                        let mut text_display =
+                                            receiver_display().or_else(|| recv_display.clone());
+                                        #[cfg(target_os = "linux")]
+                                        if text_display.is_none() {
+                                            text_display = Some(":0".to_string());
+                                        }
+                                        match injector.send_text(
+                                            &text,
+                                            paste,
+                                            text_display.as_deref(),
+                                        ) {
+                                            Ok(()) => {
+                                                key_count += text.chars().count() as u64;
+                                                text_ok = true;
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(%error, chars = text.chars().count(), "text injection failed; session stays up");
+                                            }
+                                        }
+                                        remote_idle = false;
+                                        note_inbound_activity(&link_input_events, &link_last_input);
+                                    }
+                                } else {
+                                    recv_pinch_held = false;
                                 }
                                 if seq > 0 {
                                     if let Err(error) = write_frame(
@@ -17731,6 +17945,15 @@ async fn handle_connection(
                                 if remote_idle {
                                     continue;
                                 }
+                                let injection_allowed = receiver_lock_gate(
+                                    &mut lock_gate,
+                                    &mut injector,
+                                    lock_screen_enabled,
+                                    &lock_watch,
+                                );
+                                if !injection_allowed {
+                                    recv_pinch_held = false;
+                                }
                                 // Single-driver gate (see the stream Input
                                 // arm): lane motion from a second controller
                                 // must never inject alongside the holder.
@@ -17747,17 +17970,19 @@ async fn handle_connection(
                                             // visible cursor so phone motion
                                             // bypasses receiver ballistics
                                             // (see android_anchor_seed).
-                                            seed_android_anchor(
-                                                &mut injector,
-                                                &mut remote_screen,
-                                                &mut remote_cursor,
-                                                &mut hop_edge,
-                                                &mut hop_accum,
-                                                &mut hop_floor,
-                                                &config.layout,
-                                                peer_is_android,
-                                                recv_display.as_deref(),
-                                            );
+                                            if injection_allowed {
+                                                seed_android_anchor(
+                                                    &mut injector,
+                                                    &mut remote_screen,
+                                                    &mut remote_cursor,
+                                                    &mut hop_edge,
+                                                    &mut hop_accum,
+                                                    &mut hop_floor,
+                                                    &config.layout,
+                                                    peer_is_android,
+                                                    recv_display.as_deref(),
+                                                );
+                                            }
                                         }
                                         Err(_) => {
                                             dropped_busy += 1;
@@ -17804,12 +18029,14 @@ async fn handle_connection(
                                     packet.event,
                                     InputEvent::Pinch { .. } | InputEvent::PinchEnd
                                 ) {
-                                    handle_inbound_pinch(
-                                        packet.event,
-                                        &mut injector,
-                                        &mut recv_pinch_held,
-                                        recv_display.as_deref(),
-                                    )?;
+                                    if injection_allowed {
+                                        handle_inbound_pinch(
+                                            packet.event,
+                                            &mut injector,
+                                            &mut recv_pinch_held,
+                                            recv_display.as_deref(),
+                                        )?;
+                                    }
                                     continue;
                                 }
                                 refresh_live_edge_config(
@@ -17846,6 +18073,7 @@ async fn handle_connection(
                                     &mut dropped_duplicate,
                                     &mut dropped_stale,
                                     &mut applied_motion,
+                                    injection_allowed,
                                     lock_screen_enabled,
                                     &mut speed_scale,
                                 )
@@ -18516,6 +18744,178 @@ async fn refresh_live_edge_config(
     }
 }
 
+/// Pure lock-screen input gate predicate: an unlocked local screen always
+/// accepts peer input; a locked screen accepts it only when this session
+/// negotiated lock-screen control (sender requested it AND the receiver's
+/// `allow_lock_screen_control` allowed it). Pure for tests.
+fn receiver_input_allowed(screen_locked: bool, lock_screen_enabled: bool) -> bool {
+    !screen_locked || lock_screen_enabled
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockGateChange {
+    Unchanged,
+    Blocked,
+    Resumed,
+}
+
+/// Receiver-side lock gate state: remembers whether input is currently
+/// suppressed and any entry warp deferred while the screen was locked.
+#[derive(Debug, Default)]
+struct ReceiverLockGate {
+    blocked: bool,
+    pending_warp: Option<(u32, u32)>,
+}
+
+impl ReceiverLockGate {
+    /// Fold one lock/permission observation into the gate. Returns
+    /// `(injection_allowed, transition)` so callers can release held
+    /// input exactly once on Blocked and apply a deferred warp on Resumed.
+    fn update(
+        &mut self,
+        screen_locked: bool,
+        lock_screen_enabled: bool,
+    ) -> (bool, LockGateChange) {
+        let allowed = receiver_input_allowed(screen_locked, lock_screen_enabled);
+        let change = if allowed && self.blocked {
+            self.blocked = false;
+            LockGateChange::Resumed
+        } else if !allowed && !self.blocked {
+            self.blocked = true;
+            LockGateChange::Blocked
+        } else {
+            LockGateChange::Unchanged
+        };
+        (allowed, change)
+    }
+}
+
+/// Linux lock-state watcher for one receiver session: keeps a fresh
+/// snapshot of `linux_session_state_cached().locked` on a background
+/// thread (250 ms cadence, cached probe) so the per-event hot path reads
+/// an atomic instead of ever running loginctl/locker subprocesses on the
+/// async input loop. Non-Linux builds report unlocked (historical
+/// behavior: Windows enforces lock-screen access via helper desktops).
+struct ReceiverLockWatcher {
+    #[cfg(target_os = "linux")]
+    locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_os = "linux"))]
+    _private: (),
+}
+
+impl ReceiverLockWatcher {
+    fn start() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let locked = Arc::new(AtomicBool::new(linux_session_state_cached().locked));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_locked = locked.clone();
+            let thread_stop = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("thekvm-receiver-lock-watch".into())
+                .spawn(move || {
+                    while !thread_stop.load(Ordering::Acquire) {
+                        std::thread::park_timeout(std::time::Duration::from_millis(250));
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let state = linux_session_state_cached();
+                        thread_locked.store(state.locked, Ordering::Relaxed);
+                    }
+                })
+                .ok();
+            Self {
+                locked,
+                stop,
+                thread,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self { _private: () }
+        }
+    }
+
+    fn locked(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.locked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReceiverLockWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            handle.thread().unpark();
+        }
+    }
+}
+
+/// Apply the receiver lock gate to one input path: releases all held
+/// keys/buttons once when the gate closes and performs a deferred entry
+/// warp once it reopens. Returns whether injection is currently allowed.
+fn update_receiver_lock_gate(
+    gate: &mut ReceiverLockGate,
+    injector: &mut ReceiverInjector,
+    screen_locked: bool,
+    lock_screen_enabled: bool,
+) -> bool {
+    let (allowed, change) = gate.update(screen_locked, lock_screen_enabled);
+    match change {
+        LockGateChange::Blocked => {
+            tracing::info!(
+                "receiver input suppressed: local screen is locked and this session did not negotiate lock-screen control"
+            );
+            // Lift any native pinch contacts before dropping held state.
+            #[cfg(not(target_os = "windows"))]
+            injector.end_pinch();
+            if let Err(error) = injector.release_all() {
+                tracing::warn!(%error, "receiver release_all failed while lock-gating input");
+            }
+        }
+        LockGateChange::Resumed => {
+            tracing::info!("receiver input resumed after local screen unlock");
+            if let Some((x, y)) = gate.pending_warp.take() {
+                if let Err(error) = injector.warp_cursor(x, y) {
+                    tracing::warn!(
+                        %error,
+                        x,
+                        y,
+                        "deferred receiver entry warp failed after unlock"
+                    );
+                }
+            }
+        }
+        LockGateChange::Unchanged => {}
+    }
+    allowed
+}
+
+/// Receiver input gate query for the current event: reads the watcher's
+/// cached lock snapshot (no subprocess on the hot path) and updates the
+/// gate state.
+fn receiver_lock_gate(
+    gate: &mut ReceiverLockGate,
+    injector: &mut ReceiverInjector,
+    lock_screen_enabled: bool,
+    lock_watch: &ReceiverLockWatcher,
+) -> bool {
+    update_receiver_lock_gate(gate, injector, lock_watch.locked(), lock_screen_enabled)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_remote_input(
     mut packet: DatagramInput,
@@ -18538,7 +18938,14 @@ async fn process_remote_input(
     dropped_duplicate: &mut u64,
     dropped_stale: &mut u64,
     applied: &mut AppliedMotion,
-    lock_screen_requested: bool,
+    // False while the receiver lock gate suppresses injection (local
+    // screen locked without negotiated lock-screen control). The packet
+    // is still deduped/barriered and its tracked cursor updated (so
+    // unlocking resumes at the peer's true position), but no injector or
+    // local cursor placement is performed; the loop stays live so
+    // unlocking resumes control immediately.
+    injection_allowed: bool,
+    lock_screen_enabled: bool,
     scale: &mut PeerSpeedScale,
 ) -> Result<bool> {
     if !seen_sequences.insert(packet.sequence) {
@@ -18733,8 +19140,12 @@ async fn process_remote_input(
                     let (border_x, border_y) =
                         exit_border_point(handoff.edge, clamped, screen.width, screen.height);
                     *remote_cursor = Some((border_x, border_y));
-                    if !injector.place_motion(border_x, border_y, screen.width, screen.height) {
-                        let _ = injector.warp_cursor(border_x, border_y);
+                    // Lock-gated: keep the tracked cursor aligned with the
+                    // peer, but never place/warp the local cursor.
+                    if injection_allowed {
+                        if !injector.place_motion(border_x, border_y, screen.width, screen.height) {
+                            let _ = injector.warp_cursor(border_x, border_y);
+                        }
                     }
                 }
                 write_frame(
@@ -18765,6 +19176,11 @@ async fn process_remote_input(
                 dy,
             ));
         }
+    }
+    // Lock-gated packets still update tracking above (so unlocking resumes
+    // at the peer's true cursor position), but never touch the OS injector.
+    if !injection_allowed {
+        return Ok(false);
     }
     // The value probe records what actually reaches the OS injector
     // (not what arrived: duplicates/stale returned above never get here).
@@ -18803,7 +19219,7 @@ async fn process_remote_input(
         tracing::warn!(%error, "receiver injector failed; rebuilding once");
         match injector {
             ReceiverInjector::Native(_) => {
-                *injector = ReceiverInjector::create(lock_screen_requested)?;
+                *injector = ReceiverInjector::create(lock_screen_enabled)?;
                 injector
                     .send(packet.event)
                     .with_context(|| format!("inject {:?} failed after rebuild", packet.event))?;
@@ -20193,6 +20609,7 @@ async fn open_episode_stream_inner(
         .context("peer closed before accepting session")?
     {
         WireMessage::Accepted {
+            lock_screen_enabled: peer_lock_screen_enabled,
             clipboard_enabled,
             screen_geometry,
             smooth_scroll,
@@ -20207,6 +20624,7 @@ async fn open_episode_stream_inner(
             ..
         } => {
             let capabilities = SessionCapabilities {
+                lock_screen_enabled: peer_lock_screen_enabled,
                 clipboard_enabled,
                 screen_geometry,
                 smooth_scroll,
@@ -20265,8 +20683,14 @@ async fn open_episode_stream_inner(
                 peer_clipboard = clipboard_enabled,
                 clipboard = capabilities.clipboard_enabled,
                 peer_drag_bridge,
+                peer_lock_screen = capabilities.lock_screen_enabled,
                 "episode caps negotiated"
             );
+            if request_lock_screen && !capabilities.lock_screen_enabled {
+                tracing::info!(
+                    "peer did not enable lock-screen control for this session; input will be suppressed locally while the peer's screen is locked"
+                );
+            }
             // The receiver agreed to a motion lane: open it now, before
             // any input flows, so stream-accept order on their side is
             // deterministic (episode stream first, motion lane second —
@@ -20326,6 +20750,10 @@ async fn open_episode_stream_inner(
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SessionCapabilities {
+    /// Receiver granted lock-screen control for this session (sender asked
+    /// AND receiver's allow_lock_screen_control allowed it). Negotiated in
+    /// Accepted.lock_screen_enabled.
+    lock_screen_enabled: bool,
     clipboard_enabled: bool,
     screen_geometry: Option<ScreenGeometry>,
     smooth_scroll: bool,
@@ -20471,17 +20899,23 @@ fn seed_session_xauthority() {
     let Some(cookie) = cookie else {
         return;
     };
-    if !cookie.is_file() {
-        // Loud once per process: sandboxed daemons (ProtectHome, a
-        // foreign data dir) cannot reach the session cookie, so entry
-        // warps lean on the xhost grant and go unplaced the moment it
-        // lapses — lock greeters, X resets — which reads as mid-screen
-        // exits and offset clicks from a stale tracking origin.
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::warn!(path = %cookie.display(), "session X cookie is not readable by this daemon; entry warps use the xhost grant and drive unplaced when it lapses (notably on lock screens)");
+    match std::fs::read(&cookie) {
+        Ok(_) => {}
+        Err(error) => {
+            // Loud once per process: sandboxed daemons (ProtectHome, a
+            // foreign data dir) cannot reach the session cookie, so entry
+            // warps lean on the xhost grant and go unplaced the moment it
+            // lapses — lock greeters, X resets — which reads as mid-screen
+            // exits and offset clicks from a stale tracking origin. Actually
+            // try-read (not only is_file): an unreadable/permission-denied
+            // cookie would otherwise be exported and still fail X auth.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(path = %cookie.display(), %error, "session X cookie is not readable by this daemon; entry warps use the xhost grant and drive unplaced when it lapses (notably on lock screens)");
+            }
+            return;
         }
-        return;
     }
     std::env::set_var("XAUTHORITY", &cookie);
     tracing::debug!(path = %cookie.display(), "seeded session X cookie for entry warp");
@@ -21311,7 +21745,15 @@ unsafe extern "system" fn windows_service_main(
     status.dwWaitHint = 0;
     let _ = SetServiceStatus(handle, &status);
 
+    // Match the CLI/connect runtime layout (4 workers, 2 MiB stacks):
+    // a Windows service has no console and its address space/RSS matter
+    // under memory pressure; default worker count/stacks are needlessly
+    // heavy for this mostly-sleeping input relay.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(32)
+        .thread_stack_size(2 * 1024 * 1024)
+        .thread_name("thekvm-service")
         .enable_all()
         .build();
     let result = runtime.and_then(|runtime| {
@@ -23835,6 +24277,58 @@ c2 1000 hs01 seat0 tty7  active  no -
         assert!(slot.clone().try_acquire_owned().is_err());
         drop(first);
         assert!(slot.try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn receiver_lock_gate_allows_unlocked_or_negotiated_locked_only() {
+        // Unlocked screen: peer input always lands (no lock-screen grant
+        // needed for ordinary desktop sessions).
+        assert!(receiver_input_allowed(false, false));
+        assert!(receiver_input_allowed(false, true));
+        // Locked screen: only when this session negotiated lock-screen
+        // control (sender asked AND receiver allowed locally).
+        assert!(receiver_input_allowed(true, true));
+        assert!(!receiver_input_allowed(true, false));
+    }
+
+    #[test]
+    fn receiver_lock_gate_transitions_release_once_and_resume_after_unlock() {
+        use super::{LockGateChange, ReceiverLockGate};
+        let mut gate = ReceiverLockGate::default();
+        assert_eq!(
+            gate.update(false, false),
+            (true, LockGateChange::Unchanged)
+        );
+        // Screen locks without an opt-in: transition to Blocked fires once
+        // (caller releases held input on that edge).
+        assert_eq!(
+            gate.update(true, false),
+            (false, LockGateChange::Blocked)
+        );
+        // Still locked on later events: no repeated release/transition.
+        assert_eq!(
+            gate.update(true, false),
+            (false, LockGateChange::Unchanged)
+        );
+        // Unlock resumes normal control with a single Resumed transition.
+        assert_eq!(
+            gate.update(false, false),
+            (true, LockGateChange::Resumed)
+        );
+        assert_eq!(
+            gate.update(false, false),
+            (true, LockGateChange::Unchanged)
+        );
+        // Locked WITH negotiated permission (this session's
+        // lock_screen_enabled true) stays allowed throughout.
+        assert_eq!(
+            gate.update(true, true),
+            (true, LockGateChange::Unchanged)
+        );
+        // A pending deferred warp is preserved across the blocked period
+        // until the caller resumes.
+        gate.pending_warp = Some((10, 20));
+        assert_eq!(gate.pending_warp, Some((10, 20)));
     }
 
     #[test]

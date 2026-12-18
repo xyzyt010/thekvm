@@ -615,9 +615,8 @@ impl Controller {
         let active_fp = self.active.lock().unwrap().clone().unwrap_or_default();
         let connected = {
             let sessions = self.sessions.lock().unwrap();
-            self.session_order
-                .lock()
-                .unwrap()
+            let order = self.session_order.lock().unwrap();
+            order
                 .iter()
                 .filter_map(|fp| {
                     sessions.get(fp).map(|device| ConnectedDto {
@@ -628,27 +627,44 @@ impl Controller {
                 })
                 .collect()
         };
+        // Read every field into a local first. Keeping the MutexGuard
+        // temporaries inside the `let snapshot = ...;` initializer would
+        // extend their lifetimes to the end of the statement: locking the
+        // same mutex twice (text_result below) self-deadlocked the main
+        // thread inside nativeInit/emit, and unrelated guards stayed held
+        // across the remaining lock acquisitions.
+        let phase = self.phase.lock().unwrap().clone();
+        let status = self.status.lock().unwrap().clone();
+        let connected_name = self.connected_name.lock().unwrap().clone();
+        let devices = self.devices.lock().unwrap().clone();
+        let natural_scroll = *self.natural_scroll.lock().unwrap();
+        let rotation = *self.rotation.lock().unwrap();
+        let paste_mode = *self.paste_mode.lock().unwrap();
+        let horizontal_mode = *self.horizontal_mode.lock().unwrap();
+        let pointer_speed = self.pointer_gain();
+        let scroll_speed = self.scroll_gain();
+        let (text_result_seq, text_ok) = *self.text_result.lock().unwrap();
         let snapshot = Snapshot {
-            phase: self.phase.lock().unwrap().clone(),
-            status: self.status.lock().unwrap().clone(),
-            connected_name: self.connected_name.lock().unwrap().clone(),
+            phase,
+            status,
+            connected_name,
             reconnecting: self.reconnecting.load(Ordering::Relaxed),
             active: active_fp,
-            devices: self.devices.lock().unwrap().clone(),
+            devices,
             remembered,
             connected,
             settings: SettingsDto {
-                pointer_speed: self.pointer_gain(),
-                scroll_speed: self.scroll_gain(),
-                natural_scroll: *self.natural_scroll.lock().unwrap(),
-                rotation: *self.rotation.lock().unwrap(),
+                pointer_speed,
+                scroll_speed,
+                natural_scroll,
+                rotation,
                 dark_mode: store.dark_mode,
                 multi_node: store.multi_node,
-                paste_mode: *self.paste_mode.lock().unwrap(),
-                horizontal_mode: *self.horizontal_mode.lock().unwrap(),
+                paste_mode,
+                horizontal_mode,
             },
-            text_result_seq: self.text_result.lock().unwrap().0,
-            text_ok: self.text_result.lock().unwrap().1,
+            text_result_seq,
+            text_ok,
         };
         if let Ok(json) = serde_json::to_string(&snapshot) {
             bridge::emit(&json);
@@ -1403,6 +1419,13 @@ impl Controller {
                     link_id: None,
                     udp_motion: false,
                     overshoot_entry: false,
+                    // This controller does not drive the desktop drag bridge
+                    // or per-peer speed sliders yet: keep the neutral/absent
+                    // values so older and newer desktops both accept us.
+                    drag_bridge: false,
+                    pointer_speed: None,
+                    scroll_speed: None,
+                    speeds_revision: 0,
                 }),
             )
             .await?;
@@ -1696,10 +1719,11 @@ impl Controller {
             return;
         }
         // Fallback follows connection order (session_order), never
-        // HashMap iteration order.
+        // HashMap iteration order. Lock order is sessions -> session_order,
+        // matching emit(), so these can never ABBA-deadlock.
         let fallback = {
-            let order = self.session_order.lock().unwrap();
             let sessions = self.sessions.lock().unwrap();
+            let order = self.session_order.lock().unwrap();
             order.iter().find(|fp| sessions.contains_key(*fp)).cloned()
         };
         *self.active.lock().unwrap() = fallback.clone();
@@ -1750,8 +1774,8 @@ impl Controller {
         }
         // Connection-order fallback (see stop()).
         let fallback = {
-            let order = self.session_order.lock().unwrap();
             let sessions = self.sessions.lock().unwrap();
+            let order = self.session_order.lock().unwrap();
             order.iter().find(|fp| sessions.contains_key(*fp)).cloned()
         };
         *self.active.lock().unwrap() = fallback.clone();

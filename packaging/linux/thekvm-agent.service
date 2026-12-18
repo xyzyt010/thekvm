@@ -1,7 +1,7 @@
 [Unit]
 Description=TheKVM physical input controller agent
-After=network-online.target thekvmd.service
-Wants=network-online.target
+After=network.target thekvmd.service
+Wants=network.target
 
 # Optional: enable only on a machine whose physical input should control
 # configured peers automatically at boot.
@@ -17,7 +17,7 @@ Restart=on-failure
 RestartSec=3
 # Same top scheduling position as thekvmd: the Connect sender's capture
 # thread must read physical devices immediately even under heavy load.
-Nice=-15
+Nice=-20
 OOMScoreAdjust=-900
 CPUWeight=10000
 IOWeight=10000

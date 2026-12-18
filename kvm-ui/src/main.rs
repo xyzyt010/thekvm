@@ -233,6 +233,12 @@ fn session_display_number() -> u32 {
 }
 
 fn main() -> Result<()> {
+    // Escalate the UI process before any startup work so the first paint and
+    // the tray/event loop are not scheduled behind background load. Best
+    // effort on both Windows (HIGH_PRIORITY_CLASS + 1 ms timer) and Linux
+    // (nice -20 + oom_score_adj -900); failure is non-fatal.
+    kvm_platform::process::raise_priority();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -293,6 +299,25 @@ fn main() -> Result<()> {
         }
     }
 
+    // Pin the runtime backend/renderer instead of relying on Slint's default
+    // or SLINT_BACKEND: winit + Skia gives the high-quality anti-aliased text
+    // and primitives on both Windows and Linux. Skia's default surface is the
+    // CPU rasterizer presented through softbuffer, so no OpenGL/Mesa context
+    // is required at runtime. Both names are set explicitly, which bypasses
+    // environment overrides in BackendSelector::select().
+    if let Err(error) = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("skia".into())
+        .select()
+    {
+        ui_log(&format!(
+            "renderer: failed to select winit backend with Skia renderer ({error})"
+        ));
+        return Err(anyhow::anyhow!(
+            "renderer: failed to select winit backend with Skia renderer: {error}"
+        ));
+    }
+    ui_log("renderer: winit backend with Skia CPU renderer selected");
     let ui = AppWindow::new()?;
     // Canonical native window icon (title bar / taskbar / Alt-Tab / X11
     // _NET_WM_ICON) on every platform, from the same embedded logo the tray
@@ -496,7 +521,8 @@ fn main() -> Result<()> {
     let discovered_for_poll = discovered.clone();
     // Local LAN address is shown even while the daemon is unreachable so the
     // Status tab never reads "unknown" for something the UI can compute
-    // itself.
+    // itself. Interface enumeration / route probing runs on a worker thread
+    // so it cannot hold up first paint.
     set_local_address_direct(&weak);
     ui_log(&format!(
         "UI started; user state at {}",
@@ -505,41 +531,86 @@ fn main() -> Result<()> {
     // A fresh app launch is the ONLY thing that re-arms the auto-connect
     // pauses recorded by a manual Disconnect. Presence-lease renewals do
     // not: they must never resurrect a link the user deliberately ended.
-    let _ = control_request(ControlRequest::ResumeControllers);
+    // Control requests can block up to 10s while the daemon is busy/wedged,
+    // so re-arming happens off the UI/first-paint thread.
+    if let Err(error) = std::thread::Builder::new()
+        .name("thekvm-resume-controllers".into())
+        .spawn(|| {
+            let _ = control_request(ControlRequest::ResumeControllers);
+        })
+    {
+        ui_log(&format!(
+            "startup: controller-resume thread failed to spawn ({error})"
+        ));
+    }
     // Let the headless system daemon place entry warps on this session's
     // X server: without the grant its receiver drives unplaced (entries
     // land mid-screen). Localhost-only, warp-scoped in practice, and best
-    // effort — a missing xhost binary just keeps today's behavior.
+    // effort — a missing xhost binary just keeps today's behavior. xhost is
+    // spawned off the UI thread so a slow/hung X tool cannot delay paint.
     #[cfg(target_os = "linux")]
-    grant_daemon_x_access();
-    // Login auto-start: enabled by default on first run so TheKVM launches
-    // automatically after reboots and shutdowns.
-    if kvm_platform::autostart::SUPPORTED {
-        let marker = startup_dir.join(".autostart-initialized");
-        if !marker.exists() {
-            let _ = std::fs::create_dir_all(&startup_dir);
-            if kvm_platform::autostart::set_enabled(true).is_ok() {
-                let _ = std::fs::write(&marker, b"1");
-                ui_log("autostart: enabled login auto-start by default on first run");
-            }
-        }
+    if let Err(error) = std::thread::Builder::new()
+        .name("thekvm-xhost-grant".into())
+        .spawn(grant_daemon_x_access)
+    {
+        ui_log(&format!("x11: xhost grant thread failed to spawn ({error})"));
     }
+    // Login auto-start: enabled by default on first run so TheKVM launches
+    // automatically after reboots and shutdowns. Reading/writing the startup
+    // entry can touch the filesystem and, on non-installer Windows layouts,
+    // run PowerShell; keep it off the first-paint path and publish the state
+    // when the worker finishes.
     ui.set_autostart_supported(kvm_platform::autostart::SUPPORTED);
-    match kvm_platform::autostart::enabled() {
-        Ok(on) => {
-            ui.set_autostart_enabled(on);
-            ui.set_autostart_note(
-                if on {
-                    "TheKVM starts when you log in."
-                } else {
-                    "TheKVM will not start at login."
+    ui.set_autostart_busy(true);
+    {
+        let weak = ui.as_weak();
+        let startup_dir = startup_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("thekvm-autostart-init".into())
+            .spawn(move || {
+                let supported = kvm_platform::autostart::SUPPORTED;
+                if supported {
+                    let marker = startup_dir.join(".autostart-initialized");
+                    if !marker.exists() {
+                        let _ = std::fs::create_dir_all(&startup_dir);
+                        if kvm_platform::autostart::set_enabled(true).is_ok() {
+                            let _ = std::fs::write(&marker, b"1");
+                            ui_log("autostart: enabled login auto-start by default on first run");
+                        }
+                    }
                 }
-                .into(),
-            );
-        }
-        Err(error) => {
-            ui.set_autostart_note(format!("Login auto-start unavailable: {error}").into());
-            ui.set_autostart_supported(false);
+                let state = kvm_platform::autostart::enabled();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_autostart_supported(supported);
+                        match state {
+                            Ok(on) => {
+                                ui.set_autostart_enabled(on);
+                                ui.set_autostart_note(
+                                    if on {
+                                        "TheKVM starts when you log in."
+                                    } else {
+                                        "TheKVM will not start at login."
+                                    }
+                                    .into(),
+                                );
+                            }
+                            Err(error) => {
+                                ui.set_autostart_note(
+                                    format!("Login auto-start unavailable: {error}").into(),
+                                );
+                                ui.set_autostart_supported(false);
+                            }
+                        }
+                        ui.set_autostart_busy(false);
+                    }
+                });
+            });
+        if let Err(error) = spawned {
+            ui_log(&format!(
+                "autostart: init thread failed to spawn ({error})"
+            ));
+            ui.set_autostart_busy(false);
         }
     }
     // Clipboard relay: the headless service that serves inbound episodes
@@ -2418,12 +2489,21 @@ fn main() -> Result<()> {
                     })
                 });
             let (name, address, fp, ..) = entry.unwrap_or_default();
+            let joined_address = merged_display_address(&fp, &address);
+            let active = if peer_linked_now(&fp, &joined_address) {
+                active_address_for_peer(&fp, &joined_address)
+            } else {
+                None
+            };
+            let markup = address_styled_text(&joined_address, active.as_deref());
+            set_details_peer_selection(&fp, &joined_address);
             let _ = slint::invoke_from_event_loop({
                 let weak = weak.clone();
                 move || {
                     if let Some(ui) = weak.upgrade() {
                         ui.set_details_peer_name(SharedString::from(name));
-                        ui.set_details_peer_address(SharedString::from(address));
+                        ui.set_details_peer_address(SharedString::from(joined_address));
+                        ui.set_details_peer_address_markup(markup);
                         ui.set_details_peer_fingerprint(SharedString::from(fp));
                         ui.set_details_expanded(true);
                     }
@@ -2452,12 +2532,21 @@ fn main() -> Result<()> {
                     .cloned()
             });
             if let Some((name, address, fp, ..)) = entry {
+                let joined_address = merged_display_address(&fp, &address);
+                let active = if peer_linked_now(&fp, &joined_address) {
+                    active_address_for_peer(&fp, &joined_address)
+                } else {
+                    None
+                };
+                let markup = address_styled_text(&joined_address, active.as_deref());
+                set_details_peer_selection(&fp, &joined_address);
                 let _ = slint::invoke_from_event_loop({
                     let weak = weak.clone();
                     move || {
                         if let Some(ui) = weak.upgrade() {
                             ui.set_details_peer_name(SharedString::from(name));
-                            ui.set_details_peer_address(SharedString::from(address));
+                            ui.set_details_peer_address(SharedString::from(joined_address));
+                            ui.set_details_peer_address_markup(markup);
                             ui.set_details_peer_fingerprint(SharedString::from(fp));
                             ui.set_details_expanded(true);
                         }
@@ -3308,17 +3397,25 @@ fn main() -> Result<()> {
     // tab button (safe with no link: the handler no-ops on empty state).
     // Without a tray the app stays window-only and close still hides
     // nothing — the fallback keeps the old exit-on-close.
-    let tray_commands = tray::spawn_tray();
-    let tray_alive = tray_commands.is_some();
-    if !tray_alive {
-        ui_log("no system tray available; running window-only");
-    }
-    if let Some(rx) = tray_commands {
+    //
+    // Building the tray and waiting for its readiness report can block for
+    // several seconds (GTK/shell round-trips); it runs on a worker thread so
+    // the window paints immediately. `tray_alive` flips only once the tray
+    // is actually usable, so closing before then still takes the safe
+    // window-only exit path.
+    let tray_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let alive = Arc::clone(&tray_alive);
         let watch_weak = ui.as_weak();
         let watch_session = session.clone();
-        std::thread::Builder::new()
-            .name("thekvm-tray-commands".into())
+        let spawned = std::thread::Builder::new()
+            .name("thekvm-tray-watch".into())
             .spawn(move || {
+                let Some(rx) = tray::spawn_tray() else {
+                    ui_log("no system tray available; running window-only");
+                    return;
+                };
+                alive.store(true, std::sync::atomic::Ordering::Release);
                 for command in rx {
                     match command {
                         tray::TrayCommand::Show => {
@@ -3365,13 +3462,12 @@ fn main() -> Result<()> {
                         tray::TrayCommand::Quit => quit_full_terminate(&watch_session),
                     }
                 }
-            })
-            .map(|_| ())
-            .unwrap_or_else(|error| {
-                ui_log(&format!(
-                    "tray commands thread failed to spawn ({error}); tray menu is dead"
-                ));
             });
+        if let Err(error) = spawned {
+            ui_log(&format!(
+                "tray: start thread failed to spawn ({error}); running window-only"
+            ));
+        }
     }
 
     // Close hides to the tray (the link keeps running); tray Quit is the
@@ -3379,8 +3475,9 @@ fn main() -> Result<()> {
     // exit-on-close so a closed window can never orphan a live child.
     {
         let close_session = session.clone();
+        let close_tray_alive = Arc::clone(&tray_alive);
         ui.window().on_close_requested(move || {
-            if !tray_alive {
+            if !close_tray_alive.load(std::sync::atomic::Ordering::Acquire) {
                 if let Ok(mut slot) = close_session.lock() {
                     if let Some(mut session) = slot.take() {
                         // Bilateral hang-up before the kill, exactly like
@@ -3565,6 +3662,19 @@ fn unix_session_lacks_thekvm_group() -> bool {
 }
 
 fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
+    let active_addrs_changed = replace_active_session_addrs(&status.sessions);
+    let previous_fp = session_peer_fp();
+    let session_fp = status
+        .sessions
+        .iter()
+        .find(|session| !session.fingerprint_hex.is_empty())
+        .map(|session| session.fingerprint_hex.clone());
+    let fp_changed = session_fp
+        .as_ref()
+        .is_some_and(|fp| previous_fp.as_deref() != Some(fp.as_str()));
+    if let Some(fp) = session_fp {
+        set_session_peer_fp(Some(fp));
+    }
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
@@ -3615,14 +3725,6 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
                 let inbound = status.sessions.iter().any(|session| {
                     session.driving && session.last_input_age_ms.is_some_and(|age| age < 5000)
                 });
-                // Identity of the linked peer by fingerprint (roster
-                // matching is fingerprint-first; see SESSION_PEER_FP).
-                for session in &status.sessions {
-                    if !session.fingerprint_hex.is_empty() {
-                        set_session_peer_fp(Some(session.fingerprint_hex.clone()));
-                        break;
-                    }
-                }
                 let previous = INBOUND_DRIVING.swap(inbound, std::sync::atomic::Ordering::Relaxed);
                 if inbound != previous {
                     ui.set_crossing_pulse(true);
@@ -3632,6 +3734,9 @@ fn set_daemon_status(weak: &slint::Weak<AppWindow>, status: DaemonStatus) {
             }
         }
     });
+    if active_addrs_changed || fp_changed {
+        refresh_roster(weak);
+    }
 }
 
 /// Force a full-window repaint. Bumping the nonce changes the 1/255-alpha
@@ -3713,6 +3818,7 @@ fn spawn_repaint_guard(weak: slint::Weak<AppWindow>) {
 }
 
 fn set_daemon_offline(weak: &slint::Weak<AppWindow>, message: String) {
+    let active_addrs_changed = replace_active_session_addrs(&[]);
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
@@ -3732,6 +3838,9 @@ fn set_daemon_offline(weak: &slint::Weak<AppWindow>, message: String) {
             }
         }
     });
+    if active_addrs_changed {
+        refresh_roster(weak);
+    }
 }
 
 /// Multi-node grid state (Devices ▸ Multi-node grid). Persisted beside the
@@ -3837,66 +3946,89 @@ fn load_dark_mode() -> bool {
         .unwrap_or(true)
 }
 
+/// Generation of the latest grid-peer refresh. `refresh_grid_peers` runs its
+/// ListPeers/Identity/Config I/O on a worker thread so opening the grid (or
+/// startup) can never block first paint; a late worker from an older request
+/// must not overwrite the rows of a newer one.
+static GRID_PEERS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Publish the grid popup rows: this computer plus every pinned peer, each
-/// with its saved cell (or -1 when unplaced).
+/// with its saved cell (or -1 when unplaced). The blocking control/file work
+/// runs off the UI thread; the UI is updated asynchronously when it finishes.
 fn refresh_grid_peers(weak: &slint::Weak<AppWindow>, state: &Arc<Mutex<MeshState>>) {
-    let peers = match control_request(ControlRequest::ListPeers) {
-        Ok(ControlResponse::Peers(peers)) => peers,
-        _ => Vec::new(),
-    };
-    let own_fp = Identity::load_or_create(&data_dir())
-        .map(|identity| identity.fingerprint_hex())
-        .unwrap_or_default();
-    let own_name = kvm_core::Config::load(&data_dir().join("config.json"))
-        .map(|config| config.device_name)
-        .unwrap_or_else(|_| "This computer".to_owned());
-    let entries = state
-        .lock()
-        .ok()
-        .map(|guard| guard.entries.clone())
-        .unwrap_or_default();
-    let cell = |fingerprint: &str| -> (i32, i32) {
-        entries
-            .iter()
-            .find(|entry| entry.fingerprint == fingerprint)
-            .map(|entry| (entry.col, entry.row))
-            .unwrap_or((-1, -1))
-    };
-    let mut rows: Vec<GridPeer> = Vec::new();
-    if !own_fp.is_empty() {
-        let (col, row) = cell(&own_fp);
-        rows.push(GridPeer {
-            name: SharedString::from(own_name),
-            fingerprint: SharedString::from(own_fp.clone()),
-            col,
-            row,
-            is_self: true,
-        });
-    }
-    for peer in peers {
-        if peer.fingerprint_hex == own_fp {
-            continue;
-        }
-        let (col, row) = cell(&peer.fingerprint_hex);
-        let name = if peer.name.trim().is_empty() {
-            "Unnamed computer".to_owned()
-        } else {
-            peer.name.trim().to_owned()
-        };
-        rows.push(GridPeer {
-            name: SharedString::from(name),
-            fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
-            col,
-            row,
-            is_self: false,
-        });
-    }
+    let generation = GRID_PEERS_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
     let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = weak.upgrade() {
-            ui.set_grid_peers(ModelRc::new(VecModel::from(rows)));
-        }
-    });
+    let state = Arc::clone(state);
+    let spawned = std::thread::Builder::new()
+        .name("thekvm-grid-peers".into())
+        .spawn(move || {
+            let peers = match control_request(ControlRequest::ListPeers) {
+                Ok(ControlResponse::Peers(peers)) => peers,
+                _ => Vec::new(),
+            };
+            let own_fp = Identity::load_or_create(&data_dir())
+                .map(|identity| identity.fingerprint_hex())
+                .unwrap_or_default();
+            let own_name = kvm_core::Config::load(&data_dir().join("config.json"))
+                .map(|config| config.device_name)
+                .unwrap_or_else(|_| "This computer".to_owned());
+            let entries = state
+                .lock()
+                .ok()
+                .map(|guard| guard.entries.clone())
+                .unwrap_or_default();
+            let cell = |fingerprint: &str| -> (i32, i32) {
+                entries
+                    .iter()
+                    .find(|entry| entry.fingerprint == fingerprint)
+                    .map(|entry| (entry.col, entry.row))
+                    .unwrap_or((-1, -1))
+            };
+            let mut rows: Vec<GridPeer> = Vec::new();
+            if !own_fp.is_empty() {
+                let (col, row) = cell(&own_fp);
+                rows.push(GridPeer {
+                    name: SharedString::from(own_name),
+                    fingerprint: SharedString::from(own_fp.clone()),
+                    col,
+                    row,
+                    is_self: true,
+                });
+            }
+            for peer in peers {
+                if peer.fingerprint_hex == own_fp {
+                    continue;
+                }
+                let (col, row) = cell(&peer.fingerprint_hex);
+                let name = if peer.name.trim().is_empty() {
+                    "Unnamed computer".to_owned()
+                } else {
+                    peer.name.trim().to_owned()
+                };
+                rows.push(GridPeer {
+                    name: SharedString::from(name),
+                    fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
+                    col,
+                    row,
+                    is_self: false,
+                });
+            }
+            if GRID_PEERS_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_grid_peers(ModelRc::new(VecModel::from(rows)));
+                }
+            });
+        });
+    if let Err(error) = spawned {
+        ui_log(&format!(
+            "grid: peer refresh worker failed to spawn ({error})"
+        ));
+    }
 }
 
 /// Resolve display names/addresses + push the grid to every peer (and
@@ -4192,7 +4324,13 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
     let detail_fingerprint = first
         .map(|peer| peer.fingerprint_hex.clone())
         .unwrap_or_default();
-    let mut structured: Vec<TrustedPeer> = Vec::new();
+    let detail_active = if peer_linked_now(&detail_fingerprint, &detail_address) {
+        active_address_for_peer(&detail_fingerprint, &detail_address)
+    } else {
+        None
+    };
+    let detail_markup = address_styled_text(&detail_address, detail_active.as_deref());
+    set_details_peer_selection(&detail_fingerprint, &detail_address);
     let mut roster_cache: RosterRows = Vec::new();
     for peer in &peers {
         let name = if peer.name.trim().is_empty() {
@@ -4201,28 +4339,13 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
             peer.name.trim().to_owned()
         };
         roster_cache.push((
-            name.clone(),
+            name,
             peer.address.clone().unwrap_or_default(),
             peer.fingerprint_hex.clone(),
             peer.kind == kvm_core::ClientKind::Android,
             peer.pointer_speed,
             peer.scroll_speed,
         ));
-        structured.push(TrustedPeer {
-            name: SharedString::from(name),
-            address: SharedString::from(merged_display_address(
-                &peer.fingerprint_hex,
-                peer.address.as_deref().unwrap_or(""),
-            )),
-            fingerprint: SharedString::from(peer.fingerprint_hex.clone()),
-            is_android: peer.kind == kvm_core::ClientKind::Android,
-            // Live state is filled by refresh_roster, which runs right
-            // after this and on every link change.
-            connected: false,
-            active: false,
-            pointer_speed: i32::from(peer.pointer_speed),
-            scroll_speed: i32::from(peer.scroll_speed),
-        });
     }
     set_roster_peers(&roster_cache);
     refresh_roster(weak);
@@ -4231,10 +4354,12 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_peer_list(SharedString::from(text));
-                ui.set_trusted_peers(ModelRc::new(VecModel::from(structured)));
+                // Live connected/active rows come from refresh_roster; do not
+                // overwrite them here with a disconnected snapshot.
                 ui.set_trusted_peers_advanced(SharedString::from(advanced));
                 ui.set_details_peer_name(SharedString::from(detail_name));
                 ui.set_details_peer_address(SharedString::from(detail_address));
+                ui.set_details_peer_address_markup(detail_markup);
                 ui.set_details_peer_fingerprint(SharedString::from(detail_fingerprint));
             }
         }
@@ -6885,12 +7010,14 @@ fn set_peer_address_field(weak: &slint::Weak<AppWindow>, address: &str) {
 /// X11 an empty `_NET_WM_ICON`. Setting the icon directly on the native
 /// window once it exists works identically on both platforms.
 fn apply_window_icon() {
-    let Some((rgba, width, height)) = crate::tray::logo_rgba() else {
-        return;
-    };
     let _ = std::thread::Builder::new()
         .name("thekvm-window-icon".into())
         .spawn(move || {
+            // PNG decode is CPU work: keep it off the UI thread even though
+            // the native window install already runs on this worker.
+            let Some((rgba, width, height)) = crate::tray::logo_rgba() else {
+                return;
+            };
             #[cfg(target_os = "linux")]
             linux_window_icon::install(&rgba, width, height);
             #[cfg(target_os = "windows")]
@@ -8037,6 +8164,112 @@ fn session_peer_fp() -> Option<String> {
     let guard = slot.lock().ok()?;
     guard.clone()
 }
+
+/// Active inbound-session endpoint addresses keyed by lowercase peer
+/// fingerprint. The daemon's `Status.sessions` carries every live inbound
+/// link (including the station-side half of a two-way link); each row needs
+/// its own active address so multiple simultaneous peers never steal one
+/// another's underline. Replaced as a whole on each status poll and cleared
+/// on daemon offline / empty sessions.
+static ACTIVE_SESSION_ADDRS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn active_session_addrs_slot() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    ACTIVE_SESSION_ADDRS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Replace the active-session address map from one status snapshot. Returns
+/// true when the map actually changed so callers can refresh models only on
+/// real link/endpoint transitions.
+fn replace_active_session_addrs(sessions: &[kvm_protocol::control::ActiveSession]) -> bool {
+    let mut next = std::collections::HashMap::new();
+    for session in sessions {
+        let key = session.fingerprint_hex.trim().to_ascii_lowercase();
+        let address = session.address.trim();
+        if !key.is_empty() && !address.is_empty() {
+            next.entry(key).or_insert_with(|| address.to_owned());
+        }
+    }
+    if let Ok(mut slot) = active_session_addrs_slot().lock() {
+        if *slot == next {
+            return false;
+        }
+        *slot = next;
+        true
+    } else {
+        false
+    }
+}
+
+/// The address currently carrying the link for `fingerprint`, if known.
+/// Status sessions are authoritative and handle multiple peers; the legacy
+/// single-session fingerprint match remains as the fallback for outbound
+/// children whose peer fingerprint was learned from the active session.
+fn active_session_addr_for(fingerprint: &str) -> Option<String> {
+    let key = fingerprint.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(address) = active_session_addrs_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.get(&key).cloned())
+    {
+        if !address.trim().is_empty() {
+            return Some(address);
+        }
+    }
+    let session_fp = session_peer_fp()?;
+    if session_fp.trim().is_empty() || !session_fp.trim().eq_ignore_ascii_case(&key) {
+        return None;
+    }
+    session_peer_addr().filter(|address| !address.trim().is_empty())
+}
+
+/// Row-facing active endpoint lookup: the status-session map / legacy
+/// fingerprint match first, then the dialed address when the peer is linked
+/// by address alone (before any session fingerprint is known).
+fn active_address_for_peer(fingerprint: &str, address: &str) -> Option<String> {
+    if let Some(address) = active_session_addr_for(fingerprint) {
+        return Some(address);
+    }
+    let linked_fp = session_peer_fp().unwrap_or_default();
+    if !linked_fp.trim().is_empty() {
+        return None;
+    }
+    let linked_addr = session_peer_addr()?;
+    let linked_addr = linked_addr.trim();
+    if linked_addr.is_empty() {
+        return None;
+    }
+    address
+        .split(" | ")
+        .map(str::trim)
+        .find(|part| part.eq_ignore_ascii_case(linked_addr))
+        .map(str::to_owned)
+}
+
+/// Selection currently shown on the details card: (lowercase fingerprint,
+/// merged display address). Refreshed on roster/link transitions so the
+/// fallback row's active-address underline cannot go stale on disconnect.
+static DETAILS_PEER_SELECTION: std::sync::OnceLock<Mutex<Option<(String, String)>>> =
+    std::sync::OnceLock::new();
+
+fn details_peer_selection_slot() -> &'static Mutex<Option<(String, String)>> {
+    DETAILS_PEER_SELECTION.get_or_init(|| Mutex::new(None))
+}
+
+fn set_details_peer_selection(fingerprint: &str, address: &str) {
+    if let Ok(mut slot) = details_peer_selection_slot().lock() {
+        let key = fingerprint.trim().to_ascii_lowercase();
+        if key.is_empty() && address.trim().is_empty() {
+            *slot = None;
+        } else {
+            *slot = Some((key, address.trim().to_owned()));
+        }
+    }
+}
 fn set_roster_discovered(found: &[(String, String, String, bool, u8, u8)]) {
     if let Ok(mut guard) = roster_discovered_slot().lock() {
         *guard = found.to_vec();
@@ -8098,11 +8331,8 @@ fn merged_display_address(fingerprint: &str, base: &str) -> String {
     let mut extra = discovered_addrs_for(fingerprint);
     // The live session's dialed/dial-back address can be the other network
     // (e.g. book says LAN, link came up over Tailscale): show both.
-    if let (Some(fp), Some(addr)) = (session_peer_fp(), session_peer_addr()) {
-        if !fp.is_empty()
-            && fp.eq_ignore_ascii_case(fingerprint.trim())
-            && !addr.trim().is_empty()
-        {
+    if let Some(addr) = active_session_addr_for(fingerprint) {
+        if !addr.trim().is_empty() {
             extra.push(addr);
         }
     }
@@ -8112,6 +8342,143 @@ fn merged_display_address(fingerprint: &str, base: &str) -> String {
     } else {
         merged
     }
+}
+
+/// Host part of a `host:port` address for active-address matching. Handles
+/// bracketed IPv6 (`[fe80::1]:42110` -> `[fe80::1]`), keeps a bare IPv6
+/// literal intact (more than one colon, no port), and strips the port from
+/// one-colon IPv4/hostname endpoints.
+fn address_host(address: &str) -> &str {
+    let address = address.trim();
+    if let Some(rest) = address.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &address[..end + 2];
+        }
+        return address;
+    }
+    if address.matches(':').count() == 1 {
+        if let Some((host, _port)) = address.rsplit_once(':') {
+            return host;
+        }
+    }
+    address
+}
+
+/// Escape text so Slint's markdown parser renders it verbatim. CommonMark
+/// lets a backslash escape every ASCII punctuation character; escaping all
+/// of them also neutralises accidental emphasis, links, HTML tags, list
+/// markers and entity references in hostnames/addresses.
+fn escape_markdown_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_punctuation() {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Markdown with the active endpoint underlined, or None when there is
+/// nothing to highlight (no active endpoint, or the active endpoint does
+/// not match any listed address; disconnected/unknown rows stay plain).
+/// Connected single-address rows also underline their live endpoint so
+/// every connected device shows the exact address in use. Matching prefers
+/// an exact case-insensitive address match, then falls back to the host
+/// part so a DHCP/port variation still underlines the endpoint the link
+/// actually uses.
+fn underlined_address_markup(joined: &str, active: Option<&str>) -> Option<String> {
+    let active = active?.trim();
+    if active.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = joined
+        .split(" | ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let active_host = address_host(active);
+    let matched = parts
+        .iter()
+        .position(|part| part.eq_ignore_ascii_case(active))
+        .or_else(|| {
+            parts
+                .iter()
+                .position(|part| address_host(part).eq_ignore_ascii_case(active_host))
+        })?;
+    let mut markup = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            // Escaped pipe renders as the literal " | " separator.
+            markup.push_str(" \\| ");
+        }
+        let escaped = escape_markdown_text(part);
+        if index == matched {
+            markup.push_str("<u>");
+            markup.push_str(&escaped);
+            markup.push_str("</u>");
+        } else {
+            markup.push_str(&escaped);
+        }
+    }
+    Some(markup)
+}
+
+/// Build the styled-text property for one address row. Plain text when there
+/// is no active endpoint to underline (including every disconnected row and
+/// every malformed-markdown fallback); markdown only when a real highlight
+/// was produced. An empty address keeps the historical em-dash placeholder.
+fn address_styled_text(joined: &str, active: Option<&str>) -> slint::StyledText {
+    if joined.trim().is_empty() {
+        return slint::StyledText::from_plain_text("—");
+    }
+    match underlined_address_markup(joined, active) {
+        Some(markup) => slint::StyledText::from_markdown(&markup)
+            .unwrap_or_else(|_| slint::StyledText::from_plain_text(joined)),
+        None => slint::StyledText::from_plain_text(joined),
+    }
+}
+
+/// True when `fingerprint` (or, before any session fingerprint is known, the
+/// exact endpoint) matches the linked peer described by the live globals.
+/// Reused by the details fallback row so its underline follows link state.
+fn peer_linked_now(fingerprint: &str, address: &str) -> bool {
+    if !SESSION_VERIFIED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let linked_fp = session_peer_fp().unwrap_or_default();
+    let linked_addr = session_peer_addr().unwrap_or_default();
+    if !linked_fp.trim().is_empty() {
+        if fingerprint.trim().eq_ignore_ascii_case(linked_fp.trim()) {
+            return true;
+        }
+    } else if !linked_addr.trim().is_empty()
+        && address
+            .split(" | ")
+            .any(|part| part.trim().eq_ignore_ascii_case(linked_addr.trim()))
+    {
+        return true;
+    }
+    active_session_addrs_slot()
+        .lock()
+        .ok()
+        .is_some_and(|slot| slot.contains_key(&fingerprint.trim().to_ascii_lowercase()))
+}
+
+/// Details-card address markup for the selection stored above, recomputed
+/// whenever the roster refreshes so disconnects remove the underline and a
+/// newly-live link adds it without requiring another details click.
+fn details_peer_markup() -> Option<slint::StyledText> {
+    let (fingerprint, address) = details_peer_selection_slot().lock().ok()?.clone()?;
+    let active = if peer_linked_now(&fingerprint, &address) {
+        active_address_for_peer(&fingerprint, &address)
+    } else {
+        None
+    };
+    Some(address_styled_text(&address, active.as_deref()))
 }
 
 /// This computer's display addresses `(joined "ip:port | ip:port",
@@ -8247,13 +8614,18 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
         .iter()
         .enumerate()
         .filter(|(_, (_, addr, fp, android, ..))| !*android && verified && is_linked(addr, fp))
-        .map(|(index, (name, addr, fp, ..))| ConnectedPeer {
-            name: SharedString::from(name.clone()),
-            address: SharedString::from(merged_display_address(fp, addr)),
-            number: (index + 1) as i32,
-            fingerprint: SharedString::from(fp.clone()),
-            driving: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
-                && is_linked(addr, fp),
+        .map(|(index, (name, addr, fp, ..))| {
+            let joined = merged_display_address(fp, addr);
+            let active = active_address_for_peer(fp, &joined);
+            ConnectedPeer {
+                name: SharedString::from(name.clone()),
+                address: SharedString::from(joined.clone()),
+                address_markup: address_styled_text(&joined, active.as_deref()),
+                number: (index + 1) as i32,
+                fingerprint: SharedString::from(fp.clone()),
+                driving: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
+                    && is_linked(addr, fp),
+            }
         })
         .collect();
     // Android controllers: unnumbered dash rows of "name – address"
@@ -8270,19 +8642,32 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
     // changes (see the call sites), never per frame.
     let trusted_models: Vec<TrustedPeer> = trusted
         .iter()
-        .map(|(name, addr, fp, android, pointer, scroll)| TrustedPeer {
-            name: SharedString::from(name.clone()),
-            address: SharedString::from(merged_display_address(fp, addr)),
-            fingerprint: SharedString::from(fp.clone()),
-            is_android: *android,
-            connected: verified && is_linked(addr, fp),
-            // The cursor light: bullseye only while driving THIS peer now.
-            active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
-                && is_linked(addr, fp),
-            pointer_speed: i32::from(*pointer),
-            scroll_speed: i32::from(*scroll),
+        .map(|(name, addr, fp, android, pointer, scroll)| {
+            let joined = merged_display_address(fp, addr);
+            let connected = verified && is_linked(addr, fp);
+            // Underline only on a live verified row; disconnected rows stay
+            // plain text no matter which address was last dialed.
+            let active = if connected {
+                active_address_for_peer(fp, &joined)
+            } else {
+                None
+            };
+            TrustedPeer {
+                name: SharedString::from(name.clone()),
+                address: SharedString::from(joined.clone()),
+                address_markup: address_styled_text(&joined, active.as_deref()),
+                fingerprint: SharedString::from(fp.clone()),
+                is_android: *android,
+                connected,
+                // The cursor light: bullseye only while driving THIS peer now.
+                active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
+                    && is_linked(addr, fp),
+                pointer_speed: i32::from(*pointer),
+                scroll_speed: i32::from(*scroll),
+            }
         })
         .collect();
+    let details_markup = details_peer_markup();
     let _ = slint::invoke_from_event_loop({
         let weak = weak.clone();
         move || {
@@ -8291,6 +8676,9 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
                 ui.set_connected_peers(ModelRc::new(VecModel::from(connected_peers)));
                 ui.set_connected_androids(ModelRc::new(VecModel::from(connected_androids)));
                 ui.set_trusted_peers(ModelRc::new(VecModel::from(trusted_models)));
+                if let Some(markup) = details_markup {
+                    ui.set_details_peer_address_markup(markup);
+                }
                 // ModelRc is built on the UI thread (Rc is not Send).
                 let to_model = |values: Vec<String>| -> slint::ModelRc<slint::SharedString> {
                     slint::ModelRc::new(slint::VecModel::from(
@@ -8469,17 +8857,43 @@ fn grant_daemon_x_access() {
     }
 }
 
+/// Interface enumeration / default-route probing can block for a while on a
+/// slow or newly waking network adapter; never run it on the UI/first-paint
+/// thread and never stack overlapping probes.
+static LOCAL_ADDRESS_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn set_local_address_direct(weak: &slint::Weak<AppWindow>) {
-    let (display, _) = local_display_addresses(kvm_protocol::DEFAULT_PORT);
-    let address = SharedString::from(display);
-    let _ = slint::invoke_from_event_loop({
-        let weak = weak.clone();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_local_address(address.clone());
-            }
-        }
-    });
+    if LOCAL_ADDRESS_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let weak = weak.clone();
+    let spawned = std::thread::Builder::new()
+        .name("thekvm-local-address".into())
+        .spawn(move || {
+            let (display, _) = local_display_addresses(kvm_protocol::DEFAULT_PORT);
+            LOCAL_ADDRESS_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            let address = SharedString::from(display);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_local_address(address);
+                }
+            });
+        });
+    if let Err(error) = spawned {
+        LOCAL_ADDRESS_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        ui_log(&format!(
+            "local address: worker thread failed to spawn ({error})"
+        ));
+    }
 }
 /// Monotonic ids for code checks; see PendingPair.generation.
 static PAIRING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10451,10 +10865,11 @@ fn peer_fingerprint(conn: &quinn::Connection) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        autoconnect_banned, ban_autoconnect_permanent, clear_autoconnect_ban, dialable_host_port,
+        active_session_addr_for, address_host, address_styled_text, autoconnect_banned,
+        ban_autoconnect_permanent, clear_autoconnect_ban, dialable_host_port,
         edge_choice_from_index, edge_choice_index, edge_name, keep_live_epoch, legacy_auto_peer,
         mode_mismatch_guidance, pair_status_text, parse_ban_epoch, reciprocal_peer_side,
-        should_dial_back,
+        replace_active_session_addrs, should_dial_back, underlined_address_markup,
     };
     use kvm_core::{DoubleEdgeStyle, EdgeMode};
 
@@ -10791,5 +11206,119 @@ mod tests {
             super::order_local_addresses(None, vec![other, lan]),
             vec![other, lan]
         );
+    }
+
+    #[test]
+    fn address_host_handles_ipv4_hostname_and_bracketed_ipv6() {
+        assert_eq!(address_host("192.168.1.12:42110"), "192.168.1.12");
+        assert_eq!(address_host(" 100.80.29.41:42110 "), "100.80.29.41");
+        assert_eq!(address_host("mint.local:42120"), "mint.local");
+        assert_eq!(address_host("[fe80::1]:42110"), "[fe80::1]");
+        assert_eq!(address_host("fe80::1"), "fe80::1");
+        assert_eq!(address_host(""), "");
+    }
+
+    #[test]
+    fn active_address_underlines_matching_endpoint() {
+        let joined = "192.168.1.12:42110 | 100.80.29.41:42110";
+        // No highlight when disconnected / no active endpoint.
+        assert_eq!(underlined_address_markup(joined, None), None);
+        assert_eq!(underlined_address_markup(joined, Some("  ")), None);
+        // Exact active match underlines the surviving endpoint and escapes
+        // every punctuation char so rendered text is byte-for-byte correct.
+        let markup = underlined_address_markup(joined, Some("100.80.29.41:42110")).unwrap();
+        assert_eq!(
+            markup,
+            r"192\.168\.1\.12\:42110 \| <u>100\.80\.29\.41\:42110</u>"
+        );
+        assert!(slint::StyledText::from_markdown(&markup).is_ok());
+        // Connected single-address rows underline their live endpoint too
+        // (every connected device shows the exact address in use).
+        assert_eq!(
+            underlined_address_markup("192.168.1.12:42110", Some("192.168.1.12:42110")),
+            Some(r"<u>192\.168\.1\.12\:42110</u>".to_owned())
+        );
+        assert_eq!(
+            underlined_address_markup("192.168.1.12:42110", Some("10.0.0.9:42110")),
+            None
+        );
+        // Port variation still matches the same host.
+        assert_eq!(
+            underlined_address_markup(joined, Some("192.168.1.12:50000")),
+            Some(r"<u>192\.168\.1\.12\:42110</u> \| 100\.80\.29\.41\:42110".to_owned())
+        );
+        // IPv6 brackets are not split at the internal colons.
+        let v6 = "[fe80::1]:42110 | [fd00::2]:42110";
+        let v6_markup = underlined_address_markup(v6, Some("[fd00::2]:9999")).unwrap();
+        assert!(v6_markup.starts_with(r"\[fe80\:\:1\]\:42110 \| <u>\[fd00\:\:2\]\:42110</u>"), "{v6_markup}");
+        assert!(slint::StyledText::from_markdown(&v6_markup).is_ok());
+        // Markdown-sensitive punctuation in a hostname is escaped and parses.
+        let odd = "host_name:42110 | 10.0.0.1:42110";
+        let odd_markup = underlined_address_markup(odd, Some("10.0.0.1:42110")).unwrap();
+        assert_eq!(
+            odd_markup,
+            r"host\_name\:42110 \| <u>10\.0\.0\.1\:42110</u>"
+        );
+        assert!(slint::StyledText::from_markdown(&odd_markup).is_ok());
+    }
+
+    #[test]
+    fn address_styled_text_stays_plain_without_a_highlight() {
+        let joined = "192.168.1.12:42110 | 100.80.29.41:42110";
+        // Disconnected rows are plain text, never markdown.
+        assert_eq!(
+            address_styled_text(joined, None),
+            slint::StyledText::from_plain_text(joined)
+        );
+        assert_eq!(
+            address_styled_text("", None),
+            slint::StyledText::from_plain_text("—")
+        );
+        // Connected single-address rows get the parsed underline markup too.
+        let single = "192.168.1.12:42110";
+        assert_eq!(
+            address_styled_text(single, Some(single)),
+            slint::StyledText::from_markdown(r"<u>192\.168\.1\.12\:42110</u>").unwrap()
+        );
+        // Unmatched/invalid active addresses stay plain.
+        assert_eq!(
+            address_styled_text(single, Some("10.0.0.9:42110")),
+            slint::StyledText::from_plain_text(single)
+        );
+        // Multi-address connected rows get the parsed underline markup.
+        let markup = underlined_address_markup(joined, Some("100.80.29.41:42110")).unwrap();
+        assert_eq!(
+            address_styled_text(joined, Some("100.80.29.41:42110")),
+            slint::StyledText::from_markdown(&markup).unwrap()
+        );
+    }
+
+    #[test]
+    fn active_session_addresses_are_tracked_per_fingerprint() {
+        let fp = "ab".repeat(32);
+        let session = kvm_protocol::control::ActiveSession {
+            fingerprint_hex: fp.to_ascii_uppercase(),
+            node_name: "peer".into(),
+            address: "100.80.29.41:42110".into(),
+            link_id: Some(7),
+            kind: kvm_core::ClientKind::Desktop,
+            input_events: 0,
+            driving: false,
+            last_input_age_ms: None,
+        };
+        assert!(replace_active_session_addrs(&[session.clone()]));
+        assert_eq!(
+            active_session_addr_for(&fp).as_deref(),
+            Some("100.80.29.41:42110")
+        );
+        assert_eq!(
+            super::merged_display_address(&fp, "192.168.1.12:42110"),
+            "192.168.1.12:42110 | 100.80.29.41:42110"
+        );
+        // Same snapshot is a no-op (no roster churn every poll).
+        assert!(!replace_active_session_addrs(&[session]));
+        // Empty sessions / daemon offline clear the map.
+        assert!(replace_active_session_addrs(&[]));
+        assert_eq!(active_session_addr_for(&fp), None);
     }
 }

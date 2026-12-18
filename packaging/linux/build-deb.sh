@@ -33,8 +33,10 @@ install -m 0755 in/kvm-ui "$ROOT/usr/bin/kvm-ui"
 cat > "$ROOT/lib/systemd/system/thekvmd.service" <<'EOF'
 [Unit]
 Description=TheKVM cross-OS KVM receiver daemon
-After=network-online.target systemd-udev-settle.service
-Wants=network-online.target
+# Start immediately at boot/login: no wait for network-online or the
+# deprecated systemd-udev-settle (which can stall for up to 2 minutes).
+After=local-fs.target systemd-modules-load.service systemd-udevd.service
+Wants=network.target
 ConditionPathExists=/dev/uinput
 
 [Service]
@@ -46,9 +48,9 @@ ExecStart=/usr/bin/kvm-daemon serve
 Restart=always
 RestartSec=1
 # Input latency is the product: strongest scheduling position short of
-# a process-wide RT class (nice -15, OOM -900, max CPU/IO weight), with
+# a process-wide RT class (nice -20, OOM -900, max CPU/IO weight), with
 # CAP_SYS_NICE ambient so the capture thread can take SCHED_FIFO 1.
-Nice=-15
+Nice=-20
 OOMScoreAdjust=-900
 CPUWeight=10000
 IOWeight=10000
@@ -71,8 +73,8 @@ EOF
 cat > "$ROOT/lib/systemd/system/thekvm-agent.service" <<'EOF'
 [Unit]
 Description=TheKVM physical input controller agent
-After=network-online.target thekvmd.service
-Wants=network-online.target
+After=network.target thekvmd.service
+Wants=network.target
 
 [Service]
 Type=simple
@@ -83,7 +85,7 @@ Environment=THEKVM_DATA_DIR=/var/lib/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
-Nice=-15
+Nice=-20
 OOMScoreAdjust=-900
 CPUWeight=10000
 IOWeight=10000
@@ -114,6 +116,9 @@ Environment=THEKVM_DATA_DIR=%h/.local/share/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
+# The installer grants /usr/bin/kvm-daemon CAP_SYS_NICE as a file
+# capability, so the daemon's in-process raise_priority() and capture
+# thread escalation (nice -20 / SCHED_FIFO) work in the desktop session.
 CPUWeight=10000
 IOWeight=10000
 NoNewPrivileges=yes
@@ -169,7 +174,7 @@ Version: $VER
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: libc6 (>= 2.34), libfontconfig1 (>= 2.13), libayatana-appindicator3-1 | libappindicator3-1
+Depends: libc6 (>= 2.34), libfontconfig1 (>= 2.13), libayatana-appindicator3-1 | libappindicator3-1, libcap2-bin
 Maintainer: TheKVM project
 Homepage: https://github.com/xyzyt010/thekvm
 Description: Cross-OS software KVM over QUIC
@@ -224,6 +229,15 @@ case "$1" in
     done
 
     install -d -o thekvm -g thekvm -m 0770 /var/lib/thekvm
+
+    # CAP_SYS_NICE lets the desktop UI and user-session controller agents
+    # take nice -20 / SCHED_FIFO even though they are launched outside
+    # systemd units; re-applied on every upgrade because dpkg replaces the
+    # file (and its xattrs). Best effort on filesystems without xattrs.
+    if command -v setcap >/dev/null 2>&1; then
+        setcap cap_sys_nice+ep /usr/bin/kvm-daemon 2>/dev/null || true
+        setcap cap_sys_nice+ep /usr/bin/kvm-ui 2>/dev/null || true
+    fi
 
     # Station-side edge control runs as the desktop user (thekvm group) and
     # reads the system identity and peer book to dial with the trusted

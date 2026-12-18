@@ -692,6 +692,31 @@ pub fn backend_census() -> (u64, u64, u64, u64, u64, u64, u64) {
     )
 }
 
+/// Which census bucket an own-injector arrival belongs to while local
+/// capture is running:
+/// - grabbed: the peer drove into our own outbound suppression grab, the
+///   divert/auto-yield signal (`inbound_while_driving_count`);
+/// - ungrabbed: the peer is driving THIS machine through our receiver
+///   injector while local capture is passive — the native-reclaim echo
+///   signal (`inbound_echo_count`). Kept in a separate counter so the
+///   round-16 regression (own injector noise counted into the divert
+///   baseline while a crossing is opening) can never return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnEventCensus {
+    Diverted,
+    Echo,
+}
+
+/// Pure bucket selector for an own-injector arrival (see
+/// [`OwnEventCensus`]).
+pub fn own_event_census(grab_active: bool) -> OwnEventCensus {
+    if grab_active {
+        OwnEventCensus::Diverted
+    } else {
+        OwnEventCensus::Echo
+    }
+}
+
 /// Inbound-while-driving signal for the topology child's auto-yield:
 /// peer-injected arrivals observed while our own drive holds the local
 /// suppression. Linux counts own-uinput arrivals diverted by the XI grab;
@@ -704,6 +729,32 @@ pub fn backend_census() -> (u64, u64, u64, u64, u64, u64, u64) {
 #[cfg(target_os = "windows")]
 pub fn inbound_while_driving_count() -> u64 {
     win32_hooks::inbound_echo_count()
+}
+
+/// Inbound peer-echo census for native-presence reclaim while local
+/// capture is NOT holding a suppression grab. Linux counts own-injector
+/// arrivals seen by the passive capture backend (X11 raw events from our
+/// virtual uinput slaves / absolute pointer, evdev reports from our
+/// virtual mouse/keyboard); Windows uses the same tagged hook echo count
+/// as [`inbound_while_driving_count`]. Consumed only by `NativeReclaim`,
+/// never by the outbound auto-yield path.
+#[cfg(target_os = "windows")]
+pub fn inbound_echo_count() -> u64 {
+    win32_hooks::inbound_echo_count()
+}
+
+/// Linux half of [`inbound_echo_count`]: own-injector arrivals observed
+/// while local capture is ungrabbed (see OwnEventCensus).
+#[cfg(target_os = "linux")]
+pub fn inbound_echo_count() -> u64 {
+    crate::x11_capture::inbound_echo_count()
+        .saturating_add(crate::evdev_capture::inbound_echo_count())
+}
+
+/// Platforms without a passive own-injector census report no echo.
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+pub fn inbound_echo_count() -> u64 {
+    0
 }
 
 /// Relay setters for capture running in a SYSTEM helper process (see
@@ -5996,5 +6047,21 @@ mod session_tests {
         // Unset in the test harness environment; a set-but-unknown value
         // must also read as automatic, never as an error.
         let _ = capture_override;
+    }
+
+    #[test]
+    fn own_injector_census_splits_grabbed_divert_from_ungrabbed_echo() {
+        use super::{own_event_census, OwnEventCensus};
+        // Grabbed own-injector arrivals feed the outbound auto-yield
+        // divert counter (unchanged round-16 semantics).
+        assert_eq!(own_event_census(true), OwnEventCensus::Diverted);
+        // Ungrabbed own-injector arrivals are peer echo for native
+        // reclaim: they must never enter the divert counter.
+        assert_eq!(own_event_census(false), OwnEventCensus::Echo);
+        assert_ne!(
+            own_event_census(false),
+            own_event_census(true),
+            "native-reclaim echo and auto-yield divert must stay separate buckets"
+        );
     }
 }

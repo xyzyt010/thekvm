@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ system splash screen: brand background + launcher icon.
+         MainActivity switches to Theme.TheKVM before super.onCreate(), and the
+         system dismisses the splash as soon as the first frame is drawn. -->
+    <style name="Theme.TheKVM.Starting" parent="Theme.TheKVM">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:windowSplashScreenBackground">@color/bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="android:windowSplashScreenAnimationDuration">200</item>
+    </style>
+</resources>

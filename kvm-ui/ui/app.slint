@@ -165,6 +165,28 @@ export global Theme {
     out property <color> dot-idle: dark ? #8a8f98 : #8d949c;
 }
 
+// Cursor indicator used by every device row/tile: a crisp 12px grey ring
+// with a clear gap and, when active, a centered 5px inner dot. The ring
+// stays hollow when inactive; no filled outer circle, no green.
+component CursorDot inherits Rectangle {
+    in property <bool> active: false;
+    width: 12px;
+    height: 12px;
+    border-radius: 6px;
+    background: transparent;
+    border-color: Theme.dot-idle;
+    border-width: 1.5px;
+    Rectangle {
+        width: 5px;
+        height: 5px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2.5px;
+        background: Theme.dot-active;
+        visible: root.active;
+    }
+}
+
 struct GridPeer {
     name: string,
     fingerprint: string,
@@ -178,6 +200,9 @@ struct GridPeer {
 struct TrustedPeer {
     name: string,
     address: string,
+    // Pre-built StyledText of the address row, with the currently active
+    // host:port underlined only while this peer is connected.
+    address-markup: styled-text,
     fingerprint: string,
     // Android controllers are not computers: the Connect page lists
     // them separately (and only while connected).
@@ -185,7 +210,7 @@ struct TrustedPeer {
     // True while this peer has a live verified link.
     connected: bool,
     // True while THIS computer is driving that peer right now: the only
-    // state that lights its dot green. Linked-but-idle stays grey.
+    // state that fills its bullseye inner dot.
     active: bool,
     // Per-peer speed sliders (1..=10; 5 = native 1.0x). Either machine
     // may change them; the last change wins on both sides.
@@ -199,10 +224,12 @@ struct TrustedPeer {
 struct ConnectedPeer {
     name: string,
     address: string,
+    // StyledText variant carrying the active-address underline.
+    address-markup: styled-text,
     number: int,
     fingerprint: string,
     // True while THIS computer is actively driving that peer. The row
-    // dot is green then and static grey otherwise (see Theme.dot-active).
+    // bullseye inner dot is visible then and hollow otherwise.
     driving: bool,
 }
 
@@ -2086,6 +2113,7 @@ export component AppWindow inherits Window {
     in-out property <string> settings-section: "devices";
     in-out property <string> details-peer-name: "";
     in-out property <string> details-peer-address: "";
+    in-out property <styled-text> details-peer-address-markup;
     in-out property <string> details-peer-fingerprint: "";
     // True while a scan is in flight.
     in-out property <bool> discovery-scanning: false;
@@ -2653,24 +2681,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 20px;
                             height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                background: transparent;
-                                border-color: Theme.dot-idle;
-                                border-width: 1.5px;
-                                Rectangle {
-                                    width: parent.width * 0.42;
-                                    height: parent.width * 0.42;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: self.width / 2;
-                                    background: Theme.dot-active;
-                                    visible: root.local-cursor-active;
-                                }
+                            CursorDot {
+                                x: 4px;
+                                y: 14px;
+                                active: root.local-cursor-active;
                             }
                         }
                         Text {
@@ -2687,7 +2701,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "This computer – " + (root.device-name == "" ? "…" : root.device-name) + " – " + (root.local-address == "" ? "…" : root.local-address);
                             color: Theme.text-2;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 400;
                             overflow: elide;
                             vertical-alignment: center;
@@ -2706,26 +2720,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 20px;
                             height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                // Green only while this computer is driving
-                                // that peer; every other computer is grey.
-                                background: transparent;
-                                border-color: Theme.dot-idle;
-                                border-width: 1.5px;
-                                Rectangle {
-                                    width: parent.width * 0.42;
-                                    height: parent.width * 0.42;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: self.width / 2;
-                                    background: Theme.dot-active;
-                                    visible: peer.driving;
-                                }
+                            CursorDot {
+                                x: 4px;
+                                y: 14px;
+                                active: peer.driving;
                             }
                         }
                         Text {
@@ -2742,7 +2740,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: peer.name == "" ? "Unnamed computer" : peer.name;
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 400;
                             overflow: elide;
                             vertical-alignment: center;
@@ -2753,17 +2751,17 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "–";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 600;
                             vertical-alignment: center;
                         }
-                        Text {
+                        StyledText {
                             height: parent.height;
-                            text: peer.address;
-                            color: Theme.faint;
-                            font-size: 16px;
-                            overflow: elide;
+                            text: peer.address-markup;
+                            default-color: Theme.faint;
+                            default-font-size: 17px;
                             horizontal-stretch: 1;
+                            horizontal-alignment: left;
                             vertical-alignment: center;
                         }
                     }
@@ -2777,26 +2775,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 20px;
                             height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                // Filled while this machine drives any peer,
-                                // hollow grey when the cursor is elsewhere.
-                                background: transparent;
-                                border-color: Theme.dot-idle;
-                                border-width: 1.5px;
-                                Rectangle {
-                                    width: parent.width * 0.42;
-                                    height: parent.width * 0.42;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: self.width / 2;
-                                    background: Theme.dot-active;
-                                    visible: root.outbound-driving;
-                                }
+                            CursorDot {
+                                x: 4px;
+                                y: 14px;
+                                active: root.outbound-driving;
                             }
                         }
                         Text {
@@ -2813,7 +2795,7 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: root.linked-peer-name == "" ? "Connected computer" : root.linked-peer-name;
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 400;
                             vertical-alignment: center;
                         }
@@ -2821,17 +2803,17 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             text: "–";
                             color: Theme.muted;
-                            font-size: 16px;
+                            font-size: 17px;
                             font-weight: 600;
                             vertical-alignment: center;
                         }
-                        Text {
+                        StyledText {
                             height: parent.height;
-                            text: root.details-peer-address;
-                            color: Theme.faint;
-                            font-size: 16px;
-                            overflow: elide;
+                            text: root.details-peer-address-markup;
+                            default-color: Theme.faint;
+                            default-font-size: 17px;
                             horizontal-stretch: 1;
+                            horizontal-alignment: left;
                             vertical-alignment: center;
                         }
                     }
@@ -3204,24 +3186,10 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 20px;
                             height: 40px;
-                            Rectangle {
-                                x: 0px;
-                                y: 15px;
-                                width: 10px;
-                                height: 10px;
-                                border-radius: 5px;
-                                background: transparent;
-                                border-color: Theme.dot-idle;
-                                border-width: 1.5px;
-                                Rectangle {
-                                    width: parent.width * 0.42;
-                                    height: parent.width * 0.42;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: self.width / 2;
-                                    background: Theme.dot-active;
-                                    visible: root.local-cursor-active;
-                                }
+                            CursorDot {
+                                x: 4px;
+                                y: 14px;
+                                active: root.local-cursor-active;
                             }
                         }
                         Text {
@@ -3358,37 +3326,23 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 height: parent.height;
                                 spacing: 6px;
-                                Text {
+                                StyledText {
                                     height: parent.height;
-                                    text: peer.address == "" ? "—" : peer.address;
-                                    color: Theme.text-2;
-                                    font-size: 17px;
-                                    overflow: elide;
+                                    text: peer.address-markup;
+                                    default-color: Theme.text-2;
+                                    default-font-size: 17px;
                                     horizontal-alignment: left;
                                     vertical-alignment: center;
                                 }
-                                // Cursor light: green only on the computer
-                                // holding the pointer, static grey elsewhere.
+                                // Cursor light: bullseye inner dot only on
+                                // the computer holding the pointer, hollow
+                                // grey ring elsewhere.
                                 Rectangle {
-                                    width: 8px;
+                                    width: 12px;
                                     height: parent.height;
-                                    Rectangle {
-                                        y: (parent.height - 8px) / 2;
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 4px;
-                                        background: transparent;
-                                        border-color: Theme.dot-idle;
-                                        border-width: 1.5px;
-                                        Rectangle {
-                                            width: parent.width * 0.42;
-                                            height: parent.width * 0.42;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            border-radius: self.width / 2;
-                                            background: Theme.dot-active;
-                                            visible: peer.active;
-                                        }
+                                    CursorDot {
+                                        y: (parent.height - 12px) / 2;
+                                        active: peer.active;
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
@@ -4399,37 +4353,23 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 height: parent.height;
                                 spacing: 6px;
-                                Text {
+                                StyledText {
                                     height: parent.height;
-                                    text: peer.address == "" ? "—" : peer.address;
-                                    color: Theme.text-2;
-                                    font-size: 17px;
-                                    overflow: elide;
+                                    text: peer.address-markup;
+                                    default-color: Theme.text-2;
+                                    default-font-size: 17px;
                                     horizontal-alignment: left;
                                     vertical-alignment: center;
                                 }
-                                // Cursor light: green only on the computer
-                                // holding the pointer, static grey elsewhere.
+                                // Cursor light: bullseye inner dot only on
+                                // the computer holding the pointer, hollow
+                                // grey ring elsewhere.
                                 Rectangle {
-                                    width: 8px;
+                                    width: 12px;
                                     height: parent.height;
-                                    Rectangle {
-                                        y: (parent.height - 8px) / 2;
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 4px;
-                                        background: transparent;
-                                        border-color: Theme.dot-idle;
-                                        border-width: 1.5px;
-                                        Rectangle {
-                                            width: parent.width * 0.42;
-                                            height: parent.width * 0.42;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            border-radius: self.width / 2;
-                                            background: Theme.dot-active;
-                                            visible: peer.active;
-                                        }
+                                    CursorDot {
+                                        y: (parent.height - 12px) / 2;
+                                        active: peer.active;
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
@@ -5728,23 +5668,11 @@ export component AppWindow inherits Window {
                                     overflow: elide;
                                 }
                                 // Cursor light on every node, self included:
-                                // filled where the pointer is, hollow grey elsewhere.
-                                Rectangle {
-                                    x: 98px; y: 6px;
-                                    width: 8px; height: 8px;
-                                    border-radius: 4px;
-                                    background: transparent;
-                                    border-color: Theme.dot-idle;
-                                    border-width: 1.5px;
-                                    Rectangle {
-                                        width: parent.width * 0.42;
-                                        height: parent.width * 0.42;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: self.width / 2;
-                                        background: Theme.dot-active;
-                                        visible: (node.is-self ? root.local-cursor-active : root.peer-cursor-active(node.fingerprint));
-                                    }
+                                // bullseye inner dot where the pointer is,
+                                // hollow grey ring elsewhere.
+                                CursorDot {
+                                    x: 96px; y: 4px;
+                                    active: (node.is-self ? root.local-cursor-active : root.peer-cursor-active(node.fingerprint));
                                 }
                             }
                         }

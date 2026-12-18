@@ -38,6 +38,7 @@ fn main() {
     ui.set_connected_peers(ModelRc::new(VecModel::from(vec![ConnectedPeer {
         name: SharedString::from("hs01-Lenovo-YOGA"),
         address: SharedString::from("192.168.1.12:42110"),
+        address_markup: slint::StyledText::from_plain_text("192.168.1.12:42110"),
         number: 2,
         fingerprint: SharedString::from("peer-fp"),
         driving: true,
@@ -46,6 +47,7 @@ fn main() {
         TrustedPeer {
             name: SharedString::from("hs01-Lenovo-YOGA"),
             address: SharedString::from("192.168.1.12:42110"),
+            address_markup: slint::StyledText::from_plain_text("192.168.1.12:42110"),
             fingerprint: SharedString::from("peer-fp"),
             is_android: false,
             connected: true,
@@ -56,6 +58,7 @@ fn main() {
         TrustedPeer {
             name: SharedString::from("android-controller"),
             address: SharedString::from("192.168.1.31:42110"),
+            address_markup: slint::StyledText::from_plain_text("192.168.1.31:42110"),
             fingerprint: SharedString::from("android-fp"),
             is_android: true,
             connected: false,

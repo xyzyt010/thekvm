@@ -9,9 +9,11 @@ Environment=THEKVM_DATA_DIR=%h/.local/share/thekvm
 ExecStart=/usr/bin/kvm-daemon connect
 Restart=on-failure
 RestartSec=3
-# Unprivileged user unit: cgroup weights are the strongest lever it can
-# actually pull (negative nice/RT need privileges a user unit lacks);
-# the daemon still tries and harmlessly falls back in-process.
+# User unit: cgroup weights are the strongest systemd-level lever for an
+# unprivileged manager. The installer grants the binary CAP_SYS_NICE as a
+# file capability, so kvm-daemon's in-process raise_priority()/capture
+# escalation still reaches nice -20 and SCHED_FIFO for the capture thread
+# when launched in the desktop session.
 CPUWeight=10000
 IOWeight=10000
 NoNewPrivileges=yes

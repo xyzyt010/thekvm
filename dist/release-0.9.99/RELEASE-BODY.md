@@ -2,7 +2,16 @@
 
 One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five assets: Windows zip and setup installer, Linux tarball and `.deb`, and the Android controller `.apk`.
 
-## December 18, 2026 update (current assets below)
+## December 18, 2026 update — Android launch fix, Skia UI, priority/stability, Linux↔Linux + clipboard fixes (current assets below)
+
+- **Android white-screen/splash hang fixed.** `Controller::emit()` in the JNI engine locked `text_result` twice in one snapshot expression; Rust kept the first `MutexGuard` temporary alive so the second `.lock()` self-deadlocked on the Android main thread inside `Application.onCreate` → `Native.nativeInit` → controller start. The splash never dismissed (ANR). The snapshot now locks once, fallback lock order is normalized, `Native.nativeInit` runs on a background thread with failures surfaced in the UI, the dark background/splash theme is restored, and `MainActivity` installs `Theme.TheKVM` and guarantees the Devices fragment appears. Verified on an API 36 AVD: cold launch reaches Devices in ~2.5 s, no ANR/crash, lint 0 errors, signed release APK.
+- **Skia rendering + typography + indicators.** Slint now builds with `renderer-skia` and explicitly pins winit + Skia (CPU rasterizer via softbuffer; no OpenGL/Mesa runtime). High-quality anti-aliased text; main Devices rows raised from 16px to 17px; shared 12px hollow ring / 5px inner-dot cursor indicator (no green, no solid fill) in Devices, Settings and grid tiles.
+- **Active connected IP underlined per device.** Connected rows render their address with `StyledText` markup and underline the exact address in use (exact match then host fallback; IPv4/IPv6/hostname safe; markdown escaped). Multi-address LAN/Tailscale rows underline only the live endpoint; connected single-address rows also underline their endpoint; disconnected rows stay plain. Applies to Devices, Connected Computers, Settings and details rows.
+- **Priority, fast startup and load stability.** Windows daemon/helpers/UI run at `HIGH_PRIORITY_CLASS` (verified High) with 1 ms timer; Windows service runtime bounded to 4 workers / 32 blocking threads / 2 MiB stacks and recovery restarts after 1 s. Linux units run at maximum nice `-20` with OOM `-900`, max CPU/IO weights, ambient `CAP_SYS_NICE` and RT capture, and no longer wait for `network-online`/`systemd-udev-settle`; installers grant `cap_sys_nice` to `/usr/bin/kvm-ui` and `/usr/bin/kvm-daemon` so UI and user-session controllers also get nice `-20`/RT. UI startup raises priority first and defers blocking work off first paint (tray, xhost, autostart, local address, grid roster, controller resume, icon decode, clipboard relay).
+- **File clipboard fixed in every direction.** Windows→Linux (and any dialer-side) files vanished because the UI-supervised `connect` child suppressed its own outbound file leg while UI-relay offers reach only `serve` inbound associations. The child now sends outbound files; inbound files stay single-applier via the UI relay (no echo/second selection owner). Linux↔Linux also gets: restored native-input reclaim (separate ungrabbed own-injector echo census feeding `NativeReclaim`, X11 + evdev), receiver-side lock-screen opt-in enforcement with cached watcher and negotiated capability propagation, config migration preserving explicit lock-screen `false`, XDND GNOME target fallback + readable session XAUTHORITY + pre-spawn seed, X11 file-clipboard `TIMESTAMP`/`property=0`/ownership handshake/prompt supersede exit, and legacy capture file-frame handling.
+- **Tests:** core 94, daemon 136, platform 66 (+3 ignored live), protocol 62, UI 23; LVGL ctest 6/6; Android release lint 0 errors + emulator launch verified.
+
+## December 18, 2026 update — smooth motion + multi-address display
 
 - **Smooth Deskflow/MWB motion restored — periodic 1.5 s freezes fixed.** Live Mint logs showed thousands of `receiver input loop stalled; injected input was delayed` warnings (`stalled_ms` 1320–1870 ms) repeating every ~3.5 s during remote input. Root cause: the Linux pre-login/session supervisor woke every 2 s and ran blocking lock/session probes inline on a Tokio worker — `loginctl list-sessions` followed by `loginctl show-session` for *every* session (152 leaked `closing` sessions on the Mint host = ~1.5 s of subprocesses), plus locker commands and X11 screensaver queries. The probe now parses the STATE column from ONE `list-sessions` call, inspects only `active` sessions, spawns each locker query once, caches the combined result for 500 ms, is skipped while the app is present or pre-login is unconfigured, and runs on a blocking worker at every gate. Verified live: probe 0.04 s + 0.05 s; **zero** stall warnings since deploy; an active session applied 140 motion frames over 9 s with no stall line.
 - **Windows capture-helper per-event CursorPos relay is now opt-in.** Only the Session-0 service controller needs visible-cursor truth; the normal UI-child capture backend (which parsed and discarded the frames) no longer triggers `GetCursorPos` + JSON + an extra IPC frame + pipe lock on every motion event. The helper emits CursorPos only when enabled with the new `EnableCursorPos` control frame, only while not driving, and at most ~30 Hz.
@@ -62,11 +71,11 @@ One shared-cursor KVM for Windows, Linux Mint and an Android controller. Five as
 ## SHA-256
 | Asset | SHA-256 |
 | --- | --- |
-| TheKVM-Windows-x86_64.zip | `726d657ec4b194d2c73d0bd03be167eba567972f32d74b9824ce1ee964ea1b39` |
-| thekvm-0.9.99-setup.exe | `c61ee897705f40e9c84c15d7cadab81794ba5c9c93dc185d84526ccb8ad0f491` |
-| TheKVM-Linux-x86_64.tar.gz | `448b0983e2a3166becdd15de72a582086fef094c991c6b521ecc5c890b815850` |
-| thekvm_0.9.99_amd64.deb | `5b1342d0c2e44c8a922ae8e2b8191f029e5e94f7f1b7ee8d47a9d31d80694876` |
-| TheKVM-Android-Material3.apk | `54cc6e3ca8ea7ba0c2d7b08248d0dcbb38c3395675fca33329a751eddc0c6fe5` |
+| TheKVM-Windows-x86_64.zip | `4d946679bbd65cba406f0bd1c59ef372f2e13697b118d6486565e26ec97ed42b` |
+| thekvm-0.9.99-setup.exe | `a9eba0afec9df8a03c2bada6215c1298508515eafbc338064ccfca4f4061ebb6` |
+| TheKVM-Linux-x86_64.tar.gz | `f218a7bfdbcec1aa29e6aa30c8898295ec71334b406809f235fa095c12051206` |
+| thekvm_0.9.99_amd64.deb | `902a12d1f00b8f1f634aa7bd97745be9d944c7bc20d2154837c0f581a15754a2` |
+| TheKVM-Android-Material3.apk | `9b09ed42ba74829de90ea47c498bcde77b9df092dc83690303be68b7179262ce` |
 
 ## Notes
 - This is the only published release. Older releases (including the former Android-controller release and its tag) and stale assets were removed.

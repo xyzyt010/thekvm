@@ -12,14 +12,14 @@ kvm-core = { path = "../kvm-core" }
 kvm-protocol = { path = "../kvm-protocol" }
 kvm-platform = { path = "../kvm-platform" }
 qrcode = "0.14"
-# tiny-skia (software) renderer only: the GL/femtovg default pulls
-# Mesa + libLLVM (~32 MB RSS) on Linux-X11 and is useless on machines
-# without OpenGL. Every slint primitive this UI uses renders identically
-# in software. Accessibility, system tray support and compat-1-2 stay.
+# Slint's Skia CPU rasterizer (presented through softbuffer) for high-quality
+# anti-aliased text and shapes without requiring OpenGL/Mesa at runtime. The
+# runtime backend/renderer are pinned in main.rs (winit + skia). Accessibility,
+# system tray support and compat-1-2 stay.
 slint = { version = "1.8", default-features = false, features = [
     "std",
     "backend-winit",
-    "renderer-software",
+    "renderer-skia",
     "accessibility",
     "compat-1-2",
     "system-tray",

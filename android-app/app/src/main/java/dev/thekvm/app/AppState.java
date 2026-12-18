@@ -51,7 +51,11 @@ public final class AppState {
     }
 
     public static AppState empty() {
-        return new AppState("devices", "Starting…", "", false, "",
+        return withStatus("Starting…");
+    }
+
+    public static AppState withStatus(String status) {
+        return new AppState("devices", status, "", false, "",
                 Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
                 1.4f, 1.0f, true, 0, false, 0L, false);
     }

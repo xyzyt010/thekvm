@@ -900,6 +900,10 @@ impl Controller {
                     link_id: None,
                     udp_motion: false,
                     overshoot_entry: true,
+                    drag_bridge: false,
+                    pointer_speed: None,
+                    scroll_speed: None,
+                    speeds_revision: 0,
                 }),
             )
             .await?;

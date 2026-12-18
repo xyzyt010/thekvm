@@ -148,6 +148,19 @@ DESKTOP_EOF
     fi
 fi
 
+# CAP_SYS_NICE lets the desktop UI and user-session controller agents take
+# nice -20 / SCHED_FIFO even though they are not started by the systemd
+# service units (which grant it via AmbientCapabilities). Best effort on
+# filesystems without xattr support.
+if command -v setcap >/dev/null 2>&1; then
+    setcap cap_sys_nice+ep "$PREFIX/bin/kvm-daemon" 2>/dev/null || true
+    if [ -x "$PREFIX/bin/kvm-ui" ]; then
+        setcap cap_sys_nice+ep "$PREFIX/bin/kvm-ui" 2>/dev/null || true
+    fi
+else
+    echo "warning: setcap not found (install libcap2-bin for full UI priority)" >&2
+fi
+
 if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
     groupadd --system "$SERVICE_GROUP"
 fi

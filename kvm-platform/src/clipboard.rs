@@ -874,16 +874,62 @@ fn read_file_list_os() -> Option<Vec<std::path::PathBuf>> {
 #[cfg(target_os = "linux")]
 static FILES_OWNER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Obsolete-client property rule (ICCCM): a SelectionRequest whose
+/// `property` is None (0) asks the owner to write the selection into a
+/// property named after the target on the requestor's window; the
+/// accompanying SelectionNotify must carry that same property atom.
+/// Pure for tests.
+#[cfg(any(target_os = "linux", test))]
+fn selection_request_property(requested: u32, target: u32) -> u32 {
+    if requested == 0 {
+        target
+    } else {
+        requested
+    }
+}
+
+/// TARGETS advertised by the X11 file-selection owner. TIMESTAMP is only
+/// advertised when a real X server acquisition timestamp was captured
+/// (see `capture_owner_timestamp`), so a client never gets a bogus
+/// timestamp reply. Pure for tests.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn file_selection_targets(
+    targets: u32,
+    uri_list: u32,
+    gnome_copied: u32,
+    utf8_string: u32,
+    string_atom: u32,
+    plain_atom: u32,
+    timestamp_atom: u32,
+    owner_timestamp: Option<u32>,
+) -> Vec<u32> {
+    let mut list = vec![
+        targets,
+        uri_list,
+        gnome_copied,
+        utf8_string,
+        string_atom,
+        plain_atom,
+    ];
+    if owner_timestamp.is_some() {
+        list.push(timestamp_atom);
+    }
+    list
+}
+
 /// Publish `paths` as the X11 CLIPBOARD selection (`text/uri-list` plus the
 /// GNOME `x-special/gnome-copied-files` target Thunar/Nautilus paste from).
 /// The selection owner must keep serving pastes until another app takes
 /// ownership, so this spawns a dedicated thread per apply; the previous
-/// owner hears SelectionClear and exits, and a generation counter makes
-/// superseded owners exit too (CB-11 documented adaptation).
+/// owner hears SelectionClear (or notices its generation changed within
+/// 250 ms) and exits, and the generation counter makes superseded owners
+/// exit too (CB-11 documented adaptation). Returns only after the owner
+/// thread has actually acquired the X11 selection (set_selection_owner
+/// handshake), so an immediate paste cannot race a dead or not-yet-live
+/// owner.
 #[cfg(target_os = "linux")]
 fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
     if std::env::var_os("DISPLAY").is_none() {
         return Err(PlatformError::Clipboard(
             "no X display for file clipboard".into(),
@@ -896,10 +942,21 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         // instant it takes it (files then paste as "clipboard is empty").
         .wrapping_add(1);
     let paths = paths.to_vec();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    // Invalidate our generation only if a newer publisher has not already
+    // superseded it: an obsolete caller timing out must never tear down the
+    // live owner a later copy installed.
+    let supersede_if_current = || {
+        let _ = FILES_OWNER_GENERATION.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| (current == generation).then(|| current.wrapping_add(1)),
+        );
+    };
     std::thread::Builder::new()
         .name("thekvm-clipboard-file-owner".into())
         .spawn(move || {
-            if let Err(error) = serve_file_selection(paths, generation) {
+            if let Err(error) = serve_file_selection(paths, generation, ready_tx) {
                 // A dead owner silently drops the selection ("clipboard
                 // is empty" in the file manager) — say so in the log.
                 tracing::warn!(%error, "clipboard file owner thread exited; file paste unavailable until next copy");
@@ -908,16 +965,73 @@ fn set_file_list_os(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
         .map_err(|error| {
             PlatformError::Clipboard(format!("spawn file clipboard owner: {error}"))
         })?;
-    Ok(())
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            supersede_if_current();
+            Err(PlatformError::Clipboard(error))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Supersede any late owner from this generation so it exits
+            // immediately instead of stealing a later selection.
+            supersede_if_current();
+            Err(PlatformError::Clipboard(
+                "timed out waiting for the X11 file selection owner".into(),
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            supersede_if_current();
+            Err(PlatformError::Clipboard(
+                "X11 file selection owner exited before taking ownership".into(),
+            ))
+        }
+    }
+}
+
+/// Capture the current X server timestamp through a PropertyNotify round
+/// trip (the same clock-echo trick xdnd uses). The timestamp is used both
+/// to acquire the selection explicitly and to answer TIMESTAMP requests;
+/// `None` when the probe could not complete (the owner then takes the
+/// selection with CurrentTime and does not advertise TIMESTAMP).
+#[cfg(target_os = "linux")]
+fn capture_owner_timestamp(
+    connection: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    clock_atom: u32,
+    type_atom: u32,
+) -> Option<u32> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::PropMode;
+    use x11rb::wrapper::ConnectionExt as _;
+    let _ = connection.change_property8(PropMode::REPLACE, window, clock_atom, type_atom, &[0]);
+    connection.flush().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        match connection.poll_for_event() {
+            Ok(Some(x11rb::protocol::Event::PropertyNotify(event)))
+                if event.window == window && event.atom == clock_atom =>
+            {
+                return Some(event.time);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
 fn serve_file_selection(
     paths: Vec<std::path::PathBuf>,
     generation: u64,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), PlatformError> {
+    use std::os::fd::AsRawFd;
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, EventMask, PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT,
+    };
     let (connection, screen) = x11rb::connect(None).map_err(|error| {
         PlatformError::Clipboard(format!("open X connection for file clipboard: {error}"))
     })?;
@@ -942,6 +1056,7 @@ fn serve_file_selection(
     let plain_atom = intern(b"text/plain")?;
     let targets = intern(b"TARGETS")?;
     let timestamp_atom = intern(b"TIMESTAMP")?;
+    let clock_atom = intern(b"THEKVM_CLIPBOARD_OWNER_CLOCK")?;
     let root = connection
         .setup()
         .roots
@@ -963,16 +1078,50 @@ fn serve_file_selection(
             0,
             x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
             x11rb::COPY_FROM_PARENT,
-            &x11rb::protocol::xproto::CreateWindowAux::new(),
+            &x11rb::protocol::xproto::CreateWindowAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE),
         )
         .map_err(|error| PlatformError::Clipboard(format!("create file window: {error}")))?
         .check()
         .map_err(|error| PlatformError::Clipboard(format!("create file window: {error}")))?;
+    // Acquire with the server timestamp captured just now so TIMESTAMP
+    // replies can name the true acquisition time (and clipboard managers
+    // can order owners correctly). A failed probe falls back to
+    // CurrentTime and stops advertising TIMESTAMP.
+    let owner_timestamp = capture_owner_timestamp(&connection, window, clock_atom, string_atom);
+    if generation != FILES_OWNER_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
+        // Superseded or timed out during setup: never steal a newer
+        // selection with a stale owner.
+        return Err(PlatformError::Clipboard(
+            "file clipboard owner superseded before taking ownership".into(),
+        ));
+    }
     connection
-        .set_selection_owner(window, clipboard, x11rb::CURRENT_TIME)
+        .set_selection_owner(
+            window,
+            clipboard,
+            owner_timestamp.unwrap_or(x11rb::CURRENT_TIME),
+        )
         .map_err(|error| PlatformError::Clipboard(format!("own file clipboard: {error}")))?
         .check()
         .map_err(|error| PlatformError::Clipboard(format!("own file clipboard: {error}")))?;
+    let owner = connection
+        .get_selection_owner(clipboard)
+        .map_err(|error| PlatformError::Clipboard(format!("verify file clipboard owner: {error}")))?
+        .reply()
+        .map_err(|error| PlatformError::Clipboard(format!("verify file clipboard owner: {error}")))?
+        .owner;
+    if owner != window {
+        return Err(PlatformError::Clipboard(
+            "file clipboard selection ownership was not acquired".into(),
+        ));
+    }
+    connection
+        .flush()
+        .map_err(|error| PlatformError::Clipboard(format!("flush file clipboard owner: {error}")))?;
+    // Ownership is live: release the publisher's handshake before entering
+    // the serving loop.
+    let _ = ready_tx.send(Ok(()));
     let uri_payload: Vec<u8> = paths
         .iter()
         .map(|path| format!("file://{}\r\n", file_uri_encode(path)))
@@ -988,13 +1137,12 @@ fn serve_file_selection(
         payload.extend_from_slice(&uri_payload);
         payload
     };
-    use x11rb::protocol::xproto::{EventMask, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
     fn send_selection_notify(
         connection: &x11rb::rust_connection::RustConnection,
         requestor: u32,
         event: &x11rb::protocol::xproto::SelectionRequestEvent,
+        property: u32,
     ) {
-        use x11rb::connection::Connection;
         let notify = SelectionNotifyEvent {
             response_type: SELECTION_NOTIFY_EVENT,
             sequence: 0,
@@ -1002,92 +1150,154 @@ fn serve_file_selection(
             requestor,
             selection: event.selection,
             target: event.target,
-            property: event.property,
+            property,
         };
         let raw: [u8; 32] = notify.into();
-        let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, raw);
-    }
-    fn send_selection_notify_fail(
-        connection: &x11rb::rust_connection::RustConnection,
-        requestor: u32,
-        event: &x11rb::protocol::xproto::SelectionRequestEvent,
-    ) {
-        use x11rb::connection::Connection;
-        let raw: [u8; 32] = SelectionNotifyEvent {
-            response_type: SELECTION_NOTIFY_EVENT,
-            sequence: 0,
-            time: event.time,
-            requestor,
-            selection: event.selection,
-            target: event.target,
-            property: 0,
-        }
-        .into();
         let _ = connection.send_event(false, requestor, EventMask::NO_EVENT, raw);
     }
     loop {
         if generation != FILES_OWNER_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let event = connection
-            .wait_for_event()
-            .map_err(|error| PlatformError::Clipboard(format!("file clipboard events: {error}")))?;
-        match event {
-            x11rb::protocol::Event::SelectionRequest(event) => {
-                use x11rb::protocol::xproto::{EventMask, PropMode, SelectionNotifyEvent};
-                let ok = event.target == uri_list
-                    || event.target == utf8_string
-                    || event.target == gnome_copied
-                    || event.target == string_atom
-                    || event.target == plain_atom;
-                if event.target == targets {
-                    let list = [
-                        targets,
-                        uri_list,
-                        gnome_copied,
-                        utf8_string,
-                        string_atom,
-                        plain_atom,
-                        timestamp_atom,
-                    ];
-                    let bytes: Vec<u8> = list.iter().flat_map(|atom| atom.to_le_bytes()).collect();
-                    let _ = connection.change_property(
-                        PropMode::REPLACE,
-                        event.requestor,
-                        event.property,
-                        4u32,
-                        32,
-                        list.len() as u32,
-                        &bytes,
-                    );
-                    let _ = send_selection_notify(&connection, event.requestor, &event);
-                } else if ok {
-                    let payload = if event.target == gnome_copied {
-                        &gnome_payload
+        while let Some(event) = connection
+            .poll_for_event()
+            .map_err(|error| PlatformError::Clipboard(format!("file clipboard events: {error}")))?
+        {
+            match event {
+                x11rb::protocol::Event::SelectionRequest(event) => {
+                    // Obsolete requestors pass property == None: the spec
+                    // wants the data written to a property named after the
+                    // target on the requestor's window.
+                    let property = selection_request_property(event.property, event.target);
+                    let ok = event.target == uri_list
+                        || event.target == utf8_string
+                        || event.target == gnome_copied
+                        || event.target == string_atom
+                        || event.target == plain_atom;
+                    if event.target == targets {
+                        let list = file_selection_targets(
+                            targets,
+                            uri_list,
+                            gnome_copied,
+                            utf8_string,
+                            string_atom,
+                            plain_atom,
+                            timestamp_atom,
+                            owner_timestamp,
+                        );
+                        let bytes: Vec<u8> =
+                            list.iter().flat_map(|atom| atom.to_le_bytes()).collect();
+                        let _ = connection.change_property(
+                            PropMode::REPLACE,
+                            event.requestor,
+                            property,
+                            4u32,
+                            32,
+                            list.len() as u32,
+                            &bytes,
+                        );
+                        let _ = send_selection_notify(
+                            &connection,
+                            event.requestor,
+                            &event,
+                            property,
+                        );
+                    } else if event.target == timestamp_atom {
+                        if let Some(timestamp) = owner_timestamp {
+                            // ICCCM TIMESTAMP: type INTEGER, format 32,
+                            // the server time at which ownership was taken.
+                            let bytes = timestamp.to_le_bytes();
+                            let integer_type =
+                                u32::from(x11rb::protocol::xproto::AtomEnum::INTEGER);
+                            let _ = connection.change_property(
+                                PropMode::REPLACE,
+                                event.requestor,
+                                property,
+                                integer_type,
+                                32,
+                                1,
+                                &bytes,
+                            );
+                            let _ = send_selection_notify(
+                                &connection,
+                                event.requestor,
+                                &event,
+                                property,
+                            );
+                        } else {
+                            let _ = send_selection_notify(
+                                &connection,
+                                event.requestor,
+                                &event,
+                                0,
+                            );
+                        }
+                    } else if ok {
+                        let payload = if event.target == gnome_copied {
+                            &gnome_payload
+                        } else {
+                            &uri_payload
+                        };
+                        let _ = connection.change_property(
+                            PropMode::REPLACE,
+                            event.requestor,
+                            property,
+                            event.target,
+                            8,
+                            payload.len() as u32,
+                            payload,
+                        );
+                        let _ = send_selection_notify(
+                            &connection,
+                            event.requestor,
+                            &event,
+                            property,
+                        );
                     } else {
-                        &uri_payload
-                    };
-                    let _ = connection.change_property(
-                        PropMode::REPLACE,
-                        event.requestor,
-                        event.property,
-                        event.target,
-                        8,
-                        payload.len() as u32,
-                        payload,
-                    );
-                    let _ = send_selection_notify(&connection, event.requestor, &event);
-                } else {
-                    let _ = send_selection_notify_fail(&connection, event.requestor, &event);
+                        let _ = send_selection_notify(&connection, event.requestor, &event, 0);
+                    }
+                    let _ = connection.flush();
                 }
-                let _ = connection.flush();
-            }
-            x11rb::protocol::Event::SelectionClear(event) => {
-                if event.selection == clipboard {
-                    break;
+                x11rb::protocol::Event::SelectionClear(event) => {
+                    if event.selection == clipboard {
+                        return Ok(());
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+            if generation != FILES_OWNER_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        if generation != FILES_OWNER_GENERATION.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        // Sleep in poll() with a short timeout instead of an unbounded
+        // event wait: SelectionClear wakes immediately on a new owner, and
+        // a superseded generation exits within 250 ms even without one.
+        let fd = connection.stream().as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PlatformError::Clipboard(format!(
+                "poll file clipboard X connection: {error}"
+            )));
+        }
+        if rc > 0
+            && pfd.revents & libc::POLLIN == 0
+            && pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+        {
+            return Err(PlatformError::Clipboard(
+                "file clipboard X connection closed".into(),
+            ));
         }
     }
     Ok(())
@@ -1534,5 +1744,27 @@ mod tests {
         // Truncated PNG.
         let encoded = super::encode_image_png(3, 3, &[9u8; 3 * 3 * 4]).unwrap();
         assert!(super::decode_image_png(&encoded[..20]).is_err());
+    }
+
+    #[test]
+    fn x11_selection_request_property_falls_back_to_target_on_none() {
+        // Obsolete clients pass property == None(0): the owner must write
+        // to a property named after the target and echo that atom back in
+        // SelectionNotify.
+        assert_eq!(super::selection_request_property(0, 0x1234), 0x1234);
+        // Normal clients keep their requested property atom untouched.
+        assert_eq!(super::selection_request_property(0x5678, 0x1234), 0x5678);
+        assert_ne!(super::selection_request_property(0, 0x1234), 0);
+    }
+
+    #[test]
+    fn x11_file_selection_targets_advertise_timestamp_only_when_captured() {
+        let with_timestamp =
+            super::file_selection_targets(1, 2, 3, 4, 5, 6, 7, Some(987_654));
+        assert_eq!(with_timestamp, vec![1, 2, 3, 4, 5, 6, 7]);
+        let without_timestamp = super::file_selection_targets(1, 2, 3, 4, 5, 6, 7, None);
+        assert_eq!(without_timestamp, vec![1, 2, 3, 4, 5, 6]);
+        assert!(!without_timestamp.contains(&7));
+        assert!(with_timestamp.contains(&7));
     }
 }

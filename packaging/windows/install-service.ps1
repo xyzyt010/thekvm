@@ -134,7 +134,7 @@ if ($LASTEXITCODE -ne 0) {
 
 sc.exe create $serviceName binPath= "`"$binary`" serve --service" start= auto obj= LocalSystem | Out-Host
 sc.exe description $serviceName "TheKVM privileged receiver service" | Out-Host
-sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/10000 | Out-Host
+sc.exe failure $serviceName reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Host
 sc.exe start $serviceName | Out-Host
 
 # Idempotent firewall rule: replace any previous TheKVM rule. Public is

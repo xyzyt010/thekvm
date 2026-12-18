@@ -246,6 +246,13 @@ static XI_WHEEL: AtomicU64 = AtomicU64::new(0);
 /// window. The topology child watches this counter and auto-yields the
 /// outbound drive when it grows (see inbound_diverted_count).
 static INBOUND_DIVERTED: AtomicU64 = AtomicU64::new(0);
+/// Raw arrivals from our own virtual injector devices while local capture
+/// is UNGRABBED: the peer is driving us through the receiver injector
+/// (relative or absolute virtual pointer/keyboard) while this machine is
+/// not driving out. Consumed only by `NativeReclaim` (see
+/// `capture::inbound_echo_count`); never by the outbound auto-yield's
+/// divert baseline.
+static INBOUND_ECHO: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn census() -> (u64, u64, u64, u64) {
     (
@@ -264,6 +271,14 @@ pub(crate) fn census() -> (u64, u64, u64, u64) {
 /// the local mouse physically returns home.
 pub fn inbound_diverted_count() -> u64 {
     INBOUND_DIVERTED.load(Ordering::Relaxed)
+}
+
+/// Inbound peer-echo census for native-presence reclaim: own-injector raw
+/// arrivals observed while local capture is ungrabbed. Separate from
+/// [`inbound_diverted_count`] so the outbound auto-yield signal never moves
+/// ungrabbed (the round-16 crossing-warp regression).
+pub fn inbound_echo_count() -> u64 {
+    INBOUND_ECHO.load(Ordering::Relaxed)
 }
 
 /// Resolve our own slave-device ids via XIQueryDevice (0 = all devices).
@@ -1118,16 +1133,29 @@ impl X11Capture {
         // Query-on-miss (see is_own_source): fresh own devices count
         // from their first event, so the auto-yield works inside the
         // refresh window too.
-        // Count own-injector arrivals ONLY while a local drive grab is
-        // held (the original semantics). Counting them unconditionally
-        // made the homecoming warp and our own injector startup frames
-        // look like "the peer is driving us": the divert-burst yield
-        // fired within a second of a crossing and bounced control back
-        // home, which read as "crossing does not work at all".
-        if self.grab_kind != GrabKind::None {
-            if let Some(source) = raw_source_id(&event) {
-                if self.is_own_source(source) {
-                    INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
+        // Count own-injector arrivals in two separate buckets (see
+        // capture::OwnEventCensus):
+        //  * grabbed: the original divert semantics (outbound auto-yield
+        //    signal). Counting ungrabbed arrivals here made the homecoming
+        //    warp and our own injector startup frames look like "the peer
+        //    is driving us" and bounced control home right after a crossing
+        //    (round-16 regression);
+        //  * ungrabbed: peer echo for NativeReclaim. The receiver injects
+        //    through our own virtual devices while local capture is
+        //    passive; without this the UI-present desktop could never tell
+        //    that the peer is actively driving us and local human input
+        //    could not reclaim control.
+        // Query-on-miss (see is_own_source) resolves fresh own devices
+        // first, so echo counts from the injector's first event.
+        if let Some(source) = raw_source_id(&event) {
+            if self.is_own_source(source) {
+                match crate::capture::own_event_census(self.grab_kind != GrabKind::None) {
+                    crate::capture::OwnEventCensus::Diverted => {
+                        INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    crate::capture::OwnEventCensus::Echo => {
+                        INBOUND_ECHO.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }

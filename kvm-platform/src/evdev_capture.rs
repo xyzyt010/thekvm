@@ -56,6 +56,10 @@ static EVDEV_BUTTON: AtomicU64 = AtomicU64::new(0);
 static EVDEV_MOTION: AtomicU64 = AtomicU64::new(0);
 static EVDEV_WHEEL: AtomicU64 = AtomicU64::new(0);
 static EVDEV_INBOUND_DIVERTED: AtomicU64 = AtomicU64::new(0);
+/// Own-injector report frames observed while local capture is NOT
+/// exclusively grabbing devices (passive capture / peer driving us):
+/// native-reclaim peer-echo signal (see capture::inbound_echo_count).
+static EVDEV_INBOUND_ECHO: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn census() -> (u64, u64, u64, u64) {
     (
@@ -68,6 +72,10 @@ pub(crate) fn census() -> (u64, u64, u64, u64) {
 
 pub(crate) fn inbound_diverted_count() -> u64 {
     EVDEV_INBOUND_DIVERTED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn inbound_echo_count() -> u64 {
+    EVDEV_INBOUND_ECHO.load(Ordering::Relaxed)
 }
 
 #[repr(C)]
@@ -944,11 +952,16 @@ impl CaptureBackend for EvdevCapture {
                     match read_event(&self.devices[index].file) {
                         Ok(Some(event)) => {
                             if self.devices[index].is_own_injector {
-                                if self.exclusive
-                                    && event.type_ == EV_SYN
-                                    && event.code == SYN_REPORT
-                                {
-                                    EVDEV_INBOUND_DIVERTED.fetch_add(1, Ordering::Relaxed);
+                                if event.type_ == EV_SYN && event.code == SYN_REPORT {
+                                    match crate::capture::own_event_census(self.exclusive) {
+                                        crate::capture::OwnEventCensus::Diverted => {
+                                            EVDEV_INBOUND_DIVERTED
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        crate::capture::OwnEventCensus::Echo => {
+                                            EVDEV_INBOUND_ECHO.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                                 continue;
                             }

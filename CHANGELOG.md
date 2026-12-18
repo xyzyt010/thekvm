@@ -4,6 +4,84 @@ All notable changes are recorded here. Versioning follows the workspace
 version in `Cargo.toml`; `0.9.99` is the current release line and its
 assets are refreshed in place under the existing GitHub tag.
 
+## Unreleased — Android launch fix, Skia UI, priority/stability, Linux↔Linux + clipboard fixes
+
+### Android
+- **White-screen/splash hang fixed.** `Controller::emit()` in
+  `kvm-android-jni` locked `text_result` twice in one snapshot expression;
+  Rust's temporary lifetime rule kept the first `MutexGuard` alive, so the
+  second `.lock()` hard-deadlocked on the Android main thread inside
+  `Application.onCreate` and the splash never dismissed (ANR). The
+  snapshot now locks once and fallback lock ordering is normalized.
+- `Native.nativeInit` runs on a background thread with failure surfaced to
+  the UI (`Engine unavailable: …`) instead of blocking startup; first-run
+  background colour restored to `#0B0F14`; Android 12+ starting theme uses
+  the dark splash background and MainActivity installs `Theme.TheKVM` and
+  guarantees the Devices fragment is shown. Verified on an API 36 AVD
+  (cold launch ~2.5 s to Devices, no ANR/crash, signed release APK).
+
+### GUI / rendering
+- **Skia rendering enabled.** Slint now builds with `renderer-skia` and
+  explicitly selects the winit backend + Skia renderer; the CPU rasterizer
+  is presented through softbuffer (no OpenGL/Mesa runtime needed). Slint's
+  StyledText markdown gives underlined active endpoints. Binary adds
+  ~20 MB private memory; first paint remains ~0.2 s warm / ~1 s cold.
+- **Main Devices text +1 level**: device rows on the main Devices section
+  raised from 16px to 17px.
+- **Crisper cursor indicator**: shared `CursorDot` uses a 12px hollow grey
+  ring (1.5px border) with a centred 5px inner dot when active; idle rows
+  stay hollow grey, no green and no solid fill. Applied to Devices,
+  Settings and grid tiles.
+- **Active connection address underline**: connected device rows render
+  their address via `StyledText` and underline the exact endpoint in use
+  (exact address match, falling back to host; IPv4/IPv6/hostnames handled
+  and markdown-escaped). Works for multi-address LAN/Tailscale rows and
+  single-address connected rows; disconnected rows stay plain. Details
+  card and Settings/allowed rows follow link transitions.
+
+### Desktop priority, startup speed and stability
+- **Linux**: system units run at max user-space nice `-20` (was `-15`)
+  with existing max CPU/IO weight, OOM `-900`, ambient `CAP_SYS_NICE` and
+  `SCHED_FIFO` capture; units no longer wait for `network-online.target`
+  or deprecated `systemd-udev-settle.service`. Installers grant a
+  `cap_sys_nice` file capability to `/usr/bin/kvm-ui` and
+  `/usr/bin/kvm-daemon`, so the UI and user-session controllers also reach
+  nice `-20` / RT capture outside systemd (capture fallback never lowers
+  priority). The UI calls `raise_priority()` before any startup work.
+- **Windows**: all binaries already raise `HIGH_PRIORITY_CLASS` + 1 ms
+  timer at process start; UI now does too (verified High priority class).
+  The service Tokio runtime is bounded to 4 workers / 32 blocking threads
+  / 2 MiB stacks like the CLI; service failure recovery restarts after 1 s.
+- **Fast first paint**: UI startup defers blocking work off the UI thread:
+  ResumeControllers, Linux `xhost` grant, autostart read/write, local
+  address enumeration, grid peer refresh (generation-guarded), window icon
+  PNG decode, tray creation/readiness wait, and clipboard relay.
+
+### Clipboard: all directions
+- **Windows→Linux (and dialer-side) file copy fixed.** The UI-supervised
+  `kvm-daemon connect` child suppressed its own outbound files because a
+  single-sender election assumed the UI relay was the only file sender;
+  UI-relay offers only reach the `serve` process (inbound associations),
+  and `connect_topology` never subscribed to them. The child now emits
+  `ClipboardChanged::Files` on the outbound episode; inbound files remain
+  single-applier in the UI relay, preserving echo/selection-owner safety.
+- **Linux↔Linux**: fixed native-input reclaim being dead while UI present
+  by separating own-injector echo census (ungrabbed, feeds
+  `NativeReclaim`) from grab-gated divert census (X11 + evdev);
+  enforced receiver lock-screen opt-in in every input path with a cached
+  250 ms watcher (lifts held input on lock, defers/replays entry warp);
+  propagated negotiated `lock_screen_enabled`; config migration no longer
+  overwrites an explicit `allow_lock_screen_control: false`; XDND requests
+  `x-special/gnome-copied-files` fallback and seeds readable session
+  XAUTHORITY; X11 file selection handles `TIMESTAMP`, obsolete
+  `property=0`, ownership handshake, and prompt superseded-owner exit;
+  legacy capture stream handles file clipboard frames.
+
+### Tests
+- `kvm-core` 94, `kvm-daemon` 136, `kvm-platform` 66 (+3 ignored live),
+  `kvm-protocol` 62, `kvm-ui` 23; LVGL ctest 6/6; Android release lint 0
+  errors and emulator cold-launch verified.
+
 ## Unreleased — smooth motion restored + multi-address display
 
 ### Smooth motion (Deskflow/MWB feel)

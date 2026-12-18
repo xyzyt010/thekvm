@@ -9,6 +9,7 @@
         <item name="colorOnSecondary">@color/black</item>
         <item name="colorTertiary">@color/brand_green</item>
         <item name="android:colorBackground">@color/bg</item>
+        <item name="android:windowBackground">@color/bg</item>
         <item name="colorSurface">@color/surface</item>
         <item name="colorOnSurface">@color/text</item>
         <item name="colorSurfaceVariant">@color/surface_variant</item>
@@ -16,6 +17,14 @@
         <item name="colorOutline">@color/outline</item>
         <item name="android:statusBarColor">@color/bg</item>
         <item name="android:navigationBarColor">@color/surface</item>
+    </style>
+
+    <!-- Starting theme shown while the process/activity is coming up. It keeps
+         all of Theme.TheKVM's styling so there is no flash when MainActivity
+         switches back to Theme.TheKVM in onCreate; values-v31 adds the
+         Android 12+ system splash attributes. -->
+    <style name="Theme.TheKVM.Starting" parent="Theme.TheKVM">
+        <item name="android:windowBackground">@color/bg</item>
     </style>
 
     <style name="TextAppearance.TheKVM.Title" parent="TextAppearance.Material3.TitleLarge">

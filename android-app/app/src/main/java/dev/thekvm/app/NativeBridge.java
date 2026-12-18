@@ -41,6 +41,17 @@ public final class NativeBridge {
         return state;
     }
 
+    /** Surface a native startup failure instead of leaving the UI on "Starting…". */
+    public void setStatus(String status) {
+        final AppState next = AppState.withStatus(status);
+        state = next;
+        main.post(() -> {
+            for (Listener listener : listeners) {
+                listener.onState(next);
+            }
+        });
+    }
+
     /** Called from native code. Must stay public for the JNI lookup. */
     public void onEvent(String json) {
         final AppState parsed = AppState.fromJson(json);

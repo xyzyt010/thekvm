@@ -48,15 +48,18 @@ pub fn raise_current_thread_priority() {
 }
 
 /// systemd applies `Nice=`/`OOMScoreAdjust=` to the service; these direct
-/// calls cover launches outside the unit (a root shell or the capture CLI)
-/// and are best-effort: an unprivileged user simply keeps the inherited
-/// priority. The values match the shipped units (nice -15, oom -900) so a
-/// manually launched daemon is exactly as urgent under load as the service.
+/// calls cover launches outside the unit (a root shell, the capture CLI,
+/// or the desktop UI/agent launched from their user session with the
+/// shipped `cap_sys_nice` file capability) and are best-effort: an
+/// unprivileged user whose binary was not installed with the capability
+/// simply keeps the inherited priority. The values match the shipped
+/// units (maximum user-space nice -20, oom -900) so launches outside
+/// systemd are exactly as urgent under load as the service.
 #[cfg(target_os = "linux")]
 pub fn raise_priority() {
     // SAFETY: setpriority is a plain syscall wrapper with no memory.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -15);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -20);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
@@ -70,11 +73,12 @@ pub fn raise_priority() {
 /// Raise the calling thread — the capture reader, which blocks in
 /// poll/read while idle, so a real-time slot can never spin-starve the
 /// machine. SCHED_FIFO priority 1 needs CAP_SYS_NICE (the shipped system
-/// units grant it via AmbientCapabilities); anywhere that fails we fall
-/// back to a best-effort per-thread nice, and finally to inheriting the
-/// process priority. This was previously a no-op on Linux, so the sender
-/// path competed at ambient priority while the receiver sat at nice -5 —
-/// exactly the "smooth until the machine gets busy" failure.
+/// units grant it via AmbientCapabilities, and the installers also set a
+/// cap_sys_nice file capability for user-session launches); anywhere that
+/// fails we keep the maximum per-thread nice (-20), and finally inherit
+/// the process priority. This was previously a no-op on Linux, so the
+/// sender path competed at ambient priority while the receiver sat at
+/// nice -5 — exactly the "smooth until the machine gets busy" failure.
 #[cfg(target_os = "linux")]
 pub fn raise_current_thread_priority() {
     // SAFETY: sched_setscheduler with pid 0 targets the calling thread;
@@ -87,7 +91,8 @@ pub fn raise_current_thread_priority() {
         let tid = libc::syscall(libc::SYS_gettid);
         if tid > 0 {
             // libc::id_t is u32 on Linux; tid > 0 was just checked.
-            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as u32, -10);
+            // Keep the process maximum (-20); never lower it as a fallback.
+            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as u32, -20);
         }
     }
 }
@@ -99,7 +104,7 @@ pub fn raise_current_thread_priority() {}
 pub fn raise_priority() {
     // SAFETY: setpriority is a plain syscall wrapper with no memory.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -20);
     }
 }
 

@@ -263,9 +263,13 @@ impl Config {
         // the UI anymore (the Guide alone explains how switching works).
         config.edge_mode = EdgeMode::Double;
         config.double_edge_style = crate::layout::DoubleEdgeStyle::Mirror;
+        // Legacy files predating the auto-connect field default ON. The
+        // lock-screen opt-in also defaults ON when its key is absent (via
+        // serde's field default), but an explicit stored `false` is the
+        // user's policy and must never be overwritten just because the
+        // unrelated auto-connect key is missing.
         if !raw.contains("\"auto_connect_enabled\"") {
             config.auto_connect_enabled = true;
-            config.allow_lock_screen_control = true;
         }
         // Schema revision 1: the old 10-second idle auto-home default is
         // turned off. The drive used to yank control back to this machine
@@ -668,6 +672,62 @@ mod tests {
         let disabled = Config::load(&path).unwrap();
         assert!(!disabled.allow_lock_screen_control);
         assert!(!disabled.allow_prelogin_auto_connect);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_preserves_explicit_lock_screen_opt_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-lock-optout-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // Old config without `auto_connect_enabled` that explicitly opted
+        // out of lock-screen control: the legacy default-on block must not
+        // clobber the stored false.
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":false,"allow_prelogin_auto_connect":false}"#,
+        )
+        .unwrap();
+        let opted_out = Config::load(&path).unwrap();
+        assert!(!opted_out.allow_lock_screen_control);
+        assert!(!opted_out.allow_prelogin_auto_connect);
+        assert!(opted_out.auto_connect_enabled);
+        // Absent keys still get the documented default-on policy.
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional"}"#,
+        )
+        .unwrap();
+        let absent = Config::load(&path).unwrap();
+        assert!(absent.allow_lock_screen_control);
+        assert!(absent.allow_prelogin_auto_connect);
+        assert!(absent.auto_connect_enabled);
+        // Current-schema configs keep explicit values untouched.
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":false,"allow_prelogin_auto_connect":false,"auto_connect_enabled":false,"config_version":3}"#,
+        )
+        .unwrap();
+        let existing = Config::load(&path).unwrap();
+        assert!(!existing.allow_lock_screen_control);
+        assert!(!existing.allow_prelogin_auto_connect);
+        assert!(!existing.auto_connect_enabled);
+        std::fs::write(
+            &path,
+            r#"{"device_name":"station","listen_port":42110,"mode":"Bidirectional","allow_lock_screen_control":true,"allow_prelogin_auto_connect":true,"auto_connect_enabled":true,"config_version":3}"#,
+        )
+        .unwrap();
+        let existing_on = Config::load(&path).unwrap();
+        assert!(existing_on.allow_lock_screen_control);
+        assert!(existing_on.allow_prelogin_auto_connect);
+        assert!(existing_on.auto_connect_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

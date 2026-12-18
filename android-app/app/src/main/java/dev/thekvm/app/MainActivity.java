@@ -21,6 +21,8 @@ public class MainActivity extends AppCompatActivity implements NativeBridge.List
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Drop the starting/splash theme before any view is inflated.
+        setTheme(R.style.Theme_TheKVM);
         super.onCreate(savedInstanceState);
         binding = ActivityMainBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
@@ -40,6 +42,13 @@ public class MainActivity extends AppCompatActivity implements NativeBridge.List
         });
 
         binding.bottomNav.setSelectedItemId(R.id.nav_devices);
+        // setSelectedItemId normally runs the listener, but if the menu already
+        // considers Devices selected it can be skipped. Make sure the host is
+        // never left empty (which would look like a stuck dark/blank screen).
+        getSupportFragmentManager().executePendingTransactions();
+        if (getSupportFragmentManager().findFragmentById(R.id.nav_host) == null) {
+            show(new DevicesFragment());
+        }
     }
 
     private void show(@NonNull Fragment fragment) {

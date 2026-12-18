@@ -412,7 +412,12 @@ fn build_runtime() -> tokio::runtime::Runtime {
     // with trim_allocator() below, idle RSS tracks the live set.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        // Bound blocking-pool growth: loginctl/clipboard/filesystem
+        // probes are short and never need hundreds of parked threads
+        // (each with a stack) when the machine is under memory pressure.
+        .max_blocking_threads(32)
         .thread_stack_size(2 * 1024 * 1024)
+        .thread_name("thekvm-worker")
         .enable_all()
         .build()
         .expect("build kvm-daemon tokio runtime")
