@@ -146,16 +146,19 @@ pub(crate) fn speeds_now_revision() -> u64 {
     ms.max(1)
 }
 
-/// Receiver-side per-peer pointer/scroll scaling (sliders 1..=10,
-/// factor = step/5). Applied at the top of `process_remote_input` —
-/// after dedup/barrier, before tracking — so the tracked cursor,
-/// hop logic and the injected cursor all integrate the SAME scaled
-/// deltas. Fixed-point remainders keep sub-step motion exact at
+/// Per-peer pointer/scroll scaling (fine hundredths: 20..=400 = 0.20x..=4.00x,
+/// neutral 100 = 1.00x). Fixed-point remainders keep sub-step motion exact at
 /// factors below 1.0 (no truncation-to-zero dead zone).
+///
+/// With the negotiated sender-side scaling path this same scaler runs on the
+/// DRIVER before routing: the sender's virtual cursor/edge math then advances
+/// in the exact scaled space the receiver displays (no mid-screen edge
+/// cut-off when the slider is not neutral). Older receivers keep scaling on
+/// their side; newer receivers skip scaling when the sender acknowledged it.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerSpeedScale {
-    pointer_step: i64,
-    scroll_step: i64,
+    pointer_fine: i64,
+    scroll_fine: i64,
     revision: u64,
     /// Last revision received FROM the driver (Hello/PointerSettings):
     /// a book revision equal to it originated on the driver side and
@@ -170,13 +173,20 @@ pub(crate) struct PeerSpeedScale {
     wheel_rem_y: i64,
 }
 
-const SPEED_DENOM: i64 = kvm_protocol::pairing::SPEED_STEP_NEUTRAL as i64;
+const SPEED_DENOM: i64 = kvm_protocol::pairing::SPEED_FINE_NEUTRAL as i64;
+
+fn speed_fine_from_legacy(pointer: u8, scroll: u8) -> (u16, u16) {
+    (
+        kvm_protocol::pairing::speed_fine_from_step(pointer),
+        kvm_protocol::pairing::speed_fine_from_step(scroll),
+    )
+}
 
 impl PeerSpeedScale {
-    fn new(pointer: u8, scroll: u8, revision: u64) -> Self {
+    fn new(pointer_fine: u16, scroll_fine: u16, revision: u64) -> Self {
         Self {
-            pointer_step: i64::from(kvm_protocol::pairing::clamped_speed_step(pointer)),
-            scroll_step: i64::from(kvm_protocol::pairing::clamped_speed_step(scroll)),
+            pointer_fine: i64::from(kvm_protocol::pairing::clamped_speed_fine(pointer_fine)),
+            scroll_fine: i64::from(kvm_protocol::pairing::clamped_speed_fine(scroll_fine)),
             revision,
             last_driver_revision: 0,
             global_seen: SPEEDS_GLOBAL_REVISION.load(std::sync::atomic::Ordering::Acquire),
@@ -189,9 +199,14 @@ impl PeerSpeedScale {
         }
     }
 
-    fn apply(&mut self, pointer: u8, scroll: u8, revision: u64) {
-        self.pointer_step = i64::from(kvm_protocol::pairing::clamped_speed_step(pointer));
-        self.scroll_step = i64::from(kvm_protocol::pairing::clamped_speed_step(scroll));
+    fn new_legacy(pointer: u8, scroll: u8, revision: u64) -> Self {
+        let (p, s) = speed_fine_from_legacy(pointer, scroll);
+        Self::new(p, s, revision)
+    }
+
+    fn apply(&mut self, pointer_fine: u16, scroll_fine: u16, revision: u64) {
+        self.pointer_fine = i64::from(kvm_protocol::pairing::clamped_speed_fine(pointer_fine));
+        self.scroll_fine = i64::from(kvm_protocol::pairing::clamped_speed_fine(scroll_fine));
         self.revision = revision;
         // Fractional carry belongs to the old factor; restart clean.
         self.rem_x = 0;
@@ -202,20 +217,31 @@ impl PeerSpeedScale {
         self.wheel_rem_y = 0;
     }
 
-    fn scale_axis(value: i64, step: i64, rem: &mut i64) -> i64 {
-        let total = value.saturating_mul(step).saturating_add(*rem);
+    fn apply_legacy(&mut self, pointer: u8, scroll: u8, revision: u64) {
+        let (p, s) = speed_fine_from_legacy(pointer, scroll);
+        self.apply(p, s, revision);
+    }
+
+    fn scale_axis(value: i64, fine: i64, rem: &mut i64) -> i64 {
+        if fine == SPEED_DENOM {
+            return value;
+        }
+        let total = value.saturating_mul(fine).saturating_add(*rem);
         let out = total / SPEED_DENOM;
         *rem = total % SPEED_DENOM;
         out
     }
 
-    fn scale_wheel_axis(detents: i64, step: i64, rem: &mut i64) -> i64 {
+    fn scale_wheel_axis(detents: i64, fine: i64, rem: &mut i64) -> i64 {
+        if fine == SPEED_DENOM {
+            return detents;
+        }
         // rem carries OUTPUT-domain 120ths (0..120 magnitude): fold
         // it back into the numerator so sub-detent travel accumulates
         // across events until it completes a whole detent.
         let total = detents
             .saturating_mul(120)
-            .saturating_mul(step)
+            .saturating_mul(fine)
             .saturating_add((*rem).saturating_mul(SPEED_DENOM));
         let out120 = total / SPEED_DENOM;
         let out = out120 / 120;
@@ -224,23 +250,26 @@ impl PeerSpeedScale {
     }
 
     fn scale_event(&mut self, event: InputEvent) -> InputEvent {
+        if self.pointer_fine == SPEED_DENOM && self.scroll_fine == SPEED_DENOM {
+            return event;
+        }
         match event {
             InputEvent::MouseMove { dx, dy } => InputEvent::MouseMove {
-                dx: Self::scale_axis(i64::from(dx), self.pointer_step, &mut self.rem_x)
+                dx: Self::scale_axis(i64::from(dx), self.pointer_fine, &mut self.rem_x)
                     .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                dy: Self::scale_axis(i64::from(dy), self.pointer_step, &mut self.rem_y)
+                dy: Self::scale_axis(i64::from(dy), self.pointer_fine, &mut self.rem_y)
                     .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             },
             InputEvent::SmoothWheel { x, y } => InputEvent::SmoothWheel {
-                x: Self::scale_axis(i64::from(x), self.scroll_step, &mut self.smooth_rem_x)
+                x: Self::scale_axis(i64::from(x), self.scroll_fine, &mut self.smooth_rem_x)
                     .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                y: Self::scale_axis(i64::from(y), self.scroll_step, &mut self.smooth_rem_y)
+                y: Self::scale_axis(i64::from(y), self.scroll_fine, &mut self.smooth_rem_y)
                     .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             },
             InputEvent::Wheel(delta) => InputEvent::Wheel(WheelDelta {
-                x: Self::scale_wheel_axis(i64::from(delta.x), self.scroll_step, &mut self.wheel_rem_x)
+                x: Self::scale_wheel_axis(i64::from(delta.x), self.scroll_fine, &mut self.wheel_rem_x)
                     .clamp(i16::MIN as i64, i16::MAX as i64) as i16,
-                y: Self::scale_wheel_axis(i64::from(delta.y), self.scroll_step, &mut self.wheel_rem_y)
+                y: Self::scale_wheel_axis(i64::from(delta.y), self.scroll_fine, &mut self.wheel_rem_y)
                     .clamp(i16::MIN as i64, i16::MAX as i64) as i16,
             }),
             other => other,
@@ -265,18 +294,22 @@ async fn refresh_peer_speeds(
     scale.global_seen = global;
     let speeds = {
         let book = peers.read().await;
-        book.peer_speeds(fingerprint)
+        book.peer_speeds_fine(fingerprint)
     };
-    let Some((pointer, scroll, revision)) = speeds else {
+    let Some((pointer_fine, scroll_fine, revision)) = speeds else {
         return;
     };
     if revision <= scale.revision {
         return;
     }
-    scale.apply(pointer, scroll, revision);
+    scale.apply(pointer_fine, scroll_fine, revision);
+    let pointer = kvm_protocol::pairing::speed_step_from_fine(pointer_fine);
+    let scroll = kvm_protocol::pairing::speed_step_from_fine(scroll_fine);
     tracing::info!(
         pointer,
         scroll,
+        pointer_fine,
+        scroll_fine,
         revision,
         "peer speed scale updated"
     );
@@ -287,6 +320,8 @@ async fn refresh_peer_speeds(
                 pointer,
                 scroll,
                 revision,
+                pointer_fine: Some(pointer_fine),
+                scroll_fine: Some(scroll_fine),
             },
             Duration::from_millis(300),
         )
@@ -3205,6 +3240,7 @@ pub async fn send_test(address: &str, usage: u16) -> Result<()> {
             screen_geometry: local_screen_geometry(&config.layout),
             link_id: None,
             udp_motion: false,
+            sender_scales_speeds: false,
         },
         None,
     )
@@ -3263,6 +3299,7 @@ pub async fn capture(address: &str) -> Result<()> {
             screen_geometry: local_screen_geometry(&config.layout),
             link_id: None,
             udp_motion: false,
+            sender_scales_speeds: false,
         },
         None,
         &data_dir(),
@@ -3290,6 +3327,7 @@ pub async fn capture(address: &str) -> Result<()> {
         capabilities.smooth_scroll,
         capabilities.pinch_zoom,
         config.reverse_scroll,
+        capabilities.clipboard_tree,
     )
     .await;
     // Keep local input usable after Ctrl+C, peer loss, or any protocol error.
@@ -3351,25 +3389,42 @@ fn mint_epoch_id() -> u64 {
 
 /// Merge the local user peer book and the system daemon peer book so address
 /// healing and trust resolution always see the union of pinned peers.
+fn merge_system_peer(merged: &mut PeerBook, peer: kvm_protocol::pairing::Peer) {
+    if !merged.is_pinned(&peer.fingerprint_hex) {
+        merged.peers.push(peer);
+        return;
+    }
+    let Some(existing) = merged
+        .peers
+        .iter_mut()
+        .find(|p| p.fingerprint_hex == peer.fingerprint_hex)
+    else {
+        return;
+    };
+    if existing.address.is_none() {
+        existing.address = peer.address;
+    }
+    // The privileged daemon owns the live speed sliders (the UI's
+    // SetPeerSpeeds writes its book). A peer pinned in the user book keeps
+    // its own pin entry here, so without this merge the sender child never
+    // sees a slider change stored by the service daemon — speed scaling
+    // and PointerSettings were stuck at its stale revision.
+    if peer.speeds_revision > existing.speeds_revision {
+        existing.pointer_speed = peer.pointer_speed;
+        existing.scroll_speed = peer.scroll_speed;
+        existing.pointer_speed_fine = peer.pointer_speed_fine;
+        existing.scroll_speed_fine = peer.scroll_speed_fine;
+        existing.speeds_revision = peer.speeds_revision;
+    }
+}
+
 fn load_merged_peer_book(dir: &std::path::Path) -> PeerBook {
     let mut merged = PeerBook::load_or_create(dir).unwrap_or_default();
     let sys_dir = system_data_dir();
     if sys_dir != dir {
         if let Ok(sys_book) = PeerBook::load_or_create(&sys_dir) {
             for peer in sys_book.peers {
-                if !merged.is_pinned(&peer.fingerprint_hex) {
-                    merged.peers.push(peer);
-                } else if peer.address.is_some() {
-                    if let Some(existing) = merged
-                        .peers
-                        .iter_mut()
-                        .find(|p| p.fingerprint_hex == peer.fingerprint_hex)
-                    {
-                        if existing.address.is_none() {
-                            existing.address = peer.address;
-                        }
-                    }
-                }
+                merge_system_peer(&mut merged, peer);
             }
         }
     }
@@ -3660,6 +3715,7 @@ pub async fn connect(
                 screen_geometry: truthful_local_geometry(&config.layout),
                 link_id,
                 udp_motion: true, // UDP cemented: every dial offers motion fast path
+                sender_scales_speeds: false,
             },
             None,
             &dir,
@@ -3919,6 +3975,9 @@ async fn run_windows_service_controller(
                     screen_geometry,
                     link_id: None,
                     udp_motion: false,
+                    // Legacy service-controller path: receiver scales (old
+                    // behaviour) until it opts into sender-side scaling.
+                    sender_scales_speeds: false,
                 },
                 None,
             )
@@ -3927,8 +3986,6 @@ async fn run_windows_service_controller(
                 Ok((connection, mut send, recv, motion_send, capabilities)) => {
                     let peer_fingerprint = peer_fingerprint(&connection)?;
                     note_peer_address(&data_dir(), &peer_fingerprint, &address);
-                    let snapshot = state.snapshot();
-                    send_state_sync(&mut send, snapshot.state).await?;
                     // Edge-gated greeter driving (MWB parity at the lock
                     // screen): capture starts NON-exclusive, so the
                     // native greeter cursor moves freely on THIS desktop
@@ -3955,12 +4012,18 @@ async fn run_windows_service_controller(
                         router
                     });
                     if router.is_some() {
+                        // Edge-gated controller starts local: sending
+                        // StateSync before the first PointerHandoff would
+                        // claim the receiver's single-driver slot while this
+                        // side is not driving yet. Handoff sends it instead.
                         let _ = set_controller_exclusive(&mut capture, false);
                     } else {
                         tracing::warn!(
                             "service controller has no screen arrangement; falling back to exclusive greeter capture"
                         );
                         set_controller_exclusive(&mut capture, true)?;
+                        let snapshot = state.snapshot();
+                        send_state_sync(&mut send, snapshot.state).await?;
                     }
                     let result = run_windows_service_capture_stream(
                         connection,
@@ -4121,6 +4184,18 @@ async fn run_windows_service_capture_stream(
                 Some(crate::windows_helper::ServiceCaptureEvent::Input(event)) => {
                     // Drive-task heartbeat (see TASK_HEARTBEAT_MS).
                     stamp_task_heartbeat();
+                    // Track physical hold state BEFORE routing: a button or
+                    // key held while local at the greeter must still be in
+                    // the next handoff StateSync, and a release while local
+                    // must clear it. Only physical transitions update state;
+                    // synthetic pinch-expansion Ctrl below must not be
+                    // recorded as a held key.
+                    if matches!(
+                        event,
+                        InputEvent::Key(_) | InputEvent::MouseButton { .. }
+                    ) {
+                        let _ = state.record(event);
+                    }
                     // ---- routing: local vs driving (EdgeRouter) ----
                     let mut forward_events: Vec<InputEvent> = Vec::new();
                     if let Some(router) = router.as_mut() {
@@ -4302,7 +4377,10 @@ async fn run_windows_service_capture_stream(
                                     .await;
                                     drive_active = false;
                                     drive_target = None;
-                                    *state = CapturedState::default();
+                                    // Keep physical hold state: a still-held
+                                    // Left/key stays tracked through local
+                                    // control so the next crossing carries
+                                    // it in StateSync instead of dropping it.
                                     pinch_held = false;
                                 }
                             }
@@ -4318,7 +4396,6 @@ async fn run_windows_service_capture_stream(
                     let mut event_send_failed: Option<anyhow::Error> = None;
                     let event = apply_reverse_scroll(fwd, reverse_scroll);
                     for out in pinch_for_send(event, peer_pinch, physical_ctrl, &mut pinch_held) {
-                        state.record(out);
                         let Some(outgoing) =
                             outgoing_wheel_event(out, peer_smooth, &mut wheel_debt)
                         else {
@@ -5135,6 +5212,12 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
     // style and screen placement follow a running session with no relink.
     let mut config_watch = tokio::time::interval(Duration::from_millis(500));
     config_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Live speed slider polling: the topology child reads the peer book
+    // from disk, so poll fast while a drive is active (a slider drag must
+    // change scaling within a frame or two, not on the 500ms settings
+    // cadence). Idle costs nothing when the select arm is gated.
+    let mut speed_watch = tokio::time::interval(Duration::from_millis(20));
+    speed_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let config_path = dir.join("config.json");
     let mut config_meta_seen: Option<(std::time::SystemTime, u64)> =
         std::fs::metadata(&config_path)
@@ -5499,20 +5582,35 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     Some(RemoteSignal::PointerSettings {
                         pointer,
                         scroll,
+                        pointer_fine,
+                        scroll_fine,
                         revision,
                     }) => {
+                        let pointer_fine = pointer_fine
+                            .map(kvm_protocol::pairing::clamped_speed_fine)
+                            .unwrap_or_else(|| {
+                                kvm_protocol::pairing::speed_fine_from_step(pointer)
+                            });
+                        let scroll_fine = scroll_fine
+                            .map(kvm_protocol::pairing::clamped_speed_fine)
+                            .unwrap_or_else(|| {
+                                kvm_protocol::pairing::speed_fine_from_step(scroll)
+                            });
                         if let Some(session) =
                             signal_session(from_active, &mut active, &mut parked)
                         {
                             if revision > session.speeds_revision {
-                                session.peer_pointer_speed = pointer;
-                                session.peer_scroll_speed = scroll;
+                                session.peer_pointer_speed_fine = pointer_fine;
+                                session.peer_scroll_speed_fine = scroll_fine;
+                                session.speed_scale.apply(pointer_fine, scroll_fine, revision);
                                 session.speeds_revision = revision;
                                 session.speeds_sent_revision =
                                     session.speeds_sent_revision.max(revision);
                                 tracing::info!(
                                     pointer,
                                     scroll,
+                                    pointer_fine,
+                                    scroll_fine,
                                     revision,
                                     "peer speed scale set by receiver"
                                 );
@@ -5523,6 +5621,10 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         if let Some(link) = link.as_ref() {
                             let fp = link.fingerprint.clone();
                             let candidates = daemon_control_candidates(&dir);
+                            let legacy_pointer =
+                                kvm_protocol::pairing::speed_step_from_fine(pointer_fine);
+                            let legacy_scroll =
+                                kvm_protocol::pairing::speed_step_from_fine(scroll_fine);
                             tokio::spawn(async move {
                                 for candidate_dir in candidates {
                                     let applied = tokio::time::timeout(
@@ -5531,8 +5633,10 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                                             candidate_dir,
                                             kvm_protocol::control::ControlRequest::SetPeerSpeeds {
                                                 fingerprint_hex: fp.clone(),
-                                                pointer: Some(pointer),
-                                                scroll: Some(scroll),
+                                                pointer: Some(legacy_pointer),
+                                                scroll: Some(legacy_scroll),
+                                                pointer_fine: Some(pointer_fine),
+                                                scroll_fine: Some(scroll_fine),
                                                 revision: Some(revision),
                                             },
                                         ),
@@ -5798,6 +5902,8 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         name,
                         total_bytes,
                         chunks,
+                        relative_path,
+                        is_directory,
                     }) => {
                         let Some(session) = signal_session(from_active, &mut active, &mut parked) else {
                             continue;
@@ -5806,7 +5912,15 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                             continue;
                         }
                         if matches!(
-                            files_assembly.feed_file_start(revision, &name, total_bytes, chunks, clipboard_max_bytes),
+                            files_assembly.feed_file_start(
+                                revision,
+                                &name,
+                                total_bytes,
+                                chunks,
+                                clipboard_max_bytes,
+                                relative_path.as_deref(),
+                                is_directory,
+                            ),
                             FilesFeed::Dropped
                         ) {
                             tracing::warn!(revision, %name, "peer file header refused");
@@ -6286,11 +6400,13 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                     else {
                         continue;
                     };
+                    let peer_clipboard_tree = session.peer_clipboard_tree;
                     match send_clipboard_change(
                         &mut session.send,
                         clipboard_revision,
                         change,
                         config.clipboard_max_bytes() as u64,
+                        peer_clipboard_tree,
                     )
                     .await
                     {
@@ -6325,6 +6441,7 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                 None => clipboard_enabled = false,
             },
             _ = config_watch.tick() => {
+                native_reclaim.tick(kvm_platform::capture::inbound_echo_count());
                 let current_meta = std::fs::metadata(&config_path)
                     .ok()
                     .and_then(|m| Some((m.modified().ok()?, m.len())));
@@ -6338,26 +6455,38 @@ async fn connect_topology(link: Option<TopologyLink>, identity: Identity) -> Res
                         &mut pending_layout,
                     );
                 }
+            }
+            _ = speed_watch.tick(), if active.is_some() => {
                 // Live per-peer speed push: a slider change on THIS
                 // side (UI -> daemon peer book) reaches the receiver
                 // as a PointerSettings frame; stored revision decides.
+                // Applied to the sender-side scaler in the same tick so
+                // the driver's virtual cursor stays in the receiver's
+                // coordinate space.
                 if let Some(session) = active.as_mut() {
                     let fp = router
                         .screen(session.target)
                         .and_then(|screen| screen.peer_fingerprint.clone());
                     if let Some(fp) = fp {
                         if let Some((p, s, r)) =
-                            load_merged_peer_book(&dir).peer_speeds(&fp)
+                            load_merged_peer_book(&dir).peer_speeds_fine(&fp)
                         {
                             if r > session.speeds_sent_revision {
-                                session.peer_pointer_speed = p;
-                                session.peer_scroll_speed = s;
+                                session.peer_pointer_speed_fine = p;
+                                session.peer_scroll_speed_fine = s;
+                                session.speed_scale.apply(p, s, r);
                                 session.speeds_revision = r;
+                                let legacy_p =
+                                    kvm_protocol::pairing::speed_step_from_fine(p);
+                                let legacy_s =
+                                    kvm_protocol::pairing::speed_step_from_fine(s);
                                 let sent = write_frame_bounded(
                                     &mut session.send,
                                     &WireMessage::PointerSettings {
-                                        pointer: p,
-                                        scroll: s,
+                                        pointer: legacy_p,
+                                        scroll: legacy_s,
+                                        pointer_fine: Some(p),
+                                        scroll_fine: Some(s),
                                         revision: r,
                                     },
                                     Duration::from_millis(500),
@@ -6723,6 +6852,8 @@ struct TopologySession {
     response_drain: tokio::task::JoinHandle<()>,
     event_barrier: u64,
     clipboard_enabled: bool,
+    /// Peer accepts recursive clipboard folder trees (negotiated).
+    peer_clipboard_tree: bool,
     remote_clipboard_revision: u64,
     /// Whether this peer injects high-resolution touchpad scroll. When it
     /// does not, captured `SmoothWheel` events are downgraded to detent
@@ -6845,10 +6976,16 @@ struct TopologySession {
     /// Last DragPosition sent (receiver logical coords + stamp) for
     /// the motion throttle in the Forward arm.
     drag_last_position_sent: Option<(i32, i32, std::time::Instant)>,
-    /// Winning per-peer speed sliders for this session (receiver
-    /// applies them; tracked here for display/adoption bookkeeping).
-    peer_pointer_speed: u8,
-    peer_scroll_speed: u8,
+    /// Winning per-peer speed multipliers (hundredths) for this session.
+    peer_pointer_speed_fine: u16,
+    peer_scroll_speed_fine: u16,
+    /// Sender-side scaler (remainders included) used when the receiver
+    /// acknowledged sender scaling. Keeps the driver virtual cursor,
+    /// edge/hop math and receiver-visible cursor in the same scaled space.
+    speed_scale: PeerSpeedScale,
+    /// True when this session's sender scales motion/scroll before routing
+    /// (peer acknowledged `sender_scales_speeds`).
+    sender_scales_speeds: bool,
     /// Revision of the winning speeds; live changes detected by the
     /// config-watch poll compare against `speeds_sent_revision`.
     speeds_revision: u64,
@@ -6926,6 +7063,8 @@ enum RemoteSignal {
         name: String,
         total_bytes: u64,
         chunks: u32,
+        relative_path: Option<String>,
+        is_directory: bool,
     },
     ClipboardFileChunk {
         revision: u64,
@@ -6954,6 +7093,8 @@ enum RemoteSignal {
     PointerSettings {
         pointer: u8,
         scroll: u8,
+        pointer_fine: Option<u16>,
+        scroll_fine: Option<u16>,
         revision: u64,
     },
     Closed,
@@ -8399,6 +8540,11 @@ struct NativeReclaim {
     seen_echo: u64,
     accum_px: i64,
     last_fire: Option<std::time::Instant>,
+    /// Echo count observed on the previous periodic sample (see `tick`):
+    /// once two samples agree, echo growth is stale (the peer drive that
+    /// produced it has stopped) and is re-baselined so a later local click
+    /// or motion cannot drop an unrelated inbound session.
+    last_tick_echo: u64,
 }
 
 const NATIVE_RECLAIM_MIN_ECHO_GROWTH: u64 = 3;
@@ -8448,6 +8594,21 @@ impl NativeReclaim {
     fn reset(&mut self, echo_now: u64) {
         self.seen_echo = echo_now;
         self.accum_px = 0;
+    }
+
+    /// Periodic echo quiescence check (called from the 500ms loop tick):
+    /// while the peer is driving, echo growth advances on every sample.
+    /// Two consecutive samples with the same count prove the echo stream
+    /// has stopped — discard its cumulative growth so it cannot be
+    /// misread as a fresh takeover when the human next touches local
+    /// input, and reset the motion accumulator with it.
+    fn tick(&mut self, echo_now: u64) {
+        if echo_now > self.last_tick_echo {
+            self.last_tick_echo = echo_now;
+        } else if echo_now != self.seen_echo {
+            self.seen_echo = echo_now;
+            self.accum_px = 0;
+        }
     }
 }
 
@@ -9079,6 +9240,17 @@ async fn handle_topology_event(
             }
         }
     }
+    // Sender-side speed scaling (new-new links): scale pointer/wheel deltas
+    // BEFORE the router's tracked remote cursor integrates them, so the
+    // virtual cursor, edge/hop thresholds and the visible receiver cursor
+    // all live in the same scaled coordinate space. This is what stops a
+    // slider below/above neutral from reaching the edge (and returning
+    // home) while the visible pointer is still mid-screen.
+    if let Some(session) = active.as_mut() {
+        if session.sender_scales_speeds {
+            captured.event = session.speed_scale.scale_event(captured.event);
+        }
+    }
     let cursor_before = router.cursor_position();
     let _arm = ArmTimer::new("route", Duration::from_millis(100));
     let routed = router.route(captured.event);
@@ -9092,6 +9264,14 @@ async fn handle_topology_event(
     }
     match routed {
         RoutedEvent::Local(event) => {
+            if kvm_platform::trace::input_diag_enabled()
+                && matches!(
+                    event,
+                    InputEvent::MouseButton { .. } | InputEvent::Key(_)
+                )
+            {
+                tracing::info!(event = ?event, "input route local");
+            }
             // Scroll that arrives with nobody driven stays local (scroll
             // alone never opens a crossing): count it so the journal
             // distinguishes "hook is dead" from "scrolled while local".
@@ -9164,6 +9344,14 @@ async fn handle_topology_event(
             };
             if session.target != target {
                 bail!("topology router/session target mismatch");
+            }
+            if kvm_platform::trace::input_diag_enabled()
+                && matches!(
+                    event,
+                    InputEvent::MouseButton { .. } | InputEvent::Key(_)
+                )
+            {
+                tracing::info!(?target, event = ?event, "input route forward");
             }
             // Outbound-activity stamp for the idle-dual arbitration (see
             // probe_inbound_yield): any event routed to the peer proves
@@ -9359,6 +9547,29 @@ async fn handle_topology_event(
                     }
                 }
                 *sequence = sequence.wrapping_add(1);
+                if kvm_platform::trace::input_diag_enabled()
+                    && matches!(
+                        outgoing,
+                        InputEvent::MouseButton { .. } | InputEvent::Key(_)
+                    )
+                {
+                    tracing::info!(
+                        seq = *sequence,
+                        event = ?outgoing,
+                        "input send"
+                    );
+                } else if kvm_platform::trace::input_trace_enabled()
+                    && matches!(
+                        outgoing,
+                        InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. }
+                    )
+                {
+                    tracing::info!(
+                        seq = *sequence,
+                        event = ?outgoing,
+                        "input trace: send wheel"
+                    );
+                }
                 // Pointer motion rides the UDP fast path when negotiated
                 // (encrypted datagrams on their own socket — no stream,
                 // no head-of-line blocking, no 3s write stall), else the
@@ -9595,6 +9806,10 @@ async fn handle_topology_event(
             drive_step(9);
             let (x, y) = router.cursor_position();
             let _ = capture_control.warp_cursor(x, y);
+            // Re-baseline native reclaim after the homecoming warp: any
+            // own-device echo it leaves behind is machine noise, never a
+            // reason to drop a later inbound peer drive.
+            native_reclaim.reset(kvm_platform::capture::inbound_echo_count());
             // A return parks the stream (and keeps pinging it), so any key
             // or button still held at the crossing would stay held on the
             // peer until the NEXT return replaces the park: the physical
@@ -10098,6 +10313,7 @@ async fn open_topology_session(request: TopologyOpen<'_>) -> Result<TopologySess
         screen_geometry: local_geometry,
         link_id,
         udp_motion: want_udp_motion,
+        sender_scales_speeds: true,
     };
     // Warm first: an episode on the live association skips endpoint setup
     // and the QUIC handshake, so the crossing feels instant. A stale
@@ -10183,6 +10399,7 @@ async fn open_topology_session(request: TopologyOpen<'_>) -> Result<TopologySess
             &initial_clipboard,
             clipboard_revision,
             clipboard_max_bytes,
+            capabilities.clipboard_tree,
         )
         .await?;
     }
@@ -10219,7 +10436,9 @@ async fn open_topology_session(request: TopologyOpen<'_>) -> Result<TopologySess
     );
     // Normalize the first event for this peer's scroll capability exactly
     // like every later event: an older peer gets detents, never raw 120ths
-    // it would misread as hundreds of detents.
+    // it would misread as hundreds of detents. The event is the router's
+    // handoff remainder (already in the sender's scaled space when sender
+    // scaling is active) — never scale it a second time.
     let first_event = first_event.and_then(|event| {
         outgoing_wheel_event(event, session.peer_smooth, &mut session.wheel_debt)
     });
@@ -10258,6 +10477,7 @@ fn episode_policy<'a>(
         screen_geometry: local_geometry,
         link_id: link.and_then(|link| link.link_id),
         udp_motion: true, // UDP cemented: every dial offers motion fast path
+        sender_scales_speeds: true,
     }
 }
 
@@ -10586,11 +10806,14 @@ async fn resume_parked_session(
             &initial_clipboard,
             clipboard_revision,
             clipboard_max_bytes,
+            session.peer_clipboard_tree,
         )
         .await?;
     }
     drive_step(64);
     let first_event = first_event.and_then(|event| {
+        // Already in the router's scaled space (see open_topology_session):
+        // scaling the handoff remainder again would offset the first step.
         outgoing_wheel_event(event, session.peer_smooth, &mut session.wheel_debt)
     });
     if let Some(event) = first_event {
@@ -10833,6 +11056,7 @@ fn spawn_episode_driver(
         response_drain,
         event_barrier,
         clipboard_enabled: capabilities.clipboard_enabled,
+        peer_clipboard_tree: capabilities.clipboard_tree,
         remote_clipboard_revision: 0,
         peer_smooth: capabilities.smooth_scroll,
         peer_pinch: capabilities.pinch_zoom,
@@ -10842,8 +11066,14 @@ fn spawn_episode_driver(
         drag_session: crate::drag::DragSession::default(),
         drag_next_id: 1,
         drag_last_position_sent: None,
-        peer_pointer_speed: capabilities.pointer_speed,
-        peer_scroll_speed: capabilities.scroll_speed,
+        peer_pointer_speed_fine: capabilities.pointer_speed_fine,
+        peer_scroll_speed_fine: capabilities.scroll_speed_fine,
+        speed_scale: PeerSpeedScale::new(
+            capabilities.pointer_speed_fine,
+            capabilities.scroll_speed_fine,
+            capabilities.speeds_revision,
+        ),
+        sender_scales_speeds: capabilities.receiver_skips_speed_scale,
         speeds_revision: capabilities.speeds_revision,
         speeds_sent_revision: capabilities.speeds_revision,
         pinch_held: false,
@@ -11042,12 +11272,16 @@ async fn drain_peer_responses(
                 name,
                 total_bytes,
                 chunks,
+                relative_path,
+                is_directory,
             } => {
                 let _ = signal.send(RemoteSignal::ClipboardFileStart {
                     revision,
                     name,
                     total_bytes,
                     chunks,
+                    relative_path,
+                    is_directory,
                 });
             }
             WireMessage::ClipboardFileChunk {
@@ -11085,11 +11319,15 @@ async fn drain_peer_responses(
             WireMessage::PointerSettings {
                 pointer,
                 scroll,
+                pointer_fine,
+                scroll_fine,
                 revision,
             } => {
                 let _ = signal.send(RemoteSignal::PointerSettings {
                     pointer,
                     scroll,
+                    pointer_fine,
+                    scroll_fine,
                     revision,
                 });
             }
@@ -11261,6 +11499,39 @@ fn start_capture(
                                 tracing::warn!(%error, failures, "input capture backend failed; rebuilding");
                             }
                             backend = None;
+                            // A dying backend cannot observe releases for
+                            // keys/buttons it was holding in captured state:
+                            // emit explicit releases and clear the state so
+                            // no phantom hold enters a later StateSync.
+                            let released: Vec<CapturedEvent> = thread_state
+                                .lock()
+                                .map(|mut state| {
+                                    let events = state.release_all_events();
+                                    events
+                                        .into_iter()
+                                        .map(|event| CapturedEvent {
+                                            event,
+                                            event_id: state.next_event_id(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut release_failed = false;
+                            for captured in released {
+                                if !capture_send_bounded(
+                                    &priority_tx,
+                                    captured,
+                                    &thread_stop,
+                                    &mut backend,
+                                    &thread_exclusive,
+                                ) {
+                                    release_failed = true;
+                                    break;
+                                }
+                            }
+                            if release_failed {
+                                break 'capture;
+                            }
                             // A dying backend mid-pinch never emits
                             // PinchEnd: synthesize one so downstream
                             // per-session pinch holds (legacy synthetic
@@ -11357,8 +11628,45 @@ fn start_capture(
                             // re-press, spurious release): key typematic
                             // repeats always pass record (see its docs —
                             // Windows renders hold-repeat from them).
+                            if kvm_platform::trace::input_trace_enabled() {
+                                tracing::info!(event = ?event, "input trace: capture record dropped duplicate");
+                            }
                             continue;
                         };
+                        if kvm_platform::trace::input_diag_enabled() {
+                            match captured.event {
+                                InputEvent::MouseButton { .. } => {
+                                    tracing::info!(
+                                        event = ?captured.event,
+                                        buttons = ?state.buttons,
+                                        keys = state.keys.len(),
+                                        event_id = captured.event_id,
+                                        "input capture button"
+                                    );
+                                }
+                                InputEvent::Key(_) => {
+                                    if kvm_platform::trace::input_trace_enabled() {
+                                        tracing::info!(
+                                            event = ?captured.event,
+                                            buttons = ?state.buttons,
+                                            keys = ?state.keys,
+                                            event_id = captured.event_id,
+                                            "input trace: capture key"
+                                        );
+                                    }
+                                }
+                                InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. } => {
+                                    if kvm_platform::trace::input_trace_enabled() {
+                                        tracing::info!(
+                                            event = ?captured.event,
+                                            event_id = captured.event_id,
+                                            "input trace: capture wheel"
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         captured
                     }
                     Err(_) => CapturedEvent { event, event_id: 0 },
@@ -11818,24 +12126,27 @@ fn start_clipboard_agent(enabled: bool, max_bytes: u64) -> Option<ClipboardAgent
                                     });
                                 } else {
                                     match kvm_platform::clipboard::load_file_list(&paths) {
-                                        Ok(files) if files.len() > 64 => {
-                                            // The wire header rejects >64 files
-                                            // and a send error tears the whole
-                                            // episode down. Drop loudly instead.
+                                        Ok(files)
+                                            if files.len()
+                                                > kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES =>
+                                        {
+                                            // The wire header rejects oversized
+                                            // transfers and a send error tears
+                                            // the whole episode down. Drop loudly.
                                             tracing::warn!(
                                                 files = files.len(),
-                                                "file clipboard over 64 entries; not offered"
+                                                limit =
+                                                    kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES,
+                                                "file clipboard over entry limit; not offered"
                                             );
                                         }
                                         Ok(files) if files.is_empty() => {
-                                            // Folder-only copy (or only
-                                            // unreadable entries): clear the
-                                            // pending suppression loudly
-                                            // instead of silently changing
-                                            // nothing on the peer.
+                                            // No readable entries: clear the
+                                            // pending suppression loudly instead
+                                            // of silently changing nothing.
                                             files_emitted = true;
                                             tracing::warn!(
-                                                "copied paths produced no transferable files (folders are not sent as files); peer clipboard unchanged"
+                                                "copied paths produced no transferable files or folders; peer clipboard unchanged"
                                             );
                                         }
                                         Ok(files) => {
@@ -12116,11 +12427,66 @@ fn split_clipboard_chunks(text: &str) -> Vec<&str> {
 /// caller to stash as latest. Err: the caller tears its own loop down
 /// (every loop tears down differently — drive parks, serve breaks),
 /// so this only sends.
+/// Normalize a file clipboard change for the peer's negotiated format.
+/// Tree-capable peers receive relative paths + directory markers; legacy
+/// peers receive the old flat basename list (folders skipped) capped at
+/// their 64-entry wire limit. Returns None when nothing transferable fits.
+fn prepare_clipboard_files_for_send(
+    files: Vec<(String, Vec<u8>)>,
+    peer_tree: bool,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    let total_entries = files.len();
+    if !peer_tree {
+        let mut out = Vec::new();
+        for (name, bytes) in files {
+            if kvm_platform::clipboard::clipboard_entry_is_dir(&name) {
+                continue;
+            }
+            let basename = kvm_platform::clipboard::clipboard_entry_basename(&name);
+            let safe = sanitize_file_name(basename);
+            if safe.is_empty() {
+                continue;
+            }
+            out.push((safe, bytes));
+            if out.len() > 64 {
+                tracing::warn!(
+                    entries = total_entries,
+                    "legacy peer cannot receive more than 64 flat files; file clipboard not offered"
+                );
+                return None;
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    let mut out = Vec::with_capacity(total_entries);
+    for (name, bytes) in files {
+        let Some(normalized) = kvm_platform::clipboard::sanitize_clipboard_entry_path(&name) else {
+            tracing::warn!(%name, "skipping unsafe clipboard tree entry path");
+            continue;
+        };
+        if out.len() >= kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES {
+            tracing::warn!(
+                entries = total_entries,
+                limit = kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES,
+                "clipboard tree exceeds entry limit; file clipboard not offered"
+            );
+            return None;
+        }
+        if kvm_platform::clipboard::clipboard_entry_is_dir(&normalized) {
+            out.push((normalized, Vec::new()));
+        } else {
+            out.push((normalized, bytes));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 async fn send_clipboard_change(
     send: &mut quinn::SendStream,
     revision: u64,
     change: ClipboardChanged,
     max_bytes: u64,
+    peer_clipboard_tree: bool,
 ) -> Result<Option<(u64, ClipboardChanged)>> {
     let bytes = match &change {
         ClipboardChanged::Text(text) => text.len() as u64,
@@ -12151,7 +12517,10 @@ async fn send_clipboard_change(
                 // rejects it and the caller would tear the episode down.
                 return Ok(None);
             }
-            send_clipboard_files(send, revision, &files).await?;
+            let Some(files) = prepare_clipboard_files_for_send(files, peer_clipboard_tree) else {
+                return Ok(None);
+            };
+            send_clipboard_files(send, revision, &files, peer_clipboard_tree).await?;
             Ok(Some((revision, ClipboardChanged::Files(files))))
         }
         // Return early above; never reached.
@@ -12226,14 +12595,18 @@ async fn send_clipboard_files(
     send: &mut quinn::SendStream,
     revision: u64,
     files: &[(String, Vec<u8>)],
+    peer_clipboard_tree: bool,
 ) -> Result<()> {
     let total_bytes: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
     let budget = Duration::from_secs(10)
         .saturating_add(Duration::from_millis(total_bytes / 1_000))
         .min(Duration::from_secs(180));
-    tokio::time::timeout(budget, send_clipboard_files_inner(send, revision, files))
-        .await
-        .map_err(|_| anyhow::anyhow!("clipboard files send stalled"))??;
+    tokio::time::timeout(
+        budget,
+        send_clipboard_files_inner(send, revision, files, peer_clipboard_tree),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("clipboard files send stalled"))??;
     Ok(())
 }
 
@@ -12241,6 +12614,7 @@ async fn send_clipboard_files_inner(
     send: &mut quinn::SendStream,
     revision: u64,
     files: &[(String, Vec<u8>)],
+    peer_clipboard_tree: bool,
 ) -> Result<()> {
     use base64::Engine as _;
     let total_bytes: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
@@ -12254,30 +12628,74 @@ async fn send_clipboard_files_inner(
     )
     .await?;
     for (name, bytes) in files {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let chunks = split_base64_chunks(&encoded);
-        write_frame(
-            send,
-            &WireMessage::ClipboardFileStart {
-                revision,
-                name: sanitize_file_name(name),
-                total_bytes: bytes.len() as u64,
-                chunks: chunks.len() as u32,
-            },
-        )
-        .await?;
-        for (index, data) in chunks.into_iter().enumerate() {
+        if peer_clipboard_tree {
+            let is_directory = kvm_platform::clipboard::clipboard_entry_is_dir(name);
+            let relative = name.trim_end_matches('/');
+            let basename = relative.rsplit('/').next().unwrap_or(relative);
+            let wire_name = sanitize_file_name(basename);
+            let relative_path = Some(relative.to_owned());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let chunks = if is_directory {
+                Vec::new()
+            } else {
+                split_base64_chunks(&encoded)
+            };
             write_frame(
                 send,
-                &WireMessage::ClipboardFileChunk {
+                &WireMessage::ClipboardFileStart {
                     revision,
-                    index: index as u32,
-                    data: data.to_owned(),
+                    name: wire_name,
+                    total_bytes: if is_directory { 0 } else { bytes.len() as u64 },
+                    chunks: chunks.len() as u32,
+                    relative_path,
+                    is_directory,
                 },
             )
             .await?;
+            if !is_directory {
+                for (index, data) in chunks.into_iter().enumerate() {
+                    write_frame(
+                        send,
+                        &WireMessage::ClipboardFileChunk {
+                            revision,
+                            index: index as u32,
+                            data: data.to_owned(),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            write_frame(send, &WireMessage::ClipboardFileEnd { revision }).await?;
+        } else {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let chunks = split_base64_chunks(&encoded);
+            write_frame(
+                send,
+                &WireMessage::ClipboardFileStart {
+                    revision,
+                    name: sanitize_file_name(
+                        kvm_platform::clipboard::clipboard_entry_basename(name),
+                    ),
+                    total_bytes: bytes.len() as u64,
+                    chunks: chunks.len() as u32,
+                    relative_path: None,
+                    is_directory: false,
+                },
+            )
+            .await?;
+            for (index, data) in chunks.into_iter().enumerate() {
+                write_frame(
+                    send,
+                    &WireMessage::ClipboardFileChunk {
+                        revision,
+                        index: index as u32,
+                        data: data.to_owned(),
+                    },
+                )
+                .await?;
+            }
+            write_frame(send, &WireMessage::ClipboardFileEnd { revision }).await?;
         }
-        write_frame(send, &WireMessage::ClipboardFileEnd { revision }).await?;
     }
     write_frame(
         send,
@@ -12306,17 +12724,12 @@ fn apply_inbound_clipboard_files(
         // doing so re-applied old files over newer content.
         return Ok(false);
     }
-    let mut files = Vec::with_capacity(staged.len());
-    for path in staged {
-        let bytes = std::fs::read(path)
-            .map_err(|error| anyhow::anyhow!("read staged file {}: {error}", path.display()))?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        files.push((name, bytes));
-    }
+    // Rebuild the logical entry list (relative paths + folder markers) from
+    // the staged top-level paths. This preserves folder structure for relay
+    // stashing / next-episode initial sync, and keeps legacy numbered staging
+    // producing the original basename entries.
+    let files = kvm_platform::clipboard::load_file_list(staged)
+        .map_err(|error| anyhow::anyhow!("read staged clipboard files: {error}"))?;
     *latest_files = Some(files);
     if let Some(agent) = clipboard {
         agent.apply_files(staged.to_vec())?;
@@ -12423,6 +12836,7 @@ async fn send_initial_clipboard(
     initial: &ClipboardInitial,
     clipboard_revision: &mut u64,
     clipboard_max_bytes: u64,
+    peer_clipboard_tree: bool,
 ) -> Result<()> {
     let signature = clipboard_initial_signature_cached(initial);
     if signature == LAST_INITIAL_CLIPBOARD_SIG.load(std::sync::atomic::Ordering::Relaxed) {
@@ -12456,8 +12870,12 @@ async fn send_initial_clipboard(
     if let Some(files) = initial.files.as_ref() {
         let total: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         if total <= clipboard_max_bytes && !files.is_empty() {
-            *clipboard_revision = next_clipboard_version(*clipboard_revision);
-            send_clipboard_files(send, *clipboard_revision, files).await?;
+            if let Some(files) =
+                prepare_clipboard_files_for_send(files.clone(), peer_clipboard_tree)
+            {
+                *clipboard_revision = next_clipboard_version(*clipboard_revision);
+                send_clipboard_files(send, *clipboard_revision, &files, peer_clipboard_tree).await?;
+            }
         } else {
             tracing::debug!(bytes = total, "skipping oversized initial clipboard files");
         }
@@ -12807,13 +13225,20 @@ struct FilesAssembly {
     per_file_index: u32,
     per_file_received: u64,
     buffer: String,
+    current_relative: Option<String>,
+    current_is_dir: bool,
+    /// None until the first entry decides legacy flat (false) vs tree (true).
+    tree_mode: Option<bool>,
+    /// Top-level paths offered to the OS clipboard (tree: one per copied
+    /// folder/file; legacy: one staged file path per entry).
     staged: Vec<std::path::PathBuf>,
 }
 
 enum FilesFeed {
     Dropped,
     Pending,
-    /// One file decoded and staged: path it landed at.
+    /// One file decoded and staged: path it landed at (tree mode reports the
+    /// top-level item that contains it).
     FileReady(std::path::PathBuf),
     /// Whole list complete and count-exact.
     Ready(Vec<std::path::PathBuf>),
@@ -12834,7 +13259,10 @@ impl FilesAssembly {
         let old = std::mem::take(self);
         // Stale staging from an aborted transfer is deleted on replace.
         cleanup_staged_dir(&old.staged);
-        if total_bytes > max_bytes || files == 0 || files > 64 {
+        if total_bytes > max_bytes
+            || files == 0
+            || files as usize > kvm_protocol::wire::MAX_CLIPBOARD_FILES
+        {
             return FilesFeed::Dropped;
         }
         self.active = true;
@@ -12843,8 +13271,9 @@ impl FilesAssembly {
         FilesFeed::Pending
     }
 
-    /// Per-file header. Resets the previous file's buffer; the aggregate
-    /// plus this file must stay inside the transfer total.
+    /// Per-entry header. Legacy flat files carry a sanitized basename and
+    /// chunks; tree entries carry a validated relative path (and directory
+    /// markers carry zero bytes/chunks). Mode is fixed by the first entry.
     fn feed_file_start(
         &mut self,
         revision: u64,
@@ -12852,21 +13281,67 @@ impl FilesAssembly {
         total_bytes: u64,
         chunks: u32,
         max_bytes: u64,
+        relative_path: Option<&str>,
+        is_directory: bool,
     ) -> FilesFeed {
-        if !self.active || revision != self.revision || chunks == 0 || name.trim().is_empty() {
+        if !self.active || revision != self.revision || name.trim().is_empty() {
             return FilesFeed::Dropped;
         }
-        let aggregate = self.aggregate_bytes.saturating_add(total_bytes);
-        if aggregate > max_bytes {
+        let tree_entry = relative_path.is_some() || is_directory;
+        let (stored_name, current_relative) = if tree_entry {
+            let Some(path) = relative_path else {
+                return FilesFeed::Dropped;
+            };
+            let Some(mut normalized) =
+                kvm_platform::clipboard::sanitize_clipboard_entry_path(path)
+            else {
+                return FilesFeed::Dropped;
+            };
+            if is_directory {
+                if total_bytes != 0 || chunks != 0 {
+                    return FilesFeed::Dropped;
+                }
+                if !normalized.ends_with('/') {
+                    normalized.push('/');
+                }
+            } else if normalized.ends_with('/') || chunks == 0 {
+                return FilesFeed::Dropped;
+            }
+            if self.tree_mode == Some(false) {
+                return FilesFeed::Dropped;
+            }
+            self.tree_mode = Some(true);
+            let stored = normalized.clone();
+            let relative = normalized.trim_end_matches('/').to_owned();
+            (stored, Some(relative))
+        } else {
+            if is_directory || chunks == 0 {
+                return FilesFeed::Dropped;
+            }
+            if self.tree_mode == Some(true) {
+                return FilesFeed::Dropped;
+            }
+            self.tree_mode = Some(false);
+            (sanitize_file_name(name), None)
+        };
+        let added_bytes = if is_directory { 0 } else { total_bytes };
+        let aggregate = self.aggregate_bytes.saturating_add(added_bytes);
+        if aggregate > max_bytes || (!is_directory && total_bytes > max_bytes) {
             return FilesFeed::Dropped;
         }
-        self.name = name.to_owned();
-        self.per_file_total = total_bytes;
+        self.name = stored_name;
+        self.current_relative = current_relative;
+        self.current_is_dir = is_directory;
+        self.per_file_total = if is_directory { 0 } else { total_bytes };
         // Chunks carry base64: the wire chunk count covers the CHARACTERS
         // (4 * ceil(bytes/3)), not the decoded bytes. The validator's
         // min-chunk rule is shared, so per-file chunk comparisons must be
         // made in the same unit.
-        self.per_file_total_b64 = 4 * total_bytes.div_ceil(3);
+        self.per_file_total_b64 = if is_directory {
+            0
+        } else {
+            4 * total_bytes.div_ceil(3)
+        };
         self.per_file_chunks = chunks;
         self.per_file_index = 0;
         self.per_file_received = 0;
@@ -12877,6 +13352,7 @@ impl FilesAssembly {
     fn feed_file_chunk(&mut self, revision: u64, index: u32, data: &str) -> FilesFeed {
         if !self.active
             || revision != self.revision
+            || self.current_is_dir
             || self.per_file_chunks == 0
             || index != self.per_file_index
             || self.per_file_received + data.len() as u64 > self.per_file_total_b64
@@ -12889,14 +13365,48 @@ impl FilesAssembly {
         FilesFeed::Pending
     }
 
-    /// Decode + stage the current file. Empty names were refused at the
-    /// header; the staged root is `dir/clipboard-files/<revision>` (see
-    /// [`stage_files_dir`]) and the cap-bounded sizes above mean the
-    /// decode can never allocate past the limit.
+    fn record_tree_top(&mut self, root: &std::path::Path, relative: &str) -> std::path::PathBuf {
+        let top = relative.split('/').next().unwrap_or(relative);
+        let top_path = root.join(top);
+        if !self.staged.iter().any(|existing| existing == &top_path) {
+            self.staged.push(top_path.clone());
+        }
+        top_path
+    }
+
+    /// Finish the current entry: create a directory marker or decode+stage
+    /// the file. Empty names were refused at the header; the staged root is
+    /// `dir/clipboard-files/<revision>` (see [`stage_files_root`]) and the
+    /// cap-bounded sizes above mean the decode can never allocate past the
+    /// limit.
     fn feed_file_end(&mut self, revision: u64, dir: &std::path::Path) -> FilesFeed {
-        if !self.active
-            || revision != self.revision
-            || self.per_file_chunks == 0
+        if !self.active || revision != self.revision {
+            return FilesFeed::Dropped;
+        }
+        if self.current_is_dir {
+            if self.per_file_chunks != 0
+                || self.per_file_index != 0
+                || self.per_file_received != 0
+            {
+                return FilesFeed::Dropped;
+            }
+            let Some(relative) = self.current_relative.clone() else {
+                return FilesFeed::Dropped;
+            };
+            let box_root = stage_files_root(dir)
+                .join(format!("{revision}"))
+                .join("box");
+            let path = box_root.join(&relative);
+            if std::fs::create_dir_all(&path).is_err() {
+                return FilesFeed::Dropped;
+            }
+            let top_path = self.record_tree_top(&box_root, &relative);
+            self.done_files += 1;
+            self.per_file_chunks = 0;
+            self.current_is_dir = false;
+            return FilesFeed::FileReady(top_path);
+        }
+        if self.per_file_chunks == 0
             || self.per_file_index != self.per_file_chunks
             || self.per_file_received != self.per_file_total_b64
         {
@@ -12908,10 +13418,30 @@ impl FilesAssembly {
             _ => return FilesFeed::Dropped,
         };
         let root = stage_files_root(dir).join(format!("{revision}"));
-        // Each file gets its OWN numbered directory, not a numbered
-        // filename prefix: the staged basename must stay the user's real
-        // name because it becomes the pasted filename, while the directory
-        // keeps same-named files from different folders apart.
+        if self.tree_mode == Some(true) {
+            let Some(relative) = self.current_relative.clone() else {
+                return FilesFeed::Dropped;
+            };
+            let box_root = root.join("box");
+            let path = box_root.join(&relative);
+            if let Some(parent) = path.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    return FilesFeed::Dropped;
+                }
+            }
+            if std::fs::write(&path, &bytes).is_err() {
+                return FilesFeed::Dropped;
+            }
+            let top_path = self.record_tree_top(&box_root, &relative);
+            self.aggregate_bytes += self.per_file_total;
+            self.done_files += 1;
+            self.per_file_chunks = 0;
+            return FilesFeed::FileReady(top_path);
+        }
+        // Legacy flat transfer: each file gets its OWN numbered directory,
+        // not a numbered filename prefix: the staged basename must stay the
+        // user's real name because it becomes the pasted filename, while
+        // the directory keeps same-named files from different folders apart.
         let file_dir = root.join(format!("{:08}", self.done_files));
         if std::fs::create_dir_all(&file_dir).is_err() {
             return FilesFeed::Dropped;
@@ -12993,11 +13523,17 @@ fn load_clipboard_queue(dir: &std::path::Path) -> ClipboardQueue {
     (text, files)
 }
 
-/// Delete staged files from an aborted transfer.
+/// Delete staged files/tree roots from an aborted transfer.
 fn cleanup_staged_dir(staged: &[std::path::PathBuf]) {
     for path in staged {
-        let _ = std::fs::remove_file(path);
-        // Files now live one-per-numbered-directory; drop the empty dir too.
+        let is_dir = std::fs::symlink_metadata(path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if is_dir {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
@@ -13450,6 +13986,7 @@ async fn forward_local_clipboard_offer(
     offer: &LocalClipboardOffer,
     clipboard_revision: &mut u64,
     max_bytes: u64,
+    peer_clipboard_tree: bool,
 ) -> Result<bool> {
     let change = match offer.kind {
         kvm_protocol::control::ClipboardKind::Text => ClipboardChanged::Text(offer.payload.clone()),
@@ -13472,7 +14009,15 @@ async fn forward_local_clipboard_offer(
             }
         },
     };
-    match send_clipboard_change(send, *clipboard_revision, change, max_bytes).await? {
+    match send_clipboard_change(
+        send,
+        *clipboard_revision,
+        change,
+        max_bytes,
+        peer_clipboard_tree,
+    )
+    .await?
+    {
         Some((revision, _)) => {
             *clipboard_revision = revision;
             tracing::info!(
@@ -13757,6 +14302,29 @@ impl CapturedState {
             last_event_id: self.last_event_id,
         }
     }
+    /// Releases for every control currently held in this capture state.
+    /// Used when the capture backend dies and is rebuilt: the new backend
+    /// cannot observe releases for holds that predate it, so without
+    /// explicit releases (and cleared state) those keys/buttons would stay
+    /// stranded in every later handoff StateSync.
+    fn release_all_events(&mut self) -> Vec<InputEvent> {
+        let mut releases = Vec::new();
+        for usage in std::mem::take(&mut self.keys) {
+            releases.push(InputEvent::Key(kvm_core::KeyEvent {
+                usage,
+                pressed: false,
+                repeat: false,
+            }));
+        }
+        for button in std::mem::take(&mut self.buttons) {
+            releases.push(InputEvent::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+        self.last_repeat.clear();
+        releases
+    }
 }
 
 /// USB HID usage for Left Ctrl — the zoom modifier (see pinch_expansion).
@@ -13994,6 +14562,7 @@ async fn run_capture_stream(
     peer_smooth: bool,
     peer_pinch: bool,
     reverse_scroll: bool,
+    peer_clipboard_tree: bool,
 ) -> Result<()> {
     // The receiver replies to pings on the same bidirectional stream. Drain
     // that direction so the QUIC receive window cannot fill during a long
@@ -14076,6 +14645,7 @@ async fn run_capture_stream(
                 &offer,
                 clipboard_revision,
                 clipboard_max_bytes,
+                peer_clipboard_tree,
             )
             .await?
             {
@@ -14203,6 +14773,7 @@ async fn run_capture_stream(
                         *clipboard_revision,
                         change,
                         clipboard_max_bytes,
+                        peer_clipboard_tree,
                     )
                     .await
                     {
@@ -14228,6 +14799,7 @@ async fn run_capture_stream(
                         &offer,
                         clipboard_revision,
                         clipboard_max_bytes,
+                        peer_clipboard_tree,
                     )
                     .await
                     {
@@ -14395,9 +14967,19 @@ async fn run_capture_stream(
                     name,
                     total_bytes,
                     chunks,
+                    relative_path,
+                    is_directory,
                 }) if clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) => {
                     if matches!(
-                        files_assembly.feed_file_start(revision, &name, total_bytes, chunks, clipboard_max_bytes),
+                        files_assembly.feed_file_start(
+                            revision,
+                            &name,
+                            total_bytes,
+                            chunks,
+                            clipboard_max_bytes,
+                            relative_path.as_deref(),
+                            is_directory,
+                        ),
                         FilesFeed::Dropped
                     ) {
                         tracing::warn!(revision, %name, "peer file header refused");
@@ -15883,22 +16465,39 @@ async fn handle_connection(
             // Per-peer pointer/scroll speed arbitration (episode open):
             // the driver's Hello values adopt only when STRICTLY newer
             // than ours (last-writer-wins); the winner rides Accepted
-            // and seeds this episode's scaler.
-            let mut session_speeds: (u8, u8, u64) = {
+            // and seeds this episode's scaler. Fine hundredths take
+            // precedence over the legacy 1..=10 step.
+            let mut session_speeds: (u16, u16, u64) = {
                 let book = peers.read().await;
-                book.peer_speeds(&peer_fingerprint).unwrap_or((
-                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                book.peer_speeds_fine(&peer_fingerprint).unwrap_or((
+                    kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
+                    kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
                     0,
                 ))
             };
+            let hello_pointer_fine = hello
+                .pointer_speed_fine
+                .map(kvm_protocol::pairing::clamped_speed_fine)
+                .or_else(|| {
+                    hello
+                        .pointer_speed
+                        .map(kvm_protocol::pairing::speed_fine_from_step)
+                });
+            let hello_scroll_fine = hello
+                .scroll_speed_fine
+                .map(kvm_protocol::pairing::clamped_speed_fine)
+                .or_else(|| {
+                    hello
+                        .scroll_speed
+                        .map(kvm_protocol::pairing::speed_fine_from_step)
+                });
             if let (Some(hello_pointer), Some(hello_scroll)) =
-                (hello.pointer_speed, hello.scroll_speed)
+                (hello_pointer_fine, hello_scroll_fine)
             {
                 if hello.speeds_revision > session_speeds.2 {
                     let mut book = peers.write().await;
                     if book
-                        .set_peer_speeds(
+                        .set_peer_speeds_fine(
                             &peer_fingerprint,
                             hello_pointer,
                             hello_scroll,
@@ -15916,6 +16515,7 @@ async fn handle_connection(
             &WireMessage::Accepted {
                 lock_screen_enabled,
                 clipboard_enabled,
+                clipboard_tree: true,
                 screen_geometry: local_geometry,
                 // This daemon injects high-resolution touchpad scroll.
                 smooth_scroll: true,
@@ -15938,12 +16538,23 @@ async fn handle_connection(
                 // OS drop target (phase 2) decides `accepted`.
                 drag_bridge: hello.drag_bridge,
                 // Winning per-peer speeds after open arbitration.
-                pointer_speed: Some(session_speeds.0),
-                scroll_speed: Some(session_speeds.1),
+                pointer_speed: Some(kvm_protocol::pairing::speed_step_from_fine(
+                    session_speeds.0,
+                )),
+                scroll_speed: Some(kvm_protocol::pairing::speed_step_from_fine(
+                    session_speeds.1,
+                )),
                 speeds_revision: session_speeds.2,
+                pointer_speed_fine: Some(session_speeds.0),
+                scroll_speed_fine: Some(session_speeds.1),
+                // New senders scale before routing; acknowledge so they
+                // can enable scaling and we skip it here (exactly once).
+                receiver_skips_speed_scale: hello.sender_scales_speeds,
             },
             )
             .await?;
+            let receiver_skips_speed_scale = hello.sender_scales_speeds;
+            let peer_clipboard_tree = hello.clipboard_tree;
             audit_event(
                 audit_dir,
                 &format!(
@@ -16303,6 +16914,7 @@ async fn handle_connection(
                         &offer,
                         &mut clipboard_revision,
                         clipboard_max_bytes,
+                        peer_clipboard_tree,
                     )
                     .await?
                     {
@@ -16389,18 +17001,30 @@ async fn handle_connection(
                             WireMessage::PointerSettings {
                                 pointer,
                                 scroll,
+                                pointer_fine,
+                                scroll_fine,
                                 revision,
                             } => {
                                 // Driver-side slider change: last-writer-wins
                                 // against the peer book; strictly newer
                                 // revisions apply to THIS episode at once
                                 // and persist for the next one.
+                                let pointer_fine = pointer_fine
+                                    .map(kvm_protocol::pairing::clamped_speed_fine)
+                                    .unwrap_or_else(|| {
+                                        kvm_protocol::pairing::speed_fine_from_step(pointer)
+                                    });
+                                let scroll_fine = scroll_fine
+                                    .map(kvm_protocol::pairing::clamped_speed_fine)
+                                    .unwrap_or_else(|| {
+                                        kvm_protocol::pairing::speed_fine_from_step(scroll)
+                                    });
                                 let applied = {
                                     let mut book = peers.write().await;
-                                    book.set_peer_speeds(
+                                    book.set_peer_speeds_fine(
                                         &peer_fingerprint,
-                                        pointer,
-                                        scroll,
+                                        pointer_fine,
+                                        scroll_fine,
                                         revision,
                                     )
                                     .unwrap_or(false)
@@ -16409,9 +17033,13 @@ async fn handle_connection(
                                     speed_scale.last_driver_revision.max(revision);
                                 if applied {
                                     bump_speeds_global();
-                                    speed_scale.apply(pointer, scroll, revision);
+                                    speed_scale.apply(pointer_fine, scroll_fine, revision);
                                     tracing::info!(
-                                        pointer, scroll, revision,
+                                        pointer,
+                                        scroll,
+                                        pointer_fine,
+                                        scroll_fine,
+                                        revision,
                                         "peer speed scale set by driver"
                                     );
                                 }
@@ -16442,6 +17070,13 @@ async fn handle_connection(
                                     }
                                 }
                                 sync_state(&state)?;
+                                if kvm_platform::trace::input_diag_enabled() {
+                                    tracing::info!(
+                                        buttons = ?state.pressed_buttons,
+                                        keys = ?state.pressed_keys,
+                                        "input statesync recv"
+                                    );
+                                }
                                 let injection_allowed = receiver_lock_gate(
                                     &mut lock_gate,
                                     &mut injector,
@@ -16711,6 +17346,7 @@ async fn handle_connection(
                                     injection_allowed,
                                     lock_screen_enabled,
                                     &mut speed_scale,
+                                    !receiver_skips_speed_scale,
                                 )
                                 .await?
                                 {
@@ -17318,11 +17954,21 @@ async fn handle_connection(
                                 name,
                                 total_bytes,
                                 chunks,
+                                relative_path,
+                                is_directory,
                             } if clipboard_enabled
                                 && clipboard_frame_current(clipboard_enabled, revision, remote_clipboard_revision) =>
                             {
                                 if matches!(
-                                    files_assembly_association.feed_file_start(revision, &name, total_bytes, chunks, clipboard_max_bytes),
+                                    files_assembly_association.feed_file_start(
+                                        revision,
+                                        &name,
+                                        total_bytes,
+                                        chunks,
+                                        clipboard_max_bytes,
+                                        relative_path.as_deref(),
+                                        is_directory,
+                                    ),
                                     FilesFeed::Dropped
                                 ) {
                                     tracing::warn!(revision, %name, "peer file header refused");
@@ -17501,6 +18147,7 @@ async fn handle_connection(
                             injection_allowed,
                             lock_screen_enabled,
                             &mut speed_scale,
+                            !receiver_skips_speed_scale,
                         )
                         .await?
                         {
@@ -17602,6 +18249,7 @@ async fn handle_connection(
                             injection_allowed,
                             lock_screen_enabled,
                             &mut speed_scale,
+                            !receiver_skips_speed_scale,
                         )
                         .await?
                         {
@@ -17758,6 +18406,7 @@ async fn handle_connection(
                                 clipboard_revision,
                                 change,
                                 clipboard_max_bytes,
+                                peer_clipboard_tree,
                             )
                             .await?
                             {
@@ -17785,6 +18434,7 @@ async fn handle_connection(
                                 &offer,
                                 &mut clipboard_revision,
                                 clipboard_max_bytes,
+                                peer_clipboard_tree,
                             )
                             .await?
                             {
@@ -18076,6 +18726,7 @@ async fn handle_connection(
                                     injection_allowed,
                                     lock_screen_enabled,
                                     &mut speed_scale,
+                                    !receiver_skips_speed_scale,
                                 )
                                 .await?
                                 {
@@ -18947,10 +19598,41 @@ async fn process_remote_input(
     injection_allowed: bool,
     lock_screen_enabled: bool,
     scale: &mut PeerSpeedScale,
+    apply_speed_scale: bool,
 ) -> Result<bool> {
+    let diag_control = kvm_platform::trace::input_diag_enabled()
+        && matches!(
+            packet.event,
+            InputEvent::MouseButton { .. } | InputEvent::Key(_)
+        );
     if !seen_sequences.insert(packet.sequence) {
         *dropped_duplicate += 1;
+        if diag_control {
+            tracing::info!(
+                seq = packet.sequence,
+                event = ?packet.event,
+                "input recv dropped duplicate"
+            );
+        }
         return Ok(false);
+    }
+    if diag_control {
+        tracing::info!(
+            seq = packet.sequence,
+            event = ?packet.event,
+            "input recv accept"
+        );
+    } else if kvm_platform::trace::input_trace_enabled()
+        && matches!(
+            packet.event,
+            InputEvent::Wheel(_) | InputEvent::SmoothWheel { .. }
+        )
+    {
+        tracing::info!(
+            seq = packet.sequence,
+            event = ?packet.event,
+            "input trace: recv wheel"
+        );
     }
     // Ordering barrier: motion/wheel at or below the stream barrier
     // sequence physically preceded a click/key the receiver already
@@ -18985,12 +19667,12 @@ async fn process_remote_input(
         };
         seen_sequences.remove(&oldest);
     }
-    // Per-peer pointer/scroll speed scaling (controlled side decides;
-    // the driver may have pushed a newer revision mid-episode).
-    // Applied here — after dedup/barrier, before ALL tracking — so
-    // the virtual cursor, hop credit and the injected cursor move
-    // by the same scaled deltas.
-    packet.event = scale.scale_event(packet.event);
+    // Per-peer pointer/scroll speed scaling. New senders scale before
+    // routing (same coordinate space as their edge math) and this receiver
+    // is told to skip; legacy senders still get scaled here.
+    if apply_speed_scale {
+        packet.event = scale.scale_event(packet.event);
+    }
     if let (Some(screen_id), Some((x, y)), InputEvent::MouseMove { dx, dy }) =
         (*remote_screen, *remote_cursor, packet.event)
     {
@@ -19901,6 +20583,7 @@ async fn handle_pairing(
         &WireMessage::Accepted {
             lock_screen_enabled: false,
             clipboard_enabled: false,
+            clipboard_tree: false,
             screen_geometry: None,
             smooth_scroll: true,
             pinch_zoom: true,
@@ -19912,6 +20595,9 @@ async fn handle_pairing(
             pointer_speed: None,
             scroll_speed: None,
             speeds_revision: 0,
+            pointer_speed_fine: None,
+            scroll_speed_fine: None,
+            receiver_skips_speed_scale: false,
         },
     )
     .await?;
@@ -20012,6 +20698,13 @@ struct ConnectPolicy<'a> {
     /// agrees. Requires `link_id` (the UDP key derives from it); without a
     /// link the handshake stays on the episode stream.
     udp_motion: bool,
+    /// This caller scales pointer/scroll motion on the sender BEFORE its
+    /// own router/edge math (topology drive loop). The receiver is asked to
+    /// skip its scaling so deltas are scaled exactly once and the driver's
+    /// virtual cursor matches the visible receiver cursor. False for the
+    /// legacy direct capture / controller callers (receiver scales as
+    /// before).
+    sender_scales_speeds: bool,
 }
 
 impl Clone for ConnectPolicy<'_> {
@@ -20551,6 +21244,7 @@ async fn open_episode_stream_inner(
         screen_geometry,
         link_id,
         udp_motion,
+        sender_scales_speeds,
     } = policy;
     // Warm topology crossings call this directly (bypassing dial_session's
     // connect_input gate). Without the same check here, a receiver-only
@@ -20566,13 +21260,19 @@ async fn open_episode_stream_inner(
     let offer_clipboard = clipboard_enabled;
     let want_udp_motion = udp_motion && link_id.is_some();
     // Our last-set per-peer speeds for this receiver (last-writer-wins
-    // arbitration happens receiver-side; absent entry = neutral).
-    let (offer_pointer_speed, offer_scroll_speed, offer_speeds_revision) =
+    // arbitration happens receiver-side; absent entry = neutral). Fine
+    // hundredths are the new authoritative values; legacy steps are carried
+    // alongside for older peers.
+    let (offer_pointer_fine, offer_scroll_fine, offer_speeds_revision) =
         peer_fingerprint(conn)
             .ok()
-            .and_then(|fp| load_merged_peer_book(&data_dir()).peer_speeds(&fp))
+            .and_then(|fp| load_merged_peer_book(&data_dir()).peer_speeds_fine(&fp))
             .map(|(p, s, r)| (Some(p), Some(s), r))
             .unwrap_or((None, None, 0));
+    let offer_pointer_speed = offer_pointer_fine
+        .map(kvm_protocol::pairing::speed_step_from_fine);
+    let offer_scroll_speed = offer_scroll_fine
+        .map(kvm_protocol::pairing::speed_step_from_fine);
     write_frame(
         &mut send,
         &WireMessage::Hello(Hello {
@@ -20581,6 +21281,7 @@ async fn open_episode_stream_inner(
             client_kind: kvm_core::ClientKind::Desktop,
             lock_screen_requested: request_lock_screen,
             clipboard_enabled,
+            clipboard_tree: true,
             screen_geometry,
             // This side captures and understands touchpad smooth scroll.
             smooth_scroll: true,
@@ -20600,7 +21301,13 @@ async fn open_episode_stream_inner(
             drag_bridge: true,
             pointer_speed: offer_pointer_speed,
             scroll_speed: offer_scroll_speed,
+            pointer_speed_fine: offer_pointer_fine,
+            scroll_speed_fine: offer_scroll_fine,
             speeds_revision: offer_speeds_revision,
+            // Ask a new receiver to leave scaling to us so our router/edge
+            // math and the visible remote cursor stay in one coordinate
+            // space. An old receiver ignores the flag and keeps scaling.
+            sender_scales_speeds,
         }),
     )
     .await?;
@@ -20611,6 +21318,7 @@ async fn open_episode_stream_inner(
         WireMessage::Accepted {
             lock_screen_enabled: peer_lock_screen_enabled,
             clipboard_enabled,
+            clipboard_tree: peer_clipboard_tree,
             screen_geometry,
             smooth_scroll,
             pinch_zoom,
@@ -20620,34 +21328,47 @@ async fn open_episode_stream_inner(
             drag_bridge: peer_drag_bridge,
             pointer_speed: peer_pointer_speed,
             scroll_speed: peer_scroll_speed,
+            pointer_speed_fine: peer_pointer_speed_fine,
+            scroll_speed_fine: peer_scroll_speed_fine,
             speeds_revision: peer_speeds_revision,
+            receiver_skips_speed_scale,
             ..
         } => {
+            let peer_pointer_fine = peer_pointer_speed_fine
+                .map(kvm_protocol::pairing::clamped_speed_fine)
+                .or_else(|| peer_pointer_speed.map(kvm_protocol::pairing::speed_fine_from_step))
+                .unwrap_or(kvm_protocol::pairing::SPEED_FINE_NEUTRAL);
+            let peer_scroll_fine = peer_scroll_speed_fine
+                .map(kvm_protocol::pairing::clamped_speed_fine)
+                .or_else(|| peer_scroll_speed.map(kvm_protocol::pairing::speed_fine_from_step))
+                .unwrap_or(kvm_protocol::pairing::SPEED_FINE_NEUTRAL);
             let capabilities = SessionCapabilities {
                 lock_screen_enabled: peer_lock_screen_enabled,
                 clipboard_enabled,
+                clipboard_tree: peer_clipboard_tree,
                 screen_geometry,
                 smooth_scroll,
                 pinch_zoom,
                 udp_motion: want_udp_motion && peer_udp_motion,
                 overshoot_entry: peer_overshoot_entry,
                 drag_bridge: peer_drag_bridge,
-                pointer_speed: peer_pointer_speed.unwrap_or(
-                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                ),
-                scroll_speed: peer_scroll_speed.unwrap_or(
-                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                ),
+                pointer_speed_fine: peer_pointer_fine,
+                scroll_speed_fine: peer_scroll_fine,
                 speeds_revision: peer_speeds_revision,
+                receiver_skips_speed_scale: sender_scales_speeds && receiver_skips_speed_scale,
             };
             // Adopt the winning speeds into our peer book (bounded,
             // fire-and-forget so the handshake never waits on it):
             // the receiver's revision arbitration may have picked
             // values newer than ours.
-            if let (Some(p), Some(s)) = (peer_pointer_speed, peer_scroll_speed) {
+            if peer_pointer_speed.is_some() || peer_pointer_speed_fine.is_some() {
                 if peer_speeds_revision > 0 {
                     if let Ok(fp) = peer_fingerprint(conn) {
                         let candidates = daemon_control_candidates(&data_dir());
+                        let legacy_pointer =
+                            kvm_protocol::pairing::speed_step_from_fine(peer_pointer_fine);
+                        let legacy_scroll =
+                            kvm_protocol::pairing::speed_step_from_fine(peer_scroll_fine);
                         tokio::spawn(async move {
                             for candidate_dir in candidates {
                                 let applied = tokio::time::timeout(
@@ -20656,8 +21377,10 @@ async fn open_episode_stream_inner(
                                         candidate_dir,
                                         kvm_protocol::control::ControlRequest::SetPeerSpeeds {
                                             fingerprint_hex: fp.clone(),
-                                            pointer: Some(p),
-                                            scroll: Some(s),
+                                            pointer: Some(legacy_pointer),
+                                            scroll: Some(legacy_scroll),
+                                            pointer_fine: Some(peer_pointer_fine),
+                                            scroll_fine: Some(peer_scroll_fine),
                                             revision: Some(peer_speeds_revision),
                                         },
                                     ),
@@ -20755,6 +21478,9 @@ struct SessionCapabilities {
     /// Accepted.lock_screen_enabled.
     lock_screen_enabled: bool,
     clipboard_enabled: bool,
+    /// Receiver accepts recursive clipboard file/folder trees (Hello/
+    /// Accepted `clipboard_tree`). False on legacy peers -> flat transfer.
+    clipboard_tree: bool,
     screen_geometry: Option<ScreenGeometry>,
     smooth_scroll: bool,
     pinch_zoom: bool,
@@ -20764,13 +21490,15 @@ struct SessionCapabilities {
     overshoot_entry: bool,
     /// Peer negotiated the drag-and-drop bridge (see Hello/Accepted).
     drag_bridge: bool,
-    /// Winning per-peer pointer-speed slider (1..=10) after open
-    /// arbitration; the receiver applies it.
-    pointer_speed: u8,
-    /// Winning per-peer scroll-speed slider (1..=10).
-    scroll_speed: u8,
+    /// Winning per-peer pointer-speed multiplier in hundredths (100 = 1.00x).
+    pointer_speed_fine: u16,
+    /// Winning per-peer scroll-speed multiplier in hundredths.
+    scroll_speed_fine: u16,
     /// Revision of the winning speed values.
     speeds_revision: u64,
+    /// Receiver acknowledged the sender's `sender_scales_speeds` offer and
+    /// will not scale incoming motion/scroll itself (new-new links).
+    receiver_skips_speed_scale: bool,
 }
 
 fn local_screen_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> {
@@ -20846,6 +21574,20 @@ fn parse_geometry_sidecar(text: &str) -> Option<(u32, u32)> {
 /// Parse the session display name from the sidecar body (`":0"`).
 /// Validated hard: this string selects an X connection, so anything
 /// that is not a plain local display id is rejected. Pure for tests.
+fn parse_sidecar_wayland(text: &str) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value.get("wayland").and_then(|v| v.as_bool())
+}
+
+fn note_sidecar_wayland(text: &str) {
+    #[cfg(target_os = "linux")]
+    if let Some(wayland) = parse_sidecar_wayland(text) {
+        kvm_platform::capture::note_session_wayland(wayland);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = text;
+}
+
 fn parse_sidecar_display(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let display = value.get("display")?.as_str()?;
@@ -20932,7 +21674,10 @@ fn receiver_display() -> Option<String> {
     }
     std::fs::read_to_string(data_dir().join(GEOMETRY_SIDECAR))
         .ok()
-        .and_then(|text| parse_sidecar_display(&text))
+        .and_then(|text| {
+            note_sidecar_wayland(&text);
+            parse_sidecar_display(&text)
+        })
 }
 
 /// Pick the advertised geometry from best to worst evidence. Pure for
@@ -21049,7 +21794,10 @@ fn truthful_local_geometry(layout: &kvm_core::Layout) -> Option<ScreenGeometry> 
     }
     let sidecar = std::fs::read_to_string(data_dir().join(GEOMETRY_SIDECAR))
         .ok()
-        .and_then(|text| parse_geometry_sidecar(&text));
+        .and_then(|text| {
+            note_sidecar_wayland(&text);
+            parse_geometry_sidecar(&text)
+        });
     let measured = kvm_platform::capture::screen_size()
         .ok()
         .flatten()
@@ -21221,7 +21969,11 @@ fn publish_local_geometry(router: &EdgeRouter) {
             "displays enumerated (session)"
         );
     }
-    let body = serde_json::json!({ "width": geometry.width, "height": geometry.height, "display": display, "xauthority": xauthority, "displays": displays_json }).to_string();
+    #[cfg(target_os = "linux")]
+    let wayland_session = kvm_platform::capture::is_wayland_session();
+    #[cfg(not(target_os = "linux"))]
+    let wayland_session = false;
+    let body = serde_json::json!({ "width": geometry.width, "height": geometry.height, "display": display, "xauthority": xauthority, "displays": displays_json, "wayland": wayland_session }).to_string();
     if let Err(error) = std::fs::write(
         std::path::Path::new(&daemon_dir).join(GEOMETRY_SIDECAR),
         body,
@@ -21494,6 +22246,18 @@ fn wheel_use_lane(lane_open: bool, keys_held: bool, pinch_held: bool) -> bool {
     lane_open && !keys_held && !pinch_held
 }
 
+/// Drop a carried Left button when the OS positively reports it released.
+/// `None` (Wayland/headless query unavailable) keeps the captured state.
+/// Pure so the handoff safety rule is unit-tested without an X display.
+fn reconcile_sync_left_button(state: &mut InputState, os_left: Option<bool>) -> bool {
+    if os_left == Some(false) {
+        let before = state.pressed_buttons.len();
+        state.pressed_buttons.retain(|button| *button != MouseButton::Left);
+        return state.pressed_buttons.len() != before;
+    }
+    false
+}
+
 async fn send_state_sync(send: &mut quinn::SendStream, mut state: InputState) -> Result<()> {
     // Carrying a held button across a crossing is only needed for
     // left-button drags/selections. Right/middle/back/forward presses
@@ -21502,6 +22266,29 @@ async fn send_state_sync(send: &mut quinn::SendStream, mut state: InputState) ->
     // automatic right-click on entry. Keep Left only; all other presses
     // start fresh on the peer.
     state.pressed_buttons.retain(|button| *button == MouseButton::Left);
+    // Defensive stale-Left guard: on X11 the OS pointer can be queried
+    // truthfully before the grab engages. If capture ever missed a release
+    // while local, carrying a phantom Left into the peer makes the next
+    // pointer motion drag/select and entering at the right edge clicks the
+    // browser scrollbar. Only clear when the OS positively reports released;
+    // a real held Left (drag/selection crossing) stays preserved.
+    let os_left = if state.pressed_buttons.contains(&MouseButton::Left) {
+        kvm_platform::capture::current_primary_button_down()
+    } else {
+        None
+    };
+    if reconcile_sync_left_button(&mut state, os_left) {
+        tracing::warn!(
+            "input statesync: cleared stale Left button (OS pointer reports released)"
+        );
+    }
+    if kvm_platform::trace::input_diag_enabled() {
+        tracing::info!(
+            buttons = ?state.pressed_buttons,
+            keys = ?state.pressed_keys,
+            "input statesync send"
+        );
+    }
     // Bounded like every other drive-loop write (see send_input): an
     // unbounded sync pends forever on a half-dead association. Nothing
     // written (Ok(false)) and a partial frame (Err) both fail the sync
@@ -21820,7 +22607,7 @@ mod tests {
         ));
         // File A: "hi" (one chunk).
         assert!(matches!(
-            assembly.feed_file_start(7, "hi.txt", 2, 1, 16),
+            assembly.feed_file_start(7, "hi.txt", 2, 1, 16, None, false),
             super::FilesFeed::Pending
         ));
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"hi");
@@ -21835,7 +22622,7 @@ mod tests {
         assert_eq!(std::fs::read(&path_a).unwrap(), b"hi");
         // File B: "ok!" (one chunk).
         assert!(matches!(
-            assembly.feed_file_start(7, "ok.txt", 3, 1, 16),
+            assembly.feed_file_start(7, "ok.txt", 3, 1, 16, None, false),
             super::FilesFeed::Pending
         ));
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"ok!");
@@ -21890,7 +22677,7 @@ mod tests {
         // A zero-byte file still carries one (empty) base64 chunk; it must
         // not poison the whole list.
         assert!(matches!(
-            assembly.feed_file_start(3, "empty.txt", 0, 1, 16),
+            assembly.feed_file_start(3, "empty.txt", 0, 1, 16, None, false),
             super::FilesFeed::Pending
         ));
         assert!(matches!(
@@ -21925,7 +22712,7 @@ mod tests {
             super::FilesFeed::Pending
         ));
         assert!(matches!(
-            assembly.feed_file_start(4, "report.pdf", 4, 1, 16),
+            assembly.feed_file_start(4, "report.pdf", 4, 1, 16, None, false),
             super::FilesFeed::Pending
         ));
         use base64::Engine as _;
@@ -21941,6 +22728,184 @@ mod tests {
         // The staged filename is the user's real name: no numeric prefix.
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "report.pdf");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_assembly_stages_recursive_folder_tree() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-tree-assembly-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut assembly = super::FilesAssembly::new();
+        assert!(matches!(
+            assembly.feed_start(11, 5, 3, 64),
+            super::FilesFeed::Pending
+        ));
+        // Directory marker for the copied folder itself (zero bytes/chunks).
+        assert!(matches!(
+            assembly.feed_file_start(11, "folder", 0, 0, 64, Some("folder"), true),
+            super::FilesFeed::Pending
+        ));
+        let top = match assembly.feed_file_end(11, &dir) {
+            super::FilesFeed::FileReady(path) => path,
+            _ => panic!("folder marker should stage"),
+        };
+        assert!(top.ends_with("box/folder"));
+        assert!(top.is_dir());
+        // Nested file.
+        assert!(matches!(
+            assembly.feed_file_start(
+                11,
+                "note.txt",
+                5,
+                1,
+                64,
+                Some("folder/sub/note.txt"),
+                false
+            ),
+            super::FilesFeed::Pending
+        ));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
+        assert!(matches!(
+            assembly.feed_file_chunk(11, 0, &b64),
+            super::FilesFeed::Pending
+        ));
+        let top_again = match assembly.feed_file_end(11, &dir) {
+            super::FilesFeed::FileReady(path) => path,
+            _ => panic!("nested file should stage"),
+        };
+        assert_eq!(top_again, top, "one top-level clipboard path per folder");
+        // Empty nested folder.
+        assert!(matches!(
+            assembly.feed_file_start(
+                11,
+                "empty",
+                0,
+                0,
+                64,
+                Some("folder/empty"),
+                true
+            ),
+            super::FilesFeed::Pending
+        ));
+        assert!(matches!(
+            assembly.feed_file_end(11, &dir),
+            super::FilesFeed::FileReady(_)
+        ));
+        let staged = match assembly.feed_files_end(11, 3) {
+            super::FilesFeed::Ready(staged) => staged,
+            _ => panic!("tree list should complete"),
+        };
+        assert_eq!(staged.len(), 1);
+        assert_eq!(
+            std::fs::read(top.join("sub/note.txt")).unwrap(),
+            b"hello"
+        );
+        assert!(top.join("empty").is_dir());
+        let loaded = kvm_platform::clipboard::load_file_list(&staged).unwrap();
+        let names: Vec<&str> = loaded.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "folder/",
+                "folder/empty/",
+                "folder/sub/",
+                "folder/sub/note.txt",
+            ]
+        );
+        super::cleanup_staged_dir(&staged);
+        assert!(!top.exists(), "aborted/stale folder staging must be removed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_assembly_rejects_tree_traversal_and_mode_mix() {
+        let dir = std::env::temp_dir().join(format!(
+            "thekvm-tree-reject-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut assembly = super::FilesAssembly::new();
+        assert!(matches!(
+            assembly.feed_start(12, 1, 2, 64),
+            super::FilesFeed::Pending
+        ));
+        // Traversal in a tree relative path is refused before any fs use.
+        assert!(matches!(
+            assembly.feed_file_start(12, "x", 1, 1, 64, Some("../escape"), false),
+            super::FilesFeed::Dropped
+        ));
+        // First valid entry fixes tree mode; a legacy flat entry cannot mix in.
+        assert!(matches!(
+            assembly.feed_file_start(12, "dir", 0, 0, 64, Some("dir"), true),
+            super::FilesFeed::Pending
+        ));
+        assert!(matches!(
+            assembly.feed_file_end(12, &dir),
+            super::FilesFeed::FileReady(_)
+        ));
+        assert!(matches!(
+            assembly.feed_file_start(12, "flat.txt", 1, 1, 64, None, false),
+            super::FilesFeed::Dropped
+        ));
+        // A directory header claiming payload/chunks is refused too.
+        assert!(matches!(
+            assembly.feed_file_start(12, "dir", 1, 1, 64, Some("dir2"), true),
+            super::FilesFeed::Dropped
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clipboard_file_send_preparation_is_tree_aware() {
+        let entries = vec![
+            ("folder/".to_owned(), Vec::new()),
+            ("folder/sub/note.txt".to_owned(), b"hello".to_vec()),
+            ("top.bin".to_owned(), b"xyz".to_vec()),
+        ];
+        // Tree-capable peer keeps markers and relative paths.
+        let tree = super::prepare_clipboard_files_for_send(entries.clone(), true).unwrap();
+        assert_eq!(tree, entries);
+        // Legacy peer receives flat basenames only (folders skipped).
+        let legacy = super::prepare_clipboard_files_for_send(entries, false).unwrap();
+        assert_eq!(
+            legacy,
+            vec![
+                ("note.txt".to_owned(), b"hello".to_vec()),
+                ("top.bin".to_owned(), b"xyz".to_vec()),
+            ]
+        );
+        // Legacy 64-entry ceiling and new tree ceiling both refuse loudly
+        // (None) instead of putting an invalid header on the wire.
+        let many: Vec<(String, Vec<u8>)> = (0..=64)
+            .map(|index| (format!("f{index}.txt"), Vec::new()))
+            .collect();
+        assert!(super::prepare_clipboard_files_for_send(many.clone(), false).is_none());
+        assert!(super::prepare_clipboard_files_for_send(many, true).is_some());
+        let too_many: Vec<(String, Vec<u8>)> = (0..=kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES)
+            .map(|index| (format!("entry{index}"), Vec::new()))
+            .collect();
+        assert!(super::prepare_clipboard_files_for_send(too_many, true).is_none());
+    }
+
+    #[test]
+    fn relay_files_json_round_trips_folder_tree_markers() {
+        let entries = vec![
+            ("folder/".to_owned(), Vec::new()),
+            ("folder/sub/note.txt".to_owned(), b"hello".to_vec()),
+            ("folder/empty/".to_owned(), Vec::new()),
+        ];
+        let json = super::relay_files_json(&entries);
+        let parsed = super::parse_relay_files(&json).unwrap();
+        assert_eq!(parsed, entries);
     }
 
     #[test]
@@ -22908,20 +23873,20 @@ c2 1000 hs01 seat0 tty7  active  no -
     #[test]
     fn peer_speed_scale_math_factors_and_remainders() {
         // Neutral 5: identity.
-        let mut scale = PeerSpeedScale::new(5, 5, 1);
+        let mut scale = PeerSpeedScale::new_legacy(5, 5, 1);
         assert_eq!(
             scale.scale_event(InputEvent::MouseMove { dx: 7, dy: -3 }),
             InputEvent::MouseMove { dx: 7, dy: -3 }
         );
         // Step 10: exactly 2.0x.
-        let mut scale = PeerSpeedScale::new(10, 10, 1);
+        let mut scale = PeerSpeedScale::new_legacy(10, 10, 1);
         assert_eq!(
             scale.scale_event(InputEvent::MouseMove { dx: 7, dy: -3 }),
             InputEvent::MouseMove { dx: 14, dy: -6 }
         );
         // Step 1 (0.2x): small deltas accumulate instead of truncating
         // to zero — five 1px moves must total exactly 1px.
-        let mut scale = PeerSpeedScale::new(1, 1, 1);
+        let mut scale = PeerSpeedScale::new_legacy(1, 1, 1);
         let mut total = 0;
         for _ in 0..5 {
             match scale.scale_event(InputEvent::MouseMove { dx: 1, dy: 0 }) {
@@ -22931,7 +23896,7 @@ c2 1000 hs01 seat0 tty7  active  no -
         }
         assert_eq!(total, 1);
         // Step 3 (0.6x): 5+5 -> 3+3 with remainder carried exactly.
-        let mut scale = PeerSpeedScale::new(3, 3, 1);
+        let mut scale = PeerSpeedScale::new_legacy(3, 3, 1);
         let first = scale.scale_event(InputEvent::MouseMove { dx: 5, dy: 0 });
         let second = scale.scale_event(InputEvent::MouseMove { dx: 5, dy: 0 });
         assert_eq!(
@@ -22943,7 +23908,7 @@ c2 1000 hs01 seat0 tty7  active  no -
         );
         // Wheel detents scale in the 120ths domain with carry:
         // step 3 over five +1 detents totals exactly 3 detents.
-        let mut scale = PeerSpeedScale::new(5, 3, 1);
+        let mut scale = PeerSpeedScale::new_legacy(5, 3, 1);
         let mut wheel_total = 0i32;
         for _ in 0..5 {
             match scale.scale_event(InputEvent::Wheel(WheelDelta { x: 0, y: 1 })) {
@@ -22953,15 +23918,65 @@ c2 1000 hs01 seat0 tty7  active  no -
         }
         assert_eq!(wheel_total, 3);
         // SmoothWheel at step 10 doubles exactly.
-        let mut scale = PeerSpeedScale::new(5, 10, 1);
+        let mut scale = PeerSpeedScale::new_legacy(5, 10, 1);
         assert_eq!(
             scale.scale_event(InputEvent::SmoothWheel { x: 30, y: -15 }),
             InputEvent::SmoothWheel { x: 60, y: -30 }
         );
         // Out-of-range steps clamp (never zero, never past 2.0x).
-        let mut scale = PeerSpeedScale::new(0, 99, 1);
-        assert_eq!(scale.pointer_step, 1);
-        assert_eq!(scale.scroll_step, 10);
+        let scale = PeerSpeedScale::new_legacy(0, 99, 1);
+        assert_eq!(scale.pointer_fine, 20);
+        assert_eq!(scale.scroll_fine, 200);
+    }
+
+    #[test]
+    fn merged_system_peer_adopts_newer_daemon_speed_revision() {
+        use kvm_protocol::pairing::{Peer, PeerBook, SPEED_FINE_NEUTRAL};
+        let fp = "cd".repeat(32);
+        let mut merged = PeerBook::default();
+        merged.peers.push(Peer {
+            name: "peer".into(),
+            fingerprint_hex: fp.clone(),
+            address: Some("192.168.1.12:42110".into()),
+            kind: kvm_core::ClientKind::Desktop,
+            pointer_speed: 5,
+            scroll_speed: 5,
+            pointer_speed_fine: SPEED_FINE_NEUTRAL,
+            scroll_speed_fine: SPEED_FINE_NEUTRAL,
+            speeds_revision: 0,
+        });
+        // Service daemon has a later fine speed (0.40x pointer, 1.50x scroll).
+        merge_system_peer(
+            &mut merged,
+            Peer {
+                name: "peer".into(),
+                fingerprint_hex: fp.clone(),
+                address: Some("192.168.1.12:42110".into()),
+                kind: kvm_core::ClientKind::Desktop,
+                pointer_speed: 2,
+                scroll_speed: 8,
+                pointer_speed_fine: 40,
+                scroll_speed_fine: 150,
+                speeds_revision: 42,
+            },
+        );
+        assert_eq!(merged.peer_speeds_fine(&fp), Some((40, 150, 42)));
+        // Stale system revision never rolls the live values back.
+        merge_system_peer(
+            &mut merged,
+            Peer {
+                name: "peer".into(),
+                fingerprint_hex: fp.clone(),
+                address: None,
+                kind: kvm_core::ClientKind::Desktop,
+                pointer_speed: 5,
+                scroll_speed: 5,
+                pointer_speed_fine: 100,
+                scroll_speed_fine: 100,
+                speeds_revision: 41,
+            },
+        );
+        assert_eq!(merged.peer_speeds_fine(&fp), Some((40, 150, 42)));
     }
 
     #[test]
@@ -23160,6 +24175,24 @@ c2 1000 hs01 seat0 tty7  active  no -
         assert!(!reclaim.on_native_event(&mv(-500), 12, t1));
         reclaim.reset(20);
         assert!(!reclaim.on_native_event(&mv(-500), 20, t1));
+        // Stale echo growth from a FINISHED peer drive must not fire once
+        // the echo counter has been quiescent across two periodic ticks.
+        let mut quiet = NativeReclaim::default();
+        quiet.tick(7);
+        quiet.tick(7); // same count on a second sample -> stale baseline
+        assert!(!quiet.on_native_event(&press, 7, t0));
+        assert!(!quiet.on_native_event(&mv(-500), 7, t0));
+        // Fresh growth between samples still reaches the predicate.
+        quiet.tick(10);
+        quiet.tick(10);
+        assert!(!quiet.on_native_event(&mv(-500), 10, t0));
+        let fresh = t0 + NATIVE_RECLAIM_COOLDOWN + Duration::from_secs(1);
+        assert!(!quiet.on_native_event(&press, 12, fresh));
+        assert!(!quiet.on_native_event(&mv(-20), 13, fresh));
+        assert!(!quiet.on_native_event(&mv(-20), 13, fresh));
+        assert!(!quiet.on_native_event(&mv(-20), 13, fresh));
+        assert!(!quiet.on_native_event(&mv(-20), 13, fresh));
+        assert!(quiet.on_native_event(&mv(-20), 13, fresh));
     }
 
     #[test]
@@ -23602,6 +24635,56 @@ c2 1000 hs01 seat0 tty7  active  no -
     }
 
     #[test]
+    fn backend_rebuild_releases_all_held_controls() {
+        let mut state = CapturedState::default();
+        state.record(InputEvent::Key(kvm_core::KeyEvent {
+            usage: 0x04,
+            pressed: true,
+            repeat: false,
+        }));
+        state.record(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let releases = state.release_all_events();
+        assert_eq!(releases.len(), 2);
+        assert!(releases.iter().any(|event| matches!(
+            event,
+            InputEvent::Key(key) if key.usage == 0x04 && !key.pressed
+        )));
+        assert!(releases.iter().any(|event| matches!(
+            event,
+            InputEvent::MouseButton { button: MouseButton::Left, pressed: false }
+        )));
+        let empty = state.snapshot().state;
+        assert!(empty.pressed_keys.is_empty());
+        assert!(empty.pressed_buttons.is_empty());
+        // Second call emits nothing (idempotent clear).
+        assert!(state.release_all_events().is_empty());
+    }
+
+    #[test]
+    fn state_sync_clears_left_only_when_os_reports_released() {
+        let mut state = InputState {
+            pressed_keys: Vec::new(),
+            pressed_buttons: vec![MouseButton::Left],
+        };
+        // OS says released -> phantom Left removed.
+        assert!(super::reconcile_sync_left_button(&mut state, Some(false)));
+        assert!(state.pressed_buttons.is_empty());
+        // OS unavailable (Wayland/headless) -> keep captured state.
+        let mut state = InputState {
+            pressed_keys: Vec::new(),
+            pressed_buttons: vec![MouseButton::Left],
+        };
+        assert!(!super::reconcile_sync_left_button(&mut state, None));
+        assert_eq!(state.pressed_buttons, vec![MouseButton::Left]);
+        // OS says physically held (drag/selection crossing) -> keep it.
+        assert!(!super::reconcile_sync_left_button(&mut state, Some(true)));
+        assert_eq!(state.pressed_buttons, vec![MouseButton::Left]);
+    }
+
+    #[test]
     fn state_sync_rejects_duplicate_or_oversized_control_sets() {
         assert!(sync_state(&InputState {
             pressed_keys: vec![0x04, 0x04],
@@ -23914,6 +24997,8 @@ c2 1000 hs01 seat0 tty7  active  no -
             kind: kvm_core::ClientKind::Desktop,
             pointer_speed: 5,
             scroll_speed: 5,
+            pointer_speed_fine: 100,
+            scroll_speed_fine: 100,
             speeds_revision: 0,
         });
         assert_eq!(
@@ -23930,6 +25015,8 @@ c2 1000 hs01 seat0 tty7  active  no -
             kind: kvm_core::ClientKind::Desktop,
             pointer_speed: 5,
             scroll_speed: 5,
+            pointer_speed_fine: 100,
+            scroll_speed_fine: 100,
             speeds_revision: 0,
         });
         assert_eq!(
@@ -23952,6 +25039,8 @@ c2 1000 hs01 seat0 tty7  active  no -
             kind: kvm_core::ClientKind::Desktop,
             pointer_speed: 5,
             scroll_speed: 5,
+            pointer_speed_fine: 100,
+            scroll_speed_fine: 100,
             speeds_revision: 0,
         });
         assert_eq!(

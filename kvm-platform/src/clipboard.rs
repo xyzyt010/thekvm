@@ -298,53 +298,231 @@ pub struct ClipboardFilesPaste {
     pub files: Vec<(String, Vec<u8>)>,
 }
 
-/// Sum of regular-file lengths (directories and missing files count 0).
-/// Saturating: a hostile file list cannot overflow the total.
-pub fn file_list_total_bytes(paths: &[std::path::PathBuf]) -> u64 {
-    paths
-        .iter()
-        .map(|path| {
-            std::fs::metadata(path)
-                .ok()
-                .filter(|meta| meta.is_file())
-                .map(|meta| meta.len())
-                .unwrap_or(0)
-        })
-        .fold(0u64, |acc, len| acc.saturating_add(len))
+/// Maximum entries in one recursively copied folder/file tree. The wire
+/// validator carries the same ceiling; old peers remain capped at their
+/// legacy flat-file limit when this side downgrades for them.
+pub const CLIPBOARD_TREE_MAX_ENTRIES: usize = 2048;
+
+/// True for a directory marker in a clipboard file list. Directory entries
+/// use a trailing `/` on their relative path; regular files never end in `/`.
+pub fn clipboard_entry_is_dir(name: &str) -> bool {
+    name.ends_with('/')
 }
 
-/// Load one file list's bytes (caller caps the aggregate first, and the
-/// wire validator re-caps it on the far side). A folder copy is not
-/// serialised recursively: directories are skipped and the regular files
-/// beside them still transfer. A list with no regular files is refused so
-/// an empty payload can never reach the wire (which rejects `files: 0`).
+/// Basename of one clipboard entry (directory marker or relative file path).
+pub fn clipboard_entry_basename(name: &str) -> &str {
+    let trimmed = name.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+/// True when an entry carries a tree-format relative path (or is a folder).
+pub fn clipboard_entry_is_tree(name: &str) -> bool {
+    name.contains('/') || name.ends_with('/')
+}
+
+/// Sanitize one path component for use on every supported OS: no control
+/// chars, no separators, Windows-reserved punctuation replaced, trailing
+/// dots/spaces trimmed, reserved device names prefixed, length clamped while
+/// preserving a short extension.
+pub fn sanitize_entry_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').trim().to_owned();
+    let cleaned = {
+        let stem = cleaned
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        let upper = stem.to_ascii_uppercase();
+        const RESERVED: [&str; 13] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9",
+        ];
+        const RESERVED_LPT: [&str; 9] = [
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&upper.as_str()) || RESERVED_LPT.contains(&upper.as_str()) {
+            format!("_{cleaned}")
+        } else {
+            cleaned
+        }
+    };
+    let mut cleaned = if cleaned.is_empty() {
+        "file".to_owned()
+    } else {
+        cleaned
+    };
+    const MAX_NAME_BYTES: usize = 200;
+    if cleaned.len() > MAX_NAME_BYTES {
+        let mut ext_start = cleaned.rfind('.').filter(|index| *index > 0);
+        let mut ext = ext_start
+            .map(|index| cleaned[index..].to_owned())
+            .unwrap_or_default();
+        if ext.len() > 32 {
+            ext_start = None;
+            ext = String::new();
+        }
+        let stem_len = ext_start.unwrap_or(cleaned.len());
+        let mut budget = MAX_NAME_BYTES.saturating_sub(ext.len());
+        while budget > 0 && !cleaned.is_char_boundary(budget) {
+            budget -= 1;
+        }
+        budget = budget.min(stem_len);
+        let stem = cleaned[..budget].to_owned();
+        cleaned = format!("{stem}{ext}");
+    }
+    cleaned
+}
+
+/// Validate a wire relative path (no trailing slash, forward-slash separated)
+/// before any filesystem use: relative only, no traversal, no backslash/NUL/
+/// control, bounded length and component size. Pure for tests.
+pub fn validate_clipboard_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    path.split('/').all(|component| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && component.len() <= 255
+    })
+}
+
+/// Normalize an internal clipboard entry path (possibly a directory marker
+/// ending in `/`) into a safe relative path with sanitized components.
+/// Rejects traversal/empty paths; collisions are harmless (same target
+/// directory).
+pub fn sanitize_clipboard_entry_path(name: &str) -> Option<String> {
+    let is_dir = clipboard_entry_is_dir(name);
+    let trimmed = name.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in trimmed.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.len() > 255
+            || component.contains('\\')
+            || component.contains('\0')
+            || component.chars().any(char::is_control)
+        {
+            return None;
+        }
+        parts.push(sanitize_entry_component(component));
+    }
+    let mut out = parts.join("/");
+    if out.is_empty() {
+        return None;
+    }
+    if is_dir {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Recursively visit a clipboard path, invoking `visit` with
+/// `(relative_name, optional_bytes)`. Directories get a trailing `/` marker
+/// and are visited before sorted children; symlinks are skipped (never
+/// followed, so a hostile tree cannot escape or loop).
+fn walk_clipboard_path(
+    path: &std::path::Path,
+    relative: &str,
+    depth: usize,
+    visit: &mut impl FnMut(String, &std::path::Path, Option<u64>),
+) {
+    if depth > 64 {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        visit(format!("{relative}/"), path, None);
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<(String, std::path::PathBuf)> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .collect();
+        children.sort_by(|left, right| left.0.cmp(&right.0));
+        for (name, child) in children {
+            walk_clipboard_path(&child, &format!("{relative}/{name}"), depth + 1, visit);
+        }
+    } else if meta.is_file() {
+        visit(relative.to_owned(), path, Some(meta.len()));
+    }
+}
+
+/// Sum of regular-file lengths recursively (directories and missing files
+/// count 0; symlinks are skipped). Saturating: a hostile file list cannot
+/// overflow the total.
+pub fn file_list_total_bytes(paths: &[std::path::PathBuf]) -> u64 {
+    let mut total = 0u64;
+    for path in paths {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let relative = name.to_string_lossy().into_owned();
+        walk_clipboard_path(path, &relative, 0, &mut |_name, _path, size| {
+            if let Some(size) = size {
+                total = total.saturating_add(size);
+            }
+        });
+    }
+    total
+}
+
+/// Load one file list's bytes recursively (caller caps the aggregate first,
+/// and the wire validator re-caps it on the far side). Regular files carry
+/// their bytes; directories (including empty ones) are emitted as markers
+/// whose relative name ends in `/` with empty bytes. A list with no entries
+/// is refused so an empty payload can never reach the wire (which rejects
+/// `files: 0`).
 pub fn load_file_list(
     paths: &[std::path::PathBuf],
 ) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
-    let mut files = Vec::with_capacity(paths.len());
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for path in paths {
-        // A directory (Windows CF_HDROP / Linux file:// both yield them)
-        // or a vanished path must not abort the whole copy. Skip it and
-        // keep the files that are still readable.
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Some(name) = path.file_name() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        files.push((name, bytes));
+        let relative = name.to_string_lossy().into_owned();
+        walk_clipboard_path(path, &relative, 0, &mut |name, path, size| {
+            if size.is_none() {
+                files.push((name, Vec::new()));
+            } else if let Ok(bytes) = std::fs::read(path) {
+                files.push((name, bytes));
+            }
+        });
     }
     if files.is_empty() {
         return Err(PlatformError::Clipboard(
-            "copied list contains no regular files".into(),
+            "copied list contains no regular files or folders".into(),
         ));
     }
     Ok(files)
@@ -447,45 +625,46 @@ fn content_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Order-sensitive fingerprint of one sighting: (basename, size, content
-/// hash). Content-based so the same paste staged under different roots
-/// by the agent vs the UI relay dedupes; replacing a file in place
-/// still counts as a new copy via size/hash.
+/// Order-sensitive fingerprint of one sighting: (relative name, size,
+/// content hash). Directory markers are mirrored from `load_file_list`
+/// (trailing `/`, size 0, hash 0), so the same tree staged under different
+/// roots dedupes and any changed file invalidates the fingerprint.
 fn files_fingerprint(paths: &[std::path::PathBuf]) -> Vec<(String, u64, u64)> {
-    paths
-        .iter()
-        .map(|path| {
-            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-            let hash = if size <= FINGERPRINT_HASH_MAX_BYTES {
-                std::fs::read(path).map(|bytes| content_hash(&bytes)).unwrap_or(0)
-            } else {
-                0
-            };
-            (
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-                size,
-                hash,
-            )
-        })
-        .collect()
+    let mut out = Vec::new();
+    for path in paths {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let relative = name.to_string_lossy().into_owned();
+        walk_clipboard_path(path, &relative, 0, &mut |name, path, size| {
+            match size {
+                None => out.push((name, 0, 0)),
+                Some(size) => {
+                    let hash = if size <= FINGERPRINT_HASH_MAX_BYTES {
+                        std::fs::read(path).map(|bytes| content_hash(&bytes)).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    out.push((name, size, hash));
+                }
+            }
+        });
+    }
+    out
 }
 
-/// The same fingerprint computed from decoded (name, bytes) entries —
-/// the shape a relay paste arrives in before staging.
+/// The same fingerprint computed from decoded (name, bytes) entries — the
+/// shape a relay paste arrives in before staging. Directory markers keep
+/// their trailing `/`; nested file entries keep their full relative path.
 pub fn content_fingerprint(files: &[(String, Vec<u8>)]) -> Vec<(String, u64, u64)> {
     files
         .iter()
         .map(|(name, bytes)| {
-            (
-                std::path::Path::new(name)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| name.clone()),
-                bytes.len() as u64,
-                content_hash(bytes),
-            )
+            if clipboard_entry_is_dir(name) {
+                (name.clone(), 0, 0)
+            } else {
+                (name.clone(), bytes.len() as u64, content_hash(bytes))
+            }
         })
         .collect()
 }
@@ -1710,6 +1889,93 @@ mod tests {
     fn file_clipboard_total_bytes_saturates() {
         let paths = vec![std::path::PathBuf::from("/definitely/missing")];
         assert_eq!(super::file_list_total_bytes(&paths), 0);
+    }
+
+    #[test]
+    fn recursive_folder_file_list_round_trips_markers_and_content() {
+        let root = std::env::temp_dir().join(format!(
+            "thekvm-folder-clip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("folder");
+        std::fs::create_dir_all(folder.join("sub/empty")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(folder.join("sub/b.bin"), b"beta").unwrap();
+        let paths = vec![folder.clone()];
+        assert_eq!(super::file_list_total_bytes(&paths), 9);
+        let files = super::load_file_list(&paths).unwrap();
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "folder/",
+                "folder/a.txt",
+                "folder/sub/",
+                "folder/sub/b.bin",
+                "folder/sub/empty/",
+            ]
+        );
+        assert_eq!(files[1].1, b"alpha");
+        assert_eq!(files[3].1, b"beta");
+        assert!(files[0].1.is_empty() && files[4].1.is_empty());
+        // Directory markers and nested names fingerprint identically whether
+        // computed from disk or from decoded relay entries, so echo dedup
+        // works for folders as well as flat files.
+        assert_eq!(
+            super::content_fingerprint(&files),
+            super::files_fingerprint(&paths)
+        );
+        std::fs::write(folder.join("a.txt"), b"changed").unwrap();
+        assert_ne!(
+            super::content_fingerprint(&files),
+            super::files_fingerprint(&paths),
+            "changed file content must invalidate the tree fingerprint"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn clipboard_tree_paths_are_validated_and_sanitized() {
+        assert!(super::validate_clipboard_relative_path("folder/sub/note.txt"));
+        for bad in [
+            "",
+            "/abs",
+            "../evil",
+            "a/../b",
+            "a//b",
+            "a/",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(
+                !super::validate_clipboard_relative_path(bad),
+                "path {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            super::sanitize_clipboard_entry_path("folder/sub/note.txt").as_deref(),
+            Some("folder/sub/note.txt")
+        );
+        assert_eq!(
+            super::sanitize_clipboard_entry_path("folder/empty/").as_deref(),
+            Some("folder/empty/")
+        );
+        assert!(super::sanitize_clipboard_entry_path("../evil").is_none());
+        assert!(super::sanitize_clipboard_entry_path("a/../../b").is_none());
+        assert!(super::sanitize_clipboard_entry_path("/abs").is_none());
+        // Windows-hostile punctuation/reserved names are rewritten per
+        // component while keeping the folder structure intact.
+        assert_eq!(
+            super::sanitize_clipboard_entry_path("dir/a:b?.txt").as_deref(),
+            Some("dir/a_b_.txt")
+        );
+        assert_eq!(
+            super::sanitize_clipboard_entry_path("dir/CON.txt").as_deref(),
+            Some("dir/_CON.txt")
+        );
     }
 
     #[test]

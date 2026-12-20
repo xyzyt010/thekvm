@@ -1215,8 +1215,8 @@ fn main() -> Result<()> {
                                             address,
                                             fingerprint,
                                             android,
-                                            kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                                            kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                                            kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
+                                            kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
                                         )
                                     })
                                     .collect();
@@ -1854,34 +1854,42 @@ fn main() -> Result<()> {
         });
     });
 
-    // Per-peer pointer/scroll speed sliders (1..=10). The daemon
-    // stamps a fresh revision (last-writer-wins against the peer's
-    // own changes) and pushes it to the controlled side mid-episode;
-    // no relink needed — receivers pick it up live.
-    let weak = ui.as_weak();
-    ui.on_set_peer_speeds(move |fingerprint, pointer_f, scroll_f| {
-        let weak = weak.clone();
-        let fp = slint::SharedString::from(fingerprint.clone()).to_string();
-        let pointer = pointer_f.round().clamp(1.0, 10.0) as u8;
-        let scroll = scroll_f.round().clamp(1.0, 10.0) as u8;
-        std::thread::spawn(move || {
-            match control_request(ControlRequest::SetPeerSpeeds {
-                fingerprint_hex: fp.clone(),
-                pointer: Some(pointer),
-                scroll: Some(scroll),
-                revision: None,
-            }) {
-                Ok(_) => {
-                    ui_log(&format!(
-                        "peer speeds {} pointer={pointer} scroll={scroll}",
-                        &fp[..8.min(fp.len())]
-                    ));
-                    refresh_roster(&weak);
-                }
-                Err(error) => set_status(&weak, format!("Cannot set speeds: {error}")),
-            }
+    // Per-peer pointer/scroll speed sliders (0.20x..=4.00x fine hundredths).
+    // Slider drags arrive at pointer-move rate, so updates are queued into
+    // one persistent coalescing worker instead of spawning a thread per
+    // event: the first change is sent immediately (live effect), bursts
+    // collapse to the latest values at ~60Hz, and the daemon response's
+    // refreshed peer rows update the model immediately so the knob never
+    // snaps back to a stale value after release.
+    start_peer_speed_worker(ui.as_weak());
+    let fine_speed = |value: f32| -> u16 {
+        if value.is_finite() {
+            ((value * 100.0).round() as i32).clamp(
+                i32::from(kvm_protocol::pairing::SPEED_FINE_MIN),
+                i32::from(kvm_protocol::pairing::SPEED_FINE_MAX),
+            ) as u16
+        } else {
+            kvm_protocol::pairing::SPEED_FINE_NEUTRAL
+        }
+    };
+    {
+        ui.on_set_peer_pointer_speed(move |fingerprint, value| {
+            queue_peer_speed_update(PeerSpeedUpdate {
+                fingerprint: slint::SharedString::from(fingerprint.clone()).to_string(),
+                pointer_fine: Some(fine_speed(value)),
+                scroll_fine: None,
+            });
         });
-    });
+    }
+    {
+        ui.on_set_peer_scroll_speed(move |fingerprint, value| {
+            queue_peer_speed_update(PeerSpeedUpdate {
+                fingerprint: slint::SharedString::from(fingerprint.clone()).to_string(),
+                pointer_fine: None,
+                scroll_fine: Some(fine_speed(value)),
+            });
+        });
+    }
 
     // Transport is cemented to UDP: no selector, no per-link choice. The
     // supervised child and the daemon always dial UDP motion with automatic
@@ -2481,8 +2489,8 @@ fn main() -> Result<()> {
                                     addr.clone(),
                                     fp.clone(),
                                     false,
-                                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                                    kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                                    kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
+                                    kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
                                 )
                             },
                         )
@@ -4268,6 +4276,133 @@ fn revoke_peer_now(weak: &slint::Weak<AppWindow>, fingerprint: &str) {
     });
 }
 
+/// Fine hundredths (20..=400 = 0.20x..=4.00x) for one peer, upgrading a
+/// legacy 1..=10 step-only record if it was not normalized yet.
+fn peer_speed_fine(peer: &kvm_protocol::pairing::Peer) -> (u16, u16) {
+    let pointer = if peer.pointer_speed_fine == 0 {
+        kvm_protocol::pairing::speed_fine_from_step(peer.pointer_speed)
+    } else {
+        kvm_protocol::pairing::clamped_speed_fine(peer.pointer_speed_fine)
+    };
+    let scroll = if peer.scroll_speed_fine == 0 {
+        kvm_protocol::pairing::speed_fine_from_step(peer.scroll_speed)
+    } else {
+        kvm_protocol::pairing::clamped_speed_fine(peer.scroll_speed_fine)
+    };
+    (pointer, scroll)
+}
+
+/// Apply the daemon's refreshed peer rows to the cached roster speeds so
+/// `refresh_roster` publishes the just-applied values to the Slint models.
+fn apply_peer_speeds_from_daemon(peers: &[kvm_protocol::pairing::Peer]) {
+    let Ok(mut rows) = roster_peers_slot().lock() else {
+        return;
+    };
+    for row in rows.iter_mut() {
+        if let Some(peer) = peers
+            .iter()
+            .find(|peer| peer.fingerprint_hex.eq_ignore_ascii_case(&row.2))
+        {
+            let (pointer, scroll) = peer_speed_fine(peer);
+            row.4 = pointer;
+            row.5 = scroll;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PeerSpeedUpdate {
+    fingerprint: String,
+    pointer_fine: Option<u16>,
+    scroll_fine: Option<u16>,
+}
+
+static PEER_SPEED_UPDATE: std::sync::OnceLock<(
+    std::sync::Mutex<Option<PeerSpeedUpdate>>,
+    std::sync::Condvar,
+)> = std::sync::OnceLock::new();
+static PEER_SPEED_WORKER_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn peer_speed_channel(
+) -> &'static (
+    std::sync::Mutex<Option<PeerSpeedUpdate>>,
+    std::sync::Condvar,
+) {
+    PEER_SPEED_UPDATE
+        .get_or_init(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()))
+}
+
+fn queue_peer_speed_update(update: PeerSpeedUpdate) {
+    let (lock, wake) = peer_speed_channel();
+    if let Ok(mut slot) = lock.lock() {
+        if let Some(pending) = slot.as_mut() {
+            if pending.fingerprint.eq_ignore_ascii_case(&update.fingerprint) {
+                // Merge fields from successive pointer/scroll drags so one
+                // axis can never overwrite the other's newer value.
+                if update.pointer_fine.is_some() {
+                    pending.pointer_fine = update.pointer_fine;
+                }
+                if update.scroll_fine.is_some() {
+                    pending.scroll_fine = update.scroll_fine;
+                }
+                wake.notify_one();
+                return;
+            }
+        }
+        *slot = Some(update);
+        wake.notify_one();
+    }
+}
+
+fn start_peer_speed_worker(weak: slint::Weak<AppWindow>) {
+    if PEER_SPEED_WORKER_STARTED.set(()).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("thekvm-speed-sync".into())
+        .spawn(move || {
+            let (lock, wake) = peer_speed_channel();
+            loop {
+                let update = {
+                    let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    while slot.is_none() {
+                        slot = wake.wait(slot).unwrap_or_else(|error| error.into_inner());
+                    }
+                    slot.take().expect("pending speed update")
+                };
+                let short = update.fingerprint[..8.min(update.fingerprint.len())].to_owned();
+                match control_request(ControlRequest::SetPeerSpeeds {
+                    fingerprint_hex: update.fingerprint.clone(),
+                    pointer: None,
+                    scroll: None,
+                    pointer_fine: update.pointer_fine,
+                    scroll_fine: update.scroll_fine,
+                    revision: None,
+                }) {
+                    Ok(ControlResponse::Peers(peers)) => {
+                        apply_peer_speeds_from_daemon(&peers);
+                        refresh_roster(&weak);
+                        ui_log(&format!(
+                            "peer speeds {short} pointer={:?} scroll={:?}",
+                            update.pointer_fine, update.scroll_fine
+                        ));
+                    }
+                    Ok(ControlResponse::Error { message }) => {
+                        set_status(&weak, format!("Cannot set speeds: {message}"))
+                    }
+                    Ok(other) => set_status(
+                        &weak,
+                        format!("Cannot set speeds: unexpected daemon response {other:?}"),
+                    ),
+                    Err(error) => set_status(&weak, format!("Cannot set speeds: {error}")),
+                }
+                // Small pacing window: coalesces multi-hundred-Hz drag
+                // events to latest-wins without delaying the first effect.
+                std::thread::sleep(std::time::Duration::from_millis(14));
+            }
+        });
+}
+
 fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing::Peer>) {
     let text = if peers.is_empty() {
         "No trusted peers".to_owned()
@@ -4338,13 +4473,14 @@ fn set_peer_list(weak: &slint::Weak<AppWindow>, peers: Vec<kvm_protocol::pairing
         } else {
             peer.name.trim().to_owned()
         };
+        let (pointer_fine, scroll_fine) = peer_speed_fine(peer);
         roster_cache.push((
             name,
             peer.address.clone().unwrap_or_default(),
             peer.fingerprint_hex.clone(),
             peer.kind == kvm_core::ClientKind::Android,
-            peer.pointer_speed,
-            peer.scroll_speed,
+            pointer_fine,
+            scroll_fine,
         ));
     }
     set_roster_peers(&roster_cache);
@@ -8122,8 +8258,9 @@ static LINK_CONNECTING_UI: std::sync::atomic::AtomicBool =
 static SESSION_PEER_ADDR: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
 /// One roster row: (display name, address, fingerprint, is-Android).
-/// (name, address, fingerprint, is-android, pointer-speed step, scroll-speed step)
-type RosterRows = Vec<(String, String, String, bool, u8, u8)>;
+/// (name, address, fingerprint, is-android, pointer-speed fine, scroll-speed fine)
+/// Speed values are hundredths: 20..=400 = 0.20x..=4.00x, 100 = 1.00x.
+type RosterRows = Vec<(String, String, String, bool, u16, u16)>;
 static ROSTER_PEERS: std::sync::OnceLock<std::sync::Mutex<RosterRows>> = std::sync::OnceLock::new();
 static ROSTER_DISCOVERED: std::sync::OnceLock<std::sync::Mutex<RosterRows>> =
     std::sync::OnceLock::new();
@@ -8270,12 +8407,12 @@ fn set_details_peer_selection(fingerprint: &str, address: &str) {
         }
     }
 }
-fn set_roster_discovered(found: &[(String, String, String, bool, u8, u8)]) {
+fn set_roster_discovered(found: &[(String, String, String, bool, u16, u16)]) {
     if let Ok(mut guard) = roster_discovered_slot().lock() {
         *guard = found.to_vec();
     }
 }
-fn set_roster_peers(peers: &[(String, String, String, bool, u8, u8)]) {
+fn set_roster_peers(peers: &[(String, String, String, bool, u16, u16)]) {
     if let Ok(mut guard) = roster_peers_slot().lock() {
         *guard = peers.to_vec();
     }
@@ -8662,8 +8799,8 @@ fn refresh_roster(weak: &slint::Weak<AppWindow>) {
                 // The cursor light: bullseye only while driving THIS peer now.
                 active: OUTBOUND_DRIVING.load(std::sync::atomic::Ordering::Relaxed)
                     && is_linked(addr, fp),
-                pointer_speed: i32::from(*pointer),
-                scroll_speed: i32::from(*scroll),
+                pointer_speed: f32::from(*pointer) / 100.0,
+                scroll_speed: f32::from(*scroll) / 100.0,
             }
         })
         .collect();
@@ -9847,10 +9984,11 @@ fn spawn_clipboard_relay() {
                             continue;
                         }
                         if let Ok(files) = kvm_platform::clipboard::load_file_list(&uri_paths) {
-                            if files.len() > 64 {
+                            if files.len() > kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES {
                                 ui_log(&format!(
-                                    "clipboard relay: file copy has {} entries (max 64); not offered",
-                                    files.len()
+                                    "clipboard relay: file copy has {} entries (max {}); not offered",
+                                    files.len(),
+                                    kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES
                                 ));
                                 continue;
                             }
@@ -9978,11 +10116,12 @@ fn spawn_clipboard_relay() {
                         }
                         match kvm_platform::clipboard::load_file_list(&paths) {
                             Ok(files) => {
-                                if files.len() > 64 {
+                                if files.len() > kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES {
                                     let _ = offered;
                                     ui_log(&format!(
-                                        "clipboard relay: file copy has {} entries (max 64); not offered",
-                                        files.len()
+                                        "clipboard relay: file copy has {} entries (max {}); not offered",
+                                        files.len(),
+                                        kvm_platform::clipboard::CLIPBOARD_TREE_MAX_ENTRIES
                                     ));
                                     continue;
                                 }
@@ -10327,19 +10466,61 @@ fn apply_relay_paste(
                 clipboard.note_files_seen_content(&decoded);
                 return Ok(false);
             }
-            let mut paths = Vec::with_capacity(decoded.len());
-            for (index, (name, bytes)) in decoded.iter().enumerate() {
-                let safe = sanitize_relay_name(name);
-                // Numbered SUBDIR keeps same-named files from different
-                // folders apart without prefixing the pasted filename.
-                let dir = root.join(format!("{index:04}"));
-                std::fs::create_dir_all(&dir)
-                    .map_err(|error| anyhow::anyhow!("stage relay file dir: {error}"))?;
-                let path = dir.join(&safe);
-                std::fs::write(&path, bytes)
-                    .map_err(|error| anyhow::anyhow!("write relay file: {error}"))?;
-                paths.push(path);
-            }
+            let is_tree = decoded
+                .iter()
+                .any(|(name, _)| kvm_platform::clipboard::clipboard_entry_is_tree(name));
+            let paths = if is_tree {
+                // Recursive folder/file paste: reconstruct the tree under one
+                // fresh box directory and publish only its top-level entries
+                // (folders included) as the clipboard file list, exactly like
+                // pasting paths copied from a file manager.
+                let tree_root = root.join("box");
+                std::fs::create_dir_all(&tree_root)
+                    .map_err(|error| anyhow::anyhow!("stage relay tree dir: {error}"))?;
+                let mut primary: Vec<std::path::PathBuf> = Vec::new();
+                for (name, bytes) in decoded.iter() {
+                    let normalized = kvm_platform::clipboard::sanitize_clipboard_entry_path(name)
+                        .ok_or_else(|| anyhow::anyhow!("unsafe relay tree entry {name:?}"))?;
+                    let is_dir = kvm_platform::clipboard::clipboard_entry_is_dir(&normalized);
+                    let relative = normalized.trim_end_matches('/');
+                    let path = tree_root.join(relative);
+                    if is_dir {
+                        std::fs::create_dir_all(&path)
+                            .map_err(|error| anyhow::anyhow!("stage relay dir: {error}"))?;
+                    } else {
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|error| anyhow::anyhow!("stage relay tree parent: {error}"))?;
+                        }
+                        std::fs::write(&path, bytes)
+                            .map_err(|error| anyhow::anyhow!("write relay file: {error}"))?;
+                    }
+                    let top = relative.split('/').next().unwrap_or(relative);
+                    let top_path = tree_root.join(top);
+                    if !primary.iter().any(|existing| existing == &top_path) {
+                        primary.push(top_path);
+                    }
+                }
+                if primary.is_empty() {
+                    return Ok(false);
+                }
+                primary
+            } else {
+                let mut paths = Vec::with_capacity(decoded.len());
+                for (index, (name, bytes)) in decoded.iter().enumerate() {
+                    let safe = sanitize_relay_name(name);
+                    // Numbered SUBDIR keeps same-named files from different
+                    // folders apart without prefixing the pasted filename.
+                    let dir = root.join(format!("{index:04}"));
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|error| anyhow::anyhow!("stage relay file dir: {error}"))?;
+                    let path = dir.join(&safe);
+                    std::fs::write(&path, bytes)
+                        .map_err(|error| anyhow::anyhow!("write relay file: {error}"))?;
+                    paths.push(path);
+                }
+                paths
+            };
             clipboard
                 .set_files(&paths)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -10559,8 +10740,8 @@ fn scan_lan_devices() -> RosterRows {
                 address,
                 fingerprint,
                 android,
-                kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
+                kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
             )
         })
         .collect()

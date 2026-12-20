@@ -20,6 +20,12 @@ pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 48 * 1024;
 /// a lower wire ceiling silently rejected configured file transfers
 /// between the cap the sender allowed and the validator accepted.
 pub const MAX_CLIPBOARD_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum entries (files + directory markers) in one recursive clipboard
+/// tree transfer on new peers. Legacy peers still enforce the old 64-entry
+/// cap; the sender downgrades when a peer does not advertise
+/// `clipboard_tree`.
+pub const MAX_CLIPBOARD_FILES: usize = 2048;
 /// Keep motion datagrams below the usual QUIC path-MTU budget. Key/button
 /// transitions remain on the reliable stream; motion and wheel updates may be
 /// dropped when the network is congested.
@@ -173,6 +179,11 @@ pub struct Hello {
     /// must opt in; this capability is independent of lock-screen input.
     #[serde(default)]
     pub clipboard_enabled: bool,
+    /// This peer can receive recursive clipboard folder trees: relative
+    /// paths + explicit directory entries in `ClipboardFileStart`. Absent
+    /// on older peers, which receive the legacy flat-basename file transfer.
+    #[serde(default)]
+    pub clipboard_tree: bool,
     /// Logical coordinate space advertised by the sending desktop. This is
     /// optional so older peers can still establish an input session.
     #[serde(default)]
@@ -233,10 +244,26 @@ pub struct Hello {
     /// Per-peer scroll-speed slider (1..=10); see `pointer_speed`.
     #[serde(default)]
     pub scroll_speed: Option<u8>,
+    /// Fine pointer-speed multiplier in hundredths (20..=400 = 0.20x..=4.00x,
+    /// 100 = 1.00x); additive over the legacy 1..=10 step. Absent on older
+    /// peers and when unset (neutral 100 implied).
+    #[serde(default)]
+    pub pointer_speed_fine: Option<u16>,
+    /// Fine scroll-speed multiplier in hundredths; see `pointer_speed_fine`.
+    #[serde(default)]
+    pub scroll_speed_fine: Option<u16>,
     /// Revision of the speed values above (wall-clock ms of the last
     /// change on whichever machine made it). 0 = never set.
     #[serde(default)]
     pub speeds_revision: u64,
+    /// This sender applies pointer/scroll speed scaling to its own outgoing
+    /// events (and tracks its virtual cursor in the same scaled space as the
+    /// receiver's visible cursor). New receivers reply with
+    /// `receiver_skips_speed_scale` and do not scale again; older receivers
+    /// ignore this and keep their scaling, so the sender leaves its deltas
+    /// raw when the reply lacks the acknowledgement.
+    #[serde(default)]
+    pub sender_scales_speeds: bool,
 }
 
 /// One machine placed in the multi-node grid. `col`/`row` are 0-based
@@ -321,6 +348,10 @@ pub enum WireMessage {
         lock_screen_enabled: bool,
         #[serde(default)]
         clipboard_enabled: bool,
+        /// This receiver can apply recursive clipboard folder trees (see
+        /// Hello `clipboard_tree`). Absent/false on older peers.
+        #[serde(default)]
+        clipboard_tree: bool,
         /// Logical coordinate space used by this receiver's local screen.
         #[serde(default)]
         screen_geometry: Option<ScreenGeometry>,
@@ -364,6 +395,17 @@ pub enum WireMessage {
         /// Revision of the winning speed values.
         #[serde(default)]
         speeds_revision: u64,
+        /// Fine pointer-speed multiplier in hundredths; see Hello.
+        #[serde(default)]
+        pointer_speed_fine: Option<u16>,
+        /// Fine scroll-speed multiplier in hundredths; see Hello.
+        #[serde(default)]
+        scroll_speed_fine: Option<u16>,
+        /// The sender announced `sender_scales_speeds`; this receiver skips
+        /// its own scaling so deltas are scaled exactly once, in the same
+        /// coordinate space as the driver's virtual cursor/edge logic.
+        #[serde(default)]
+        receiver_skips_speed_scale: bool,
     },
     Input(InputPacket),
     /// Arbitrary Unicode text from a controller-only client (the Android
@@ -468,13 +510,20 @@ pub enum WireMessage {
         total_bytes: u64,
         files: u32,
     },
-    /// One file inside a file-list transfer. `name` is a bare basename
-    /// (never a path); sizes are counted AFTER base64 decode.
+    /// One entry inside a file-list transfer. `name` is a bare basename
+    /// (never a path); sizes are counted AFTER base64 decode. New peers add
+    /// `relative_path` for nested/folder entries and `is_directory` for
+    /// directory markers (zero bytes, zero chunks); older peers ignore the
+    /// extra fields and only ever receive the legacy flat format.
     ClipboardFileStart {
         revision: u64,
         name: String,
         total_bytes: u64,
         chunks: u32,
+        #[serde(default)]
+        relative_path: Option<String>,
+        #[serde(default)]
+        is_directory: bool,
     },
     /// One base64 slice of the current file (ASCII; any split is safe).
     ClipboardFileChunk {
@@ -539,6 +588,13 @@ pub enum WireMessage {
         pointer: u8,
         scroll: u8,
         revision: u64,
+        /// Fine pointer-speed multiplier in hundredths; absent from older
+        /// peers -> derive from `pointer`.
+        #[serde(default)]
+        pointer_fine: Option<u16>,
+        /// Fine scroll-speed multiplier in hundredths; absent -> legacy.
+        #[serde(default)]
+        scroll_fine: Option<u16>,
     },
     /// One file of the drag payload, announced before its chunks
     /// (mirrors ClipboardFileStart). `name` is a bare basename —
@@ -736,6 +792,27 @@ where
     Ok(true)
 }
 
+/// A clipboard tree relative path: forward-slash separated, relative only,
+/// no empty/dot/dotdot components, no backslash/NUL/control, bounded length.
+fn clipboard_relative_path_ok(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    path.split('/').all(|component| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && component.len() <= 255
+    })
+}
+
 pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
     let geometry = match message {
         WireMessage::Hello(hello) => {
@@ -822,7 +899,8 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
         }
     }
     // Speed sliders ride Hello/Accepted as options and live changes
-    // as PointerSettings: anything outside 1..=10 is malformed.
+    // as PointerSettings: legacy steps must stay inside 1..=10 and fine
+    // hundredths inside 0.20x..=4.00x.
     let speed_values: [(Option<u8>, &str); 2] = match message {
         WireMessage::Hello(hello) => [
             (hello.pointer_speed, "pointer speed"),
@@ -847,6 +925,39 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("{label} slider step out of range"),
+                ));
+            }
+        }
+    }
+    let speed_fine_values: [(Option<u16>, &str); 2] = match message {
+        WireMessage::Hello(hello) => [
+            (hello.pointer_speed_fine, "pointer fine speed"),
+            (hello.scroll_speed_fine, "scroll fine speed"),
+        ],
+        WireMessage::Accepted {
+            pointer_speed_fine,
+            scroll_speed_fine,
+            ..
+        } => [
+            (*pointer_speed_fine, "pointer fine speed"),
+            (*scroll_speed_fine, "scroll fine speed"),
+        ],
+        WireMessage::PointerSettings {
+            pointer_fine,
+            scroll_fine,
+            ..
+        } => [
+            (*pointer_fine, "pointer fine speed"),
+            (*scroll_fine, "scroll fine speed"),
+        ],
+        _ => [(None, ""), (None, "")],
+    };
+    for (value, label) in speed_fine_values {
+        if let Some(fine) = value {
+            if !(crate::pairing::SPEED_FINE_MIN..=crate::pairing::SPEED_FINE_MAX).contains(&fine) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{label} multiplier out of range"),
                 ));
             }
         }
@@ -903,7 +1014,10 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
         total_bytes, files, ..
     } = message
     {
-        if *total_bytes > MAX_CLIPBOARD_UPDATE_BYTES || *files == 0 || *files > 64 {
+        if *total_bytes > MAX_CLIPBOARD_UPDATE_BYTES
+            || *files == 0
+            || *files as usize > MAX_CLIPBOARD_FILES
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "clipboard files header is empty or exceeds maximum size",
@@ -912,6 +1026,8 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
     }
     if let WireMessage::ClipboardFileStart {
         name,
+        relative_path,
+        is_directory,
         total_bytes,
         chunks,
         ..
@@ -922,20 +1038,41 @@ pub fn validate_message(message: &WireMessage) -> std::io::Result<()> {
             || name.contains('/')
             || name.contains('\\')
             || name.contains('\0')
-            || *total_bytes > MAX_CLIPBOARD_UPDATE_BYTES
-            || *chunks == 0
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "clipboard file header is invalid",
             ));
         }
-        let min_chunks = total_bytes.div_ceil(MAX_CLIPBOARD_TEXT_BYTES as u64);
-        if u64::from(*chunks) < min_chunks {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "clipboard file header undercounts its chunks",
-            ));
+        if let Some(path) = relative_path.as_deref() {
+            if !clipboard_relative_path_ok(path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "clipboard file relative path is invalid",
+                ));
+            }
+        }
+        if *is_directory {
+            if relative_path.is_none() || *total_bytes != 0 || *chunks != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "clipboard directory header is invalid",
+                ));
+            }
+        } else {
+            if *total_bytes > MAX_CLIPBOARD_UPDATE_BYTES || *chunks == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "clipboard file header is invalid",
+                ));
+            }
+            let min_chunks = total_bytes.div_ceil(MAX_CLIPBOARD_TEXT_BYTES as u64);
+            if u64::from(*chunks) < min_chunks {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "clipboard file header undercounts its chunks",
+                ));
+            }
         }
     }
     if let WireMessage::ClipboardStart {
@@ -1476,6 +1613,8 @@ mod tests {
             name: "../evil.txt".into(),
             total_bytes: 10,
             chunks: 1,
+            relative_path: None,
+            is_directory: false,
         })
         .is_err());
         // Over-cap header lies about chunk coverage (mirrors text rule).
@@ -1484,6 +1623,8 @@ mod tests {
             name: "note.txt".into(),
             total_bytes: MAX_CLIPBOARD_UPDATE_BYTES + 1,
             chunks: 1,
+            relative_path: None,
+            is_directory: false,
         })
         .is_err());
         // Aggregate header over the absolute ceiling.
@@ -1506,6 +1647,8 @@ mod tests {
             name: "note.txt".into(),
             total_bytes: 4,
             chunks: 1,
+            relative_path: None,
+            is_directory: false,
         })
         .is_ok());
         assert!(validate_message(&WireMessage::ClipboardFileChunk {
@@ -1520,6 +1663,54 @@ mod tests {
             files: 1,
         })
         .is_ok());
+    }
+
+    #[test]
+    fn clipboard_tree_fields_validate_and_reject_traversal() {
+        assert!(validate_message(&WireMessage::ClipboardFileStart {
+            revision: 1,
+            name: "note.txt".into(),
+            total_bytes: 4,
+            chunks: 1,
+            relative_path: Some("folder/sub/note.txt".into()),
+            is_directory: false,
+        })
+        .is_ok());
+        assert!(validate_message(&WireMessage::ClipboardFileStart {
+            revision: 1,
+            name: "empty".into(),
+            total_bytes: 0,
+            chunks: 0,
+            relative_path: Some("folder/empty".into()),
+            is_directory: true,
+        })
+        .is_ok());
+        for bad in ["../evil", "a/../b", "/abs", "a//b", "a/", "a\\b", "a\0b"] {
+            assert!(validate_message(&WireMessage::ClipboardFileStart {
+                revision: 1,
+                name: "x".into(),
+                total_bytes: 1,
+                chunks: 1,
+                relative_path: Some(bad.into()),
+                is_directory: false,
+            })
+            .is_err(), "path {bad:?} must be rejected");
+        }
+        assert!(validate_message(&WireMessage::ClipboardFileStart {
+            revision: 1,
+            name: "dir".into(),
+            total_bytes: 1,
+            chunks: 1,
+            relative_path: Some("dir".into()),
+            is_directory: true,
+        })
+        .is_err());
+        assert!(validate_message(&WireMessage::ClipboardFilesStart {
+            revision: 1,
+            total_bytes: 1,
+            files: (MAX_CLIPBOARD_FILES + 1) as u32,
+        })
+        .is_err());
     }
 
     #[test]
@@ -1545,6 +1736,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fine_speed_wire_fields_validate_and_default_for_legacy_peers() {
+        // Old frames without fine fields still decode; fine is None.
+        let hello: WireMessage = serde_json::from_str(
+            r#"{"Hello":{"node_name":"legacy","mode":"Bidirectional","lock_screen_requested":false,"clipboard_enabled":false,"pointer_speed":5,"scroll_speed":5}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            WireMessage::Hello(Hello {
+                pointer_speed_fine: None,
+                scroll_speed_fine: None,
+                sender_scales_speeds: false,
+                ..
+            })
+        ));
+        let accepted: WireMessage = serde_json::from_str(
+            r#"{"Accepted":{"lock_screen_enabled":false,"pointer_speed":5,"scroll_speed":5}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            accepted,
+            WireMessage::Accepted {
+                pointer_speed_fine: None,
+                scroll_speed_fine: None,
+                receiver_skips_speed_scale: false,
+                ..
+            }
+        ));
+        // Fine bounds: 0.20x..=4.00x accepted, outside rejected.
+        let settings = WireMessage::PointerSettings {
+            pointer: 5,
+            scroll: 5,
+            revision: 7,
+            pointer_fine: Some(20),
+            scroll_fine: Some(400),
+        };
+        assert!(validate_message(&settings).is_ok());
+        let too_slow = WireMessage::PointerSettings {
+            pointer: 5,
+            scroll: 5,
+            revision: 7,
+            pointer_fine: Some(19),
+            scroll_fine: None,
+        };
+        assert!(validate_message(&too_slow).is_err());
+        let too_fast = WireMessage::PointerSettings {
+            pointer: 5,
+            scroll: 5,
+            revision: 7,
+            pointer_fine: None,
+            scroll_fine: Some(401),
+        };
+        assert!(validate_message(&too_fast).is_err());
     }
 
     #[test]
@@ -1638,6 +1885,7 @@ mod tests {
             client_kind: ClientKind::Desktop,
             lock_screen_requested: false,
             clipboard_enabled: false,
+            clipboard_tree: false,
             screen_geometry: Some(ScreenGeometry {
                 screen_id: 1,
                 width: 0,
@@ -1653,6 +1901,9 @@ mod tests {
             pointer_speed: None,
             scroll_speed: None,
             speeds_revision: 0,
+            pointer_speed_fine: None,
+            scroll_speed_fine: None,
+            sender_scales_speeds: false,
         }))
         .is_err());
     }
@@ -1665,6 +1916,7 @@ mod tests {
             client_kind: ClientKind::Desktop,
             lock_screen_requested: false,
             clipboard_enabled: false,
+            clipboard_tree: false,
             screen_geometry: None,
             smooth_scroll: false,
             pinch_zoom: false,
@@ -1676,6 +1928,9 @@ mod tests {
             pointer_speed: None,
             scroll_speed: None,
             speeds_revision: 0,
+            pointer_speed_fine: None,
+            scroll_speed_fine: None,
+            sender_scales_speeds: false,
         }))
         .is_err());
         assert!(validate_message(&WireMessage::PairRequest {

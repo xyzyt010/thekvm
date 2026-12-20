@@ -24,6 +24,7 @@ pub mod ole_drop;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))]
 pub mod prefs;
 pub mod process;
+pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod wayland_capture;
 #[cfg(target_os = "linux")]

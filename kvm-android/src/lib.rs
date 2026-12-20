@@ -893,6 +893,7 @@ impl Controller {
                     client_kind: ClientKind::Android,
                     lock_screen_requested: false,
                     clipboard_enabled: false,
+                    clipboard_tree: false,
                     screen_geometry: None,
                     smooth_scroll: true,
                     pinch_zoom: false,
@@ -903,7 +904,10 @@ impl Controller {
                     drag_bridge: false,
                     pointer_speed: None,
                     scroll_speed: None,
+                    pointer_speed_fine: None,
+                    scroll_speed_fine: None,
                     speeds_revision: 0,
+                    sender_scales_speeds: false,
                 }),
             )
             .await?;

@@ -38,12 +38,29 @@
         <item name="cardElevation">0dp</item>
     </style>
 
-    <!-- One button anatomy everywhere: 48dp touch height, 15sp bold,
-         14dp corners. Filled = the primary action; Outlined = its
-         neighbours, so a row reads as one family at any screen size. -->
+    <!-- One button anatomy everywhere: 48dp touch height, 15sp bold (auto-sized
+         down only when a label needs it), 14dp corners, zero shape insets so
+         the visible button fills the full 48dp target. Filled = the primary
+         action; Outlined = its neighbours, so a row reads as one family at any
+         screen size or font scale. -->
     <style name="Widget.TheKVM.Button" parent="Widget.Material3.Button">
         <item name="android:minHeight">48dp</item>
         <item name="android:minWidth">64dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:insetLeft">0dp</item>
+        <item name="android:insetRight">0dp</item>
+        <item name="android:paddingLeft">12dp</item>
+        <item name="android:paddingRight">12dp</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:gravity">center</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">10sp</item>
+        <item name="android:autoSizeMaxTextSize">15sp</item>
+        <item name="android:autoSizeStepGranularity">1sp</item>
         <item name="cornerRadius">14dp</item>
         <item name="android:textSize">15sp</item>
         <item name="android:textStyle">bold</item>
@@ -52,6 +69,21 @@
     <style name="Widget.TheKVM.ButtonOutlined" parent="Widget.Material3.Button.OutlinedButton">
         <item name="android:minHeight">48dp</item>
         <item name="android:minWidth">64dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:insetLeft">0dp</item>
+        <item name="android:insetRight">0dp</item>
+        <item name="android:paddingLeft">12dp</item>
+        <item name="android:paddingRight">12dp</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:gravity">center</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">10sp</item>
+        <item name="android:autoSizeMaxTextSize">15sp</item>
+        <item name="android:autoSizeStepGranularity">1sp</item>
         <item name="cornerRadius">14dp</item>
         <item name="android:textSize">15sp</item>
         <item name="android:textStyle">bold</item>

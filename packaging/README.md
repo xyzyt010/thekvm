@@ -23,10 +23,13 @@ restarts only when the GitHub HEAD moved. Mint sudo still asks for the
 user password once unless scoped `NOPASSWD` is configured; see the
 script help for the exact sudoers line.
 
-The files in this directory include a small Linux installer and platform
-service templates for the first privileged receiver deployment. They are not
-distribution packages: review the service account, device policy, firewall,
-and display-seat assumptions for the target machine before broad deployment.
+The files in this directory include the distro packaging sources and
+platform service templates: `linux/build-deb.sh` (Debian/Ubuntu/Mint),
+`../PKGBUILD` (Arch), `../thekvm.spec` (Fedora/RHEL/openSUSE), and
+`gentoo/` (Gentoo ebuild). Review the service account, device policy,
+firewall, and display-seat assumptions for the target machine before broad
+deployment. X11 and Wayland are both supported (Wayland uses the
+input-capture portal with evdev fallback; X11 uses XInput2 raw capture).
 
 ## Linux
 
@@ -39,13 +42,13 @@ system user and group with access to the `input` group, enrolls the selected
 desktop user in the daemon group, installs `linux/99-thekvm-uinput.rules`, and
 loads/persists the `uinput` kernel module, verifies `/dev/uinput` exists, and
 installs `linux/thekvmd.service` as `/etc/systemd/system/thekvmd.service`.
-The receiver service is enabled automatically; set
-`allow_lock_screen_control` through the UI or CLI. A fresh installation initializes
-the daemon in strict `receiver-only` mode; select another role explicitly when
-the host should also control peers:
+The receiver service is enabled automatically. A fresh installation seeds
+bidirectional mode with lock-screen and pre-login opt-ins enabled, so it can
+both drive and be driven after pairing; change the role explicitly through
+the UI or CLI when needed:
 
 ```sh
-kvm-daemon configure --mode bidirectional --allow-lock-screen-control
+kvm-daemon configure --mode receiver-only --disable-lock-screen-control
 ```
 
 For automatic physical-input capture on a Linux controller, also install
@@ -81,14 +84,14 @@ directory. Set `THEKVM_CONTROL_DATA_DIR` only when the daemon uses a custom
 control-data location; set `THEKVM_DATA_DIR` for a single-user development
 setup where UI and daemon intentionally share all state.
 
-Text clipboard synchronization is a separate normal-user-session capability.
-Enable it from the UI or with `kvm-daemon configure --enable-clipboard` on both
-peers, then run the controller from the logged-in desktop user. The boot-time
-`thekvmd.service` and optional `thekvm-agent.service` deliberately do not read
-or modify a user's clipboard. Updates are text-only and capped at 48 KiB.
-Rich clipboard data and file transfer are not implemented. The installer does
-not enable the optional physical-input controller; enable it only after
-pairing and importing a trusted topology.
+Clipboard synchronization is a separate normal-user-session capability (on by
+default, configurable to 1..=128 MiB with 16 MiB default). Text, images and
+file/folder lists are supported (copy in Explorer/Files, paste on the peer;
+over-limit copies are refused); the boot-time `thekvmd.service` and optional
+`thekvm-agent.service` deliberately do not read or modify a user's clipboard,
+while the logged-in UI/clipboard relay owns that session capability. The
+installer does not enable the optional physical-input controller; enable it
+only after pairing and importing a trusted topology.
 
 For topology mode on a logged-in Linux desktop, pair/configure a desktop-user
 data directory, then install `linux/thekvm-agent-user.service` as a user unit:
@@ -101,9 +104,24 @@ then uses XInput2 raw capture on X11, and falls back to evdev if neither
 user-session backend is available. Logged-in X11 fixed-peer mode also uses
 XInput2, while headless/pre-login fixed-peer capture uses privileged evdev.
 Wayland fixed-peer capture remains portal/topology-only because the portal is
-edge-based rather than a global desktop hook. The system
-`thekvm-agent.service` remains the optional pre-login evdev controller; the
-system and user controller units are alternatives.
+edge-based rather than a global desktop hook. The packaged system and user controller units are alternatives.
+
+## Gentoo
+
+The ebuild and overlay instructions are in
+[`packaging/gentoo/`](gentoo/README.md):
+`thekvm-0.9.99.ebuild` (with `metadata.xml`) pins all crates from
+`Cargo.lock` for offline builds, installs the binaries, units, udev rule,
+modules-load entry, desktop/autostart entries, icon and LICENSE, and creates
+the `thekvm` service group/user in `pkg_postinst`. It targets systemd-based
+Gentoo (`sys-apps/systemd`, `virtual/udev`) on `~amd64` / `~arm64`.
+OpenRC-only systems need manual service management.
+
+## Packaging support status
+
+Per-distro and per-architecture build/CI/hardware-validation status, glibc
+baseline details, X11 vs Wayland caveats, and Windows ARM64 runner notes are
+tracked in [`docs/PLATFORM-SUPPORT.md`](../docs/PLATFORM-SUPPORT.md).
 
 ## Windows
 
@@ -133,11 +151,12 @@ controller-only role unless `-Mode bidirectional` is supplied:
 The service then creates authenticated capture helpers on the Default and
 Winlogon desktops, connects to that peer with retry, and suppresses local
 input only after the remote session is established. Without `-PeerAddress`,
-the installer selects the strict `receiver-only` role and clears any
-previously saved auto-peer. To install a bidirectional service without a
-boot-time controller, pass `-Mode bidirectional`. A configured auto-connect
-peer is explicit privileged state and requires a service restart after
-changes.
+the installer defaults to **bidirectional** mode and clears any previously
+saved auto-peer. `-PeerAddress` implies the controller-only
+(`server-client`) role unless `-Mode bidirectional` is supplied; use
+`-Mode receiver-only` without `-PeerAddress` for a receive-only service. A
+configured auto-connect peer is explicit privileged state and requires a
+service restart after changes.
 
 The service applies an explicit local-only SDDL ACL to the control named pipe.
 The first slice grants LocalSystem, local administrators, and interactive users

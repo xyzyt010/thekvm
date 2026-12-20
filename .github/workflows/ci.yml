@@ -101,6 +101,9 @@ jobs:
 
   windows-arm64:
     name: Windows ARM64 platform check
+    # GitHub-hosted Windows 11 ARM64 runner (public preview; availability
+    # depends on repository/plan access). If it is unavailable, point this
+    # job at a self-hosted Windows ARM64 runner with the ARM64 MSVC/SDK.
     runs-on: windows-11-arm
     steps:
       - name: Check out source
@@ -121,3 +124,7 @@ jobs:
           toolchain: stable
       - name: Check platform backend on ARM64
         run: cargo check -p kvm-platform --tests
+      - name: Check workspace on ARM64
+        # Compile-check the daemon service/helper and UI too: the platform
+        # crate alone does not exercise windows_helper.rs or the Win32 tray.
+        run: cargo check --workspace --all-targets

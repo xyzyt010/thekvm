@@ -74,32 +74,37 @@ fi
 if [ -z "${SKIP_DEPENDENCIES:-}" ] && [ -x "$RELEASE_DIR/kvm-ui" ]; then
     if [ -e /etc/debian_version ] && command -v apt-get >/dev/null 2>&1; then
         echo "installing UI dependencies with apt-get..."
-        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y libfontconfig1 libayatana-appindicator3-1
+        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            libfontconfig1 libayatana-appindicator3-1 libxcb1 \
+            libwayland-client0 libxkbcommon0 libcap2-bin
     elif command -v dnf >/dev/null 2>&1; then
         echo "installing UI dependencies with dnf..."
-        dnf install -y fontconfig libappindicator-gtk3
+        dnf install -y fontconfig gtk3 libappindicator-gtk3 \
+            libxcb libwayland-client libxkbcommon libcap
     elif command -v yum >/dev/null 2>&1; then
         echo "installing UI dependencies with yum..."
-        yum install -y fontconfig libappindicator-gtk3
+        yum install -y fontconfig gtk3 libappindicator-gtk3 \
+            libxcb libwayland-client libxkbcommon libcap
     elif command -v pacman >/dev/null 2>&1; then
         echo "installing UI dependencies with pacman..."
-        pacman -Sy --noconfirm fontconfig libappindicator-gtk3
+        pacman -Sy --noconfirm --needed fontconfig gtk3 \
+            libayatana-appindicator libxcb libxkbcommon libcap wayland
     elif command -v zypper >/dev/null 2>&1; then
         echo "installing UI dependencies with zypper..."
-        zypper install -y fontconfig libappindicator-gtk3
+        zypper install -y fontconfig libayatana-appindicator3-1
     elif command -v apk >/dev/null 2>&1; then
         echo "installing UI dependencies with apk..."
-        apk add fontconfig libappindicator
+        apk add fontconfig libayatana-appindicator
     elif command -v emerge >/dev/null 2>&1; then
         echo "installing UI dependencies with emerge (Gentoo)..."
-        emerge --noreplace fontconfig libappindicator \
-            || echo "warning: emerge could not install every UI dependency; install fontconfig and the tray-indicator library manually" >&2
+        emerge --noreplace media-libs/fontconfig x11-libs/gtk+:3 dev-libs/libayatana-appindicator \
+            || echo "warning: emerge could not install every UI dependency; install media-libs/fontconfig, x11-libs/gtk+:3 and dev-libs/libayatana-appindicator manually" >&2
     elif command -v xbps-install >/dev/null 2>&1; then
         echo "installing UI dependencies with xbps (Void)..."
-        xbps-install -y fontconfig libappindicator \
-            || echo "warning: xbps could not install every UI dependency; install fontconfig and the tray-indicator library manually" >&2
+        xbps-install -y fontconfig gtk+3 libayatana-appindicator \
+            || echo "warning: xbps could not install every UI dependency; install fontconfig, gtk+3 and libayatana-appindicator manually" >&2
     else
-        echo "warning: no supported package manager found; install the 'fontconfig' and tray-indicator system packages manually or the UI cannot start" >&2
+        echo "warning: no supported package manager found; install the 'fontconfig', GTK3 and tray-indicator system packages manually or the UI cannot start" >&2
     fi
 fi
 
@@ -139,7 +144,25 @@ Categories=Network;Utility;
 Keywords=kvm;keyboard;mouse;synergy;deskflow;
 DESKTOP_EOF
     fi
-    cp /usr/share/applications/thekvm-ui.desktop /etc/xdg/autostart/thekvm-ui.desktop
+    # Seat-guarded login autostart (physical :0 or real Wayland only).
+    if [ -f "$SCRIPT_DIR/thekvm-ui-autostart.desktop" ]; then
+        install -D -m 0644 "$SCRIPT_DIR/thekvm-ui-autostart.desktop" \
+            /etc/xdg/autostart/thekvm-ui.desktop
+    else
+        cat > /etc/xdg/autostart/thekvm-ui.desktop <<'DESKTOP_EOF'
+[Desktop Entry]
+Type=Application
+Name=TheKVM
+GenericName=Cross-OS keyboard/mouse sharing
+Comment=Pair and control nearby machines with one keyboard and mouse
+Exec=sh -c 'case "$DISPLAY" in :0|:0.0) exec /usr/bin/kvm-ui ;; *) [ -n "$WAYLAND_DISPLAY" ] && exec /usr/bin/kvm-ui ;; esac'
+Icon=thekvm
+Terminal=false
+Categories=Network;Utility;
+Keywords=kvm;keyboard;mouse;synergy;deskflow;
+X-GNOME-Autostart-enabled=true
+DESKTOP_EOF
+    fi
     # Product icon (hicolor 256). Optional: tarballs that omit the icon
     # keep the old stock-icon fallback behaviour.
     if [ -f "$SCRIPT_DIR/thekvm.png" ]; then

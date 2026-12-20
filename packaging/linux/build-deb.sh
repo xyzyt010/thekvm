@@ -13,6 +13,9 @@ cd "$BUILD_DIR"
 # defaults keep the documented Mint x86_64 build unchanged.
 VER="${THEKVM_VERSION:-0.9.99}"
 ARCH="${THEKVM_ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+# glibc baseline of the release binaries built on Ubuntu 24.04. Override
+# when building a .deb against an older target toolchain (e.g. Debian 12).
+GLIBC_MIN="${THEKVM_GLIBC_MIN:-2.39}"
 PKG=thekvm
 ROOT=debroot
 sudo rm -rf "$ROOT" "${PKG}_${VER}_${ARCH}.deb"
@@ -154,9 +157,28 @@ EOF
 fi
 
 # Start the UI at graphical login so approvals can never be missed because
-# the app was never opened. The UI single-instance lock makes a manual
+# the app was never opened. Use the seat-guarded autostart entry (physical
+# :0 or a real Wayland session only) so virtual/remote displays do not spawn
+# a competing UI/clipboard relay. The UI single-instance lock makes a manual
 # launch alongside this harmless.
-cp "$ROOT/usr/share/applications/thekvm-ui.desktop" "$ROOT/etc/xdg/autostart/thekvm-ui.desktop"
+if [ -f "$SCRIPT_DIR/thekvm-ui-autostart.desktop" ]; then
+    install -m 0644 "$SCRIPT_DIR/thekvm-ui-autostart.desktop" \
+        "$ROOT/etc/xdg/autostart/thekvm-ui.desktop"
+else
+    cat > "$ROOT/etc/xdg/autostart/thekvm-ui.desktop" <<'DESKTOP_EOF'
+[Desktop Entry]
+Type=Application
+Name=TheKVM
+GenericName=Cross-OS keyboard/mouse sharing
+Comment=Pair and control nearby machines with one keyboard and mouse
+Exec=sh -c 'case "$DISPLAY" in :0|:0.0) exec /usr/bin/kvm-ui ;; *) [ -n "$WAYLAND_DISPLAY" ] && exec /usr/bin/kvm-ui ;; esac'
+Icon=thekvm
+Terminal=false
+Categories=Network;Utility;
+Keywords=kvm;keyboard;mouse;synergy;deskflow;
+X-GNOME-Autostart-enabled=true
+DESKTOP_EOF
+fi
 
 # Product icon (hicolor 256), shipped beside this script.
 if [ -f "$SCRIPT_DIR/thekvm.png" ]; then
@@ -174,7 +196,8 @@ Version: $VER
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: libc6 (>= 2.34), libfontconfig1 (>= 2.13), libayatana-appindicator3-1 | libappindicator3-1, libcap2-bin
+Depends: libc6 (>= ${GLIBC_MIN}), libfontconfig1 (>= 2.13), libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libxcb1, libwayland-client0, libxkbcommon0, libcap2-bin
+Recommends: xdg-desktop-portal
 Maintainer: TheKVM project
 Homepage: https://github.com/xyzyt010/thekvm
 Description: Cross-OS software KVM over QUIC

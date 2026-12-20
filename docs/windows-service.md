@@ -43,13 +43,13 @@ netsh advfirewall firewall add rule name="TheKVM" dir=in action=allow program="C
 `start= auto` is what gives you "connects on startup, before anyone logs in" —
 the service runs the moment Windows boots, before Winlogon shows a prompt.
 The service-side receiver is therefore available at boot. In the ordinary
-receiver-only installation, physical capture still belongs to an interactive
-user-session process; launch `kvm-daemon connect <peer-ip:42110>` from that
-user's startup task if the controller should reconnect automatically after a
-target reboot or LAN loss. The repository includes
-`packaging/windows/install-agent.ps1` to register that interactive,
-non-elevated logon task. The optional service-controller mode below is the
-separate, explicitly privileged path for capture before login.
+service installation (bidirectional receiver, no boot-time controller peer),
+physical capture still belongs to an interactive user-session process; launch
+`kvm-daemon connect <peer-ip:42110>` from that user's startup task if the
+controller should reconnect automatically after a target reboot or LAN loss.
+The repository includes `packaging/windows/install-agent.ps1` to register that
+interactive, non-elevated logon task. The optional service-controller mode
+below is the separate, explicitly privileged path for capture before login.
 
 For MWB-style boot-time controller capture, configure a fixed paired peer when
 installing the service:
@@ -61,13 +61,14 @@ installing the service:
 This starts the same LocalSystem service as a receiver and also launches
 authenticated SYSTEM capture helpers on `winsta0\\default` and
 `winsta0\\winlogon`. The service reconnects to the configured peer while the
-network or the interactive session is unavailable. Leave `-PeerAddress` off
-for strict receiver-only operation; the installer selects that mode and clears
-any previously saved auto-peer in that case. A supplied peer selects
-controller-only mode by default; pass `-Mode bidirectional` when both
-directions are intended. Changing this setting through the UI or CLI requires
-restarting the Windows service, and both paired machines must explicitly allow
-lock-screen control.
+network or the interactive session is unavailable. Without `-PeerAddress`,
+`install-service.ps1` defaults to bidirectional mode and clears any previously
+saved auto-peer; a supplied peer selects controller-only (`server-client`) mode
+by default, so pass `-Mode bidirectional` when both directions are intended.
+Pass `-Mode receiver-only` (without `-PeerAddress`) for a receive-only
+service. Changing this setting through the UI or CLI requires restarting the
+Windows service, and both paired machines must explicitly allow lock-screen
+control.
 
 ## Desktop/helper lifecycle (required)
 
@@ -109,11 +110,12 @@ Then call `SendSAS(FALSE)` from `sas.dll`.
 
 ## User-scoped work (clipboard, drag-drop staging)
 
-The current text clipboard feature belongs to the logged-in user-session
-controller, not the LocalSystem service. It is negotiated only when both peers
-opt in and a user-session clipboard exists. Keep richer clipboard and drag/drop
-work out of the service until it has an explicit impersonation and consent
-design.
+Clipboard (text, images and files/folders) and drag-drop staging belong to the
+logged-in user-session UI/relay, not the LocalSystem service. They are
+negotiated only when both peers enable clipboard and a user-session clipboard
+exists; the service controller link advertises clipboard off. Keep clipboard
+and OLE/XDND drag work out of the SYSTEM service unless it has an explicit
+impersonation and consent design.
 
 Never do this as SYSTEM directly. Impersonate the logged-on user:
 

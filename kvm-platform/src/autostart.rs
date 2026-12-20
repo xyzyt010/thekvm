@@ -65,14 +65,18 @@ fn system_autostart_entry() -> PathBuf {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn desktop_entry_text(executable: &std::path::Path) -> String {
+    // Guard against virtual/remote desktop sessions (KasmVNC/Xvnc :1)
+    // autostarting a competing UI and clipboard relay: only the physical
+    // seat (:0) or a real Wayland session may launch the UI at login.
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=TheKVM\n\
          Comment=Share one mouse and keyboard between computers\n\
-         Exec={}\n\
+         Exec=sh -c 'case \"$DISPLAY\" in :0|:0.0) exec {} ;; *) [ -n \"$WAYLAND_DISPLAY\" ] && exec {} ;; esac'\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
+        executable.display(),
         executable.display()
     )
 }
@@ -282,7 +286,9 @@ mod tests {
         let entry = super::desktop_entry_text(&PathBuf::from("/usr/bin/kvm-ui"));
         assert!(entry.starts_with("[Desktop Entry]"));
         assert!(entry.contains("Type=Application"));
-        assert!(entry.contains("Exec=/usr/bin/kvm-ui"));
+        assert!(entry.contains("/usr/bin/kvm-ui"));
+        assert!(entry.contains("sh -c"));
+        assert!(entry.contains(":0|:0.0"));
         // Terminal=false is what keeps a launcher from flashing a shell.
         assert!(entry.contains("Terminal=false"));
         // A freshly written entry must read back as ON.

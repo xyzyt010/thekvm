@@ -30,7 +30,15 @@ use x11rb::protocol::xinput::{self, ConnectionExt as XInputConnectionExt};
 use x11rb::protocol::xproto::{self, ConnectionExt as XprotoConnectionExt};
 use x11rb::rust_connection::RustConnection;
 
-const ALL_MASTER_DEVICES: u16 = 1;
+// XIAllDevices (0), NOT XIAllMasterDevices (1): raw button releases and
+// libinput tap-to-click releases are only delivered to an all-devices raw
+// selection on Xorg. Subscribing to masters alone observed presses but lost
+// releases, stranding Left in CapturedState and breaking tap/double-tap and
+// leaving a held button in every handoff StateSync. Selecting all devices
+// emits both a slave copy (deviceid == sourceid) and a master copy
+// (deviceid != sourceid); keep only the slave copy so each physical event is
+// processed exactly once.
+const ALL_RAW_DEVICES: u16 = 0;
 const FIXED_POINT_SCALE: f64 = 4_294_967_296.0;
 
 /// Own-device (injector echo) set refresh cadence (see
@@ -449,6 +457,31 @@ fn absolute_delta(last: Option<(f64, f64)>, x: f64, y: f64) -> (Option<(f64, f64
     (Some((dx, dy)), anchor)
 }
 
+/// Whether one XInput2 raw event copy belongs to the physical slave device.
+/// With an all-devices raw selection Xorg delivers a slave copy
+/// (`deviceid == sourceid`) and, for presses/motions, a master copy
+/// (`deviceid != sourceid`). Releases are only guaranteed on the slave copy,
+/// so accepting both would double events and accepting only the master copy
+/// loses releases and strands button state. Pure for tests.
+fn accept_raw_slave_copy(deviceid: xinput::DeviceId, sourceid: xinput::DeviceId) -> bool {
+    deviceid == sourceid
+}
+
+/// Query the X server for the primary (Left) pointer button state on the
+/// local display. Used at handoff to guard StateSync against a stale held
+/// button if a release was ever missed by the capture backend. Returns None
+/// when no X display/XQueryPointer is available (Wayland, headless service),
+/// in which case the caller keeps its captured state unchanged.
+#[cfg(target_os = "linux")]
+pub fn primary_button_down() -> Option<bool> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(screen)?.root;
+    let reply = connection.query_pointer(root).ok()?.reply().ok()?;
+    Some(reply.mask.contains(KeyButMask::BUTTON1))
+}
+
 /// Derive SmoothWheel 120ths from one raw motion's scroll valuators.
 /// Pure apart from the bank/lock maps: fractional deltas accumulate across
 /// events (slow scrolls survive), whole 120ths emit. Sign convention
@@ -617,7 +650,7 @@ impl X11Capture {
             .map_err(|error| PlatformError::Capture(format!("read XInput2 version: {error}")))?;
 
         let masks = [xinput::EventMask {
-            deviceid: ALL_MASTER_DEVICES,
+            deviceid: ALL_RAW_DEVICES,
             mask: vec![xinput::XIEventMask::from(raw_mask())],
         }];
         connection
@@ -1113,10 +1146,35 @@ impl X11Capture {
             }
             return None;
         }
+        if crate::trace::input_trace_enabled() {
+            tracing::info!(source = event.sourceid, absolute, mask = ?event.valuator_mask, raw_dx, raw_dy, dx, dy, grab = ?self.grab_kind, "input trace: x11 raw motion");
+        }
         Some(InputEvent::MouseMove { dx, dy })
     }
 
     fn translate(&mut self, event: x11rb::protocol::Event) -> Option<InputEvent> {
+        // Raw events from an XIAllDevices selection arrive twice for
+        // presses/motion: the slave copy (deviceid == sourceid) and a master
+        // copy (deviceid != sourceid). Releases/tap-to-click releases are
+        // only delivered on the slave copy on Xorg, so dropping the master
+        // duplicate both prevents double delivery and guarantees every
+        // press has its release. See accept_raw_slave_copy.
+        let raw_ids = match &event {
+            x11rb::protocol::Event::XinputRawKeyPress(e) => Some((e.deviceid, e.sourceid)),
+            x11rb::protocol::Event::XinputRawKeyRelease(e) => Some((e.deviceid, e.sourceid)),
+            x11rb::protocol::Event::XinputRawButtonPress(e) => Some((e.deviceid, e.sourceid)),
+            x11rb::protocol::Event::XinputRawButtonRelease(e) => Some((e.deviceid, e.sourceid)),
+            x11rb::protocol::Event::XinputRawMotion(e) => Some((e.deviceid, e.sourceid)),
+            _ => None,
+        };
+        if let Some((deviceid, sourceid)) = raw_ids {
+            if !accept_raw_slave_copy(deviceid, sourceid) {
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(deviceid, sourceid, "input trace: x11 raw master duplicate dropped");
+                }
+                return None;
+            }
+        }
         // Periodic own-device re-resolve (see OWN_SOURCE_REFRESH): the
         // injector's uinput slaves are born after this backend, so the name
         // set must be refreshed while driving or our own injected scroll
@@ -1173,6 +1231,9 @@ impl X11Capture {
                 }
                 XI_KEY.fetch_add(1, Ordering::Relaxed);
                 let decoded = key_event(event.detail, true);
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(source = event.sourceid, detail = event.detail, pressed = true, grab = ?self.grab_kind, mapped = ?decoded, "input trace: x11 raw key press");
+                }
                 self.track_key_event(decoded)
             }
             x11rb::protocol::Event::XinputRawKeyRelease(event) => {
@@ -1184,25 +1245,48 @@ impl X11Capture {
                 }
                 XI_KEY.fetch_add(1, Ordering::Relaxed);
                 let decoded = key_event(event.detail, false);
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(source = event.sourceid, detail = event.detail, pressed = false, grab = ?self.grab_kind, mapped = ?decoded, "input trace: x11 raw key release");
+                }
                 self.track_key_event(decoded)
             }
             x11rb::protocol::Event::XinputRawButtonPress(event) => {
                 if self.grab_kind == GrabKind::Core {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(source = event.sourceid, detail = event.detail, pressed = true, grab = ?self.grab_kind, "input trace: x11 raw button dropped (core grab owns stream)");
+                    }
                     return None;
                 }
                 if self.is_own_source(event.sourceid) {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(source = event.sourceid, detail = event.detail, pressed = true, grab = ?self.grab_kind, "input trace: x11 raw button dropped (own source)");
+                    }
                     return None;
                 }
-                count_button_event(button_event(event.detail, true))
+                let out = count_button_event(button_event(event.detail, true));
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(source = event.sourceid, detail = event.detail, pressed = true, grab = ?self.grab_kind, mapped = ?out, "input trace: x11 raw button press");
+                }
+                out
             }
             x11rb::protocol::Event::XinputRawButtonRelease(event) => {
                 if self.grab_kind == GrabKind::Core {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(source = event.sourceid, detail = event.detail, pressed = false, grab = ?self.grab_kind, "input trace: x11 raw button dropped (core grab owns stream)");
+                    }
                     return None;
                 }
                 if self.is_own_source(event.sourceid) {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(source = event.sourceid, detail = event.detail, pressed = false, grab = ?self.grab_kind, "input trace: x11 raw button dropped (own source)");
+                    }
                     return None;
                 }
-                count_button_event(button_event(event.detail, false))
+                let out = count_button_event(button_event(event.detail, false));
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(source = event.sourceid, detail = event.detail, pressed = false, grab = ?self.grab_kind, mapped = ?out, "input trace: x11 raw button release");
+                }
+                out
             }
             x11rb::protocol::Event::XinputRawMotion(event) => {
                 if self.is_own_source(event.sourceid) {
@@ -1234,6 +1318,9 @@ impl X11Capture {
                     None => None,
                 };
                 if wheel.is_some() {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(source = event.sourceid, wheel = ?wheel, "input trace: x11 smooth-scroll derived");
+                    }
                     static FIRST_SMOOTH: std::sync::Once = std::sync::Once::new();
                     FIRST_SMOOTH.call_once(|| {
                         tracing::info!(
@@ -1297,15 +1384,29 @@ impl X11Capture {
             }
             x11rb::protocol::Event::ButtonPress(event) => {
                 if self.grab_kind != GrabKind::Core {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(detail = event.detail, pressed = true, grab = ?self.grab_kind, "input trace: x11 core button ignored (not core-grabbed)");
+                    }
                     return None;
                 }
-                count_button_event(button_event(u32::from(event.detail), true))
+                let out = count_button_event(button_event(u32::from(event.detail), true));
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(detail = event.detail, pressed = true, grab = ?self.grab_kind, mapped = ?out, "input trace: x11 core button press");
+                }
+                out
             }
             x11rb::protocol::Event::ButtonRelease(event) => {
                 if self.grab_kind != GrabKind::Core {
+                    if crate::trace::input_trace_enabled() {
+                        tracing::info!(detail = event.detail, pressed = false, grab = ?self.grab_kind, "input trace: x11 core button ignored (not core-grabbed)");
+                    }
                     return None;
                 }
-                count_button_event(button_event(u32::from(event.detail), false))
+                let out = count_button_event(button_event(u32::from(event.detail), false));
+                if crate::trace::input_trace_enabled() {
+                    tracing::info!(detail = event.detail, pressed = false, grab = ?self.grab_kind, mapped = ?out, "input trace: x11 core button release");
+                }
+                out
             }
             x11rb::protocol::Event::KeyPress(event) => {
                 if self.grab_kind != GrabKind::Core {
@@ -2106,6 +2207,27 @@ mod tests {
         let (delta, anchor) = absolute_delta(Some((50.0, 50.0)), f64::NAN, 50.0);
         assert_eq!(delta, None);
         assert_eq!(anchor, (50.0, 50.0));
+    }
+
+    #[test]
+    fn raw_all_devices_accepts_only_slave_copy() {
+        // XIAllDevices (0), never XIAllMasterDevices (1): masters drop the
+        // releases and strand Left across handoffs.
+        assert_eq!(super::ALL_RAW_DEVICES, 0);
+        // Xorg emits a slave copy (deviceid == sourceid) plus a master copy
+        // (deviceid != sourceid); releases only reliably arrive on the slave.
+        assert!(super::accept_raw_slave_copy(28, 28));
+        assert!(!super::accept_raw_slave_copy(2, 28));
+        assert!(super::accept_raw_slave_copy(4, 4));
+        assert!(!super::accept_raw_slave_copy(2, 4));
+        // A full press/release pair from the physical slave survives the
+        // filter exactly once per edge; master duplicates are discarded.
+        let events = [(28, 28), (2, 28), (28, 28), (2, 28)];
+        let kept: Vec<_> = events
+            .into_iter()
+            .filter(|&(deviceid, sourceid)| super::accept_raw_slave_copy(deviceid, sourceid))
+            .collect();
+        assert_eq!(kept, vec![(28, 28), (28, 28)]);
     }
 
     #[test]

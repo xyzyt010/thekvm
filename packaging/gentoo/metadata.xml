@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>xyzyt010@users.noreply.github.com</email>
+		<name>TheKVM project</name>
+	</maintainer>
+	<longdescription lang="en">
+		TheKVM shares one keyboard and mouse across Windows and Linux machines
+		over an authenticated QUIC transport, with text, image and file
+		clipboard synchronization, 2-D edge sharing and optional lock-screen
+		control through a privileged receiver service and /dev/uinput virtual
+		HID devices.
+	</longdescription>
+	<upstream>
+		<bugs-to>https://github.com/xyzyt010/thekvm/issues</bugs-to>
+		<remote-id type="github">xyzyt010/thekvm</remote-id>
+	</upstream>
+</pkgmetadata>

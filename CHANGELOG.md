@@ -4,6 +4,138 @@ All notable changes are recorded here. Versioning follows the workspace
 version in `Cargo.toml`; `0.9.99` is the current release line and its
 assets are refreshed in place under the existing GitHub tag.
 
+## Unreleased — precise speed scaling, Linux↔Linux control continuity + clipboard/autostart fixes
+
+### Pointer & scroll speed sliders
+- **Mid-screen control cut-off on Linux↔Linux fixed.** Per-peer speed scaling
+  ran only on the receiver while the sender's `EdgeRouter` integrated raw
+  (unscaled) deltas into its virtual cursor. At the old configured 0.4× speed
+  the visible remote cursor moved 0.4 px per virtual px, so the sender reached
+  the remote edge and returned home while the pointer was still mid-screen.
+  New links negotiate sender-side scaling: the driver scales `MouseMove` /
+  wheel deltas **before** routing (with the same fixed-point remainder scaler
+  the receiver used), keeps its virtual cursor/edge math and the visible
+  receiver cursor in one coordinate space, and the receiver skips its own
+  scaling (`Hello.sender_scales_speeds` / `Accepted.receiver_skips_speed_scale`).
+  Legacy peers keep the old receiver-only behaviour; handoff remainders are
+  never double-scaled.
+- **Fine, dramatically wider range (0.20×–4.00×).** New additive wire/control
+  fields (`pointer_speed_fine` / `scroll_speed_fine`, hundredths, 100 = 1.00×)
+  replace the coarse 1..=10 steps for new peers while legacy fields stay
+  populated for old peers/books. Old step values migrate 1:1 (step 2 -> 0.40×,
+  5 -> 1.00×, 10 -> 2.00×); the new ceiling is 4.00×.
+- **Sliders rebuilt for precision and live feedback.** Settings uses a custom
+  Slint `SensitivitySlider` (0.20×–4.00×, 0.01× precision, 0.05× magnetic
+  detents with a wider 1.00× neutral catch, immediate raw drag, release-only
+  140 ms settle animation, local drag value immune to model refreshes, and a
+  live two-decimal multiplier label). UI updates are coalesced by one worker
+  through `SetPeerSpeeds` (split pointer/scroll updates cannot overwrite each
+  other), responses update the roster immediately, and the topology child
+  polls stored speeds every 20 ms so the effect is live during a drag.
+- **Service-daemon speed updates now reach the link child.** `load_merged_peer_book`
+  previously ignored the system book's speed fields for already-pinned user
+  book peers, so `SetPeerSpeeds` writes from the UI never reached Hello/
+  PointerSettings; newer speed revisions now merge by revision (last writer
+  wins).
+
+### Linux↔Linux input continuity
+- **False native reclaim after homecoming fixed.** X11 pointer warps now use
+  `XWarpPointer` only; the capture backend no longer pre-warms a process-owned
+  `TheKVM Virtual AbsMouse` on X11 (still pre-warmed on Wayland, where uinput
+  is required). The old duplicated uinput warp emitted own-device raw motion
+  after returning home, which fed `NativeReclaim` and dropped the peer's
+  inbound drive moments later. NativeReclaim also re-baselines after a
+  homecoming warp and discards stale echo growth after two quiescent 500 ms
+  samples.
+- **Autostart seat guard.** The XDG autostart entry only launches on the
+  physical `:0` seat (or a real Wayland session when `WAYLAND_DISPLAY` is
+  present), preventing a competing UI/clipboard relay from starting on
+  KasmVNC/Xvnc `:1` — the root cause of cross-device file paste landing on the
+  wrong display. The session sidecar also publishes the Wayland flag so the
+  headless service daemon keeps correct cursor-warp semantics on Wayland.
+
+### Trackpad double-click, phantom drag/scrollbar clicks & X11 raw capture
+- **X11 raw capture now subscribes to XIAllDevices and keeps only the slave
+  copy.** Subscribing to `XIAllMasterDevices` alone delivered raw button
+  presses but lost releases (and libinput tap-to-click releases) on X11
+  Xorg. `CapturedState` therefore stranded `Left` after every local click/tap;
+  the next handoff's `StateSync` re-pressed it on the peer at the entry pixel
+  (right edge = browser scrollbar), causing phantom drag/selection, scrollbar
+  jumps, and swallowing the first press of a double-click/double-tap.
+  Filtering master duplicates (`deviceid != sourceid`) keeps exactly one
+  press/release/motion per physical event and fixes both issues. Added a
+  defensive X11 `XQueryPointer` check before `StateSync` to clear a stale
+  `Left` if a release is ever lost, without clearing a genuinely held drag.
+  On Windows, capture-backend teardown now emits explicit releases for every
+  held key/button and clears captured state before rebuilding, so a helper or
+  hook failure cannot strand a phantom hold into a later `StateSync`.
+- **Repeated double-clicks no longer collapse on Linux receivers.** Touchpad
+  tap-and-drag emits the release of tap N immediately followed by the press
+  of tap N+1; the receiver's uinput mouse then delivers that release+press
+  pair microseconds apart. libinput 1.25 (Ubuntu 24.04 and older) still
+  applies its 25 ms button-debounce filter to virtual mice, merging the pair
+  into one long press, so the first double-click could land while later ones
+  disappeared. The Linux injector now spaces a same-button release→press
+  pair by at least 50 ms (well under the 400 ms double-click window), so both
+  clicks survive libinput on X11 and Wayland. Verified with a 10-pair
+  zero-gap cross-device run: 10/10 GDK double-click events (0 triple).
+- **Always-on compact input diagnostics + opt-in verbose trace.** Capture
+  button transitions, route local/forward, wire send/recv button/key events
+  and handoff `StateSync` pressed-control sets are logged on both machines.
+  `THEKVM_TRACE_INPUT=1` adds raw X11/daemon per-event tracing;
+  `docs/INPUT-DIAGNOSTICS.md` and `tools/collect-input-diagnostics.sh` bundle
+  logs from both hosts for rapid triage.
+
+### Windows↔Windows hardening (code-verified, hardware test still required)
+- Secure-desktop takeover (lock/UAC) now wakes the hook thread on force-release
+  so `RIDEV_NOLEGACY` and the guard shield are lifted immediately, and the
+  capture helper exits so the controller notices `HelpersClosed`, drops cached
+  exclusivity and re-arms cleanly. Capture-helper command fan-out prunes dead
+  helper streams and bounds writes (1 s), so a dead Winlogon helper cannot
+  block `SetExclusive(false)` to the live Default helper; a stalled helper now
+  closes instead of forwarding with suppression silently off.
+- Windows key mapping fixes: Pause and media VKs are decoded before colliding
+  scan codes, keypad `*` no longer masquerades as PrintScreen, and NumLock is
+  injected with its extended scan flag (`E0 45`).
+- Edge-gated Windows service controller records physical key/button state
+  before routing, keeps still-held controls across return-home, and no longer
+  sends an initial `StateSync` before the first handoff.
+- Fixed two Windows-target compile regressions caught by a cross-target
+  `cargo check` (geometry sidecar's Linux-only Wayland probe and the missing
+  `ConnectPolicy.sender_scales_speeds` initializer). Both `kvm-platform` and
+  `kvm-daemon` now check for `x86_64-pc-windows-gnu`, including `--tests`.
+
+### Packaging & Android UI
+- Added Gentoo source ebuild (`packaging/gentoo/thekvm-0.9.99.ebuild`),
+  wired the seat-guarded login autostart entry into Debian/Arch/RPM/Gentoo
+  packaging and release tarballs, and documented X11/Wayland + x86_64/ARM64
+  packaging coverage across Debian, Fedora/openSUSE, Arch and Gentoo.
+- Android trackpad: larger pad area with compact header/hint, symmetrical
+  equal-width 48dp controls, and a compact squircle-phone + rotation-arrow
+  orientation illustration overlaid on the pad (non-interactive so touches
+  fall through) that animates each Rotate press.
+
+### Clipboard — recursive folder transfer (Linux↔Linux, text/file/folder)
+- **Folders now copy across devices with their whole tree.** New links
+  negotiate an additive `clipboard_tree` capability (`Hello`/`Accepted`) and
+  carry safe relative paths + explicit directory markers in
+  `ClipboardFileStart` (`relative_path`, `is_directory`); old peers ignore the
+  extra fields and receive the legacy flat-basename transfer capped at 64
+  entries. Empty folders, nested folders and nested files are preserved up to
+  2048 entries under the configured byte limit (16 MiB default, 128 MiB wire
+  ceiling); symlinks are never followed and traversal/unsafe names are
+  sanitized on both ends. Text and single-file clipboard sync keep their
+  existing wire path; the UI relay, daemon agent, offline queue and receive
+  staging all understand tree entries and top-level clipboard paths.
+
+### Tests
+- `kvm-protocol` 63 passed; `kvm-daemon` 123 passed; `kvm-platform` 70 passed
+  (7 ignored live; +Windows-only test compilation via cross-check);
+  `kvm-ui` 23 passed. Added fine-speed migration/LWW and wire
+  validation tests, merged-system-peer speed adoption, NativeReclaim quiescence,
+  slider/autostart checks, and recursive folder tree staging/fingerprint/path
+  sanitization tests.
+
 ## Unreleased — Android launch fix, Skia UI, priority/stability, Linux↔Linux + clipboard fixes
 
 ### Android

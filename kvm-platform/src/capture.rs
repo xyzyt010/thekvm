@@ -316,12 +316,26 @@ pub fn note_screen_size(width: u32, height: u32) {
 #[cfg(target_os = "linux")]
 pub fn is_wayland_session() -> bool {
     static IS_WAYLAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS_WAYLAND.get_or_init(|| {
+    let env_wayland = *IS_WAYLAND.get_or_init(|| {
         classify_wayland_session(
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
         )
-    })
+    });
+    env_wayland || SESSION_WAYLAND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Session-type fact published by the logged-in UI sidecar. A headless
+/// system daemon has no WAYLAND_DISPLAY of its own, so without this it would
+/// misclassify a Wayland receiver as X11 and skip the kernel-level absolute
+/// pointer warp that actually moves the visible cursor there.
+#[cfg(target_os = "linux")]
+static SESSION_WAYLAND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub fn note_session_wayland(wayland: bool) {
+    SESSION_WAYLAND.store(wayland, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Pure session classifier behind `is_wayland_session` (ungated so it is
@@ -371,11 +385,12 @@ pub fn warp_cursor(x: u32, y: u32) -> Result<(), PlatformError> {
     warp_cursor_on(None, x, y)
 }
 
-/// Warp the pointer on Linux. Uses the kernel-level `TheKVM Virtual
-/// AbsMouse` uinput device FIRST (which moves the real visible cursor
-/// on BOTH Wayland compositors and Xorg without needing `$DISPLAY` or
-/// `xhost`), and also performs X11 `warp_pointer` best-effort so
-/// Xwayland / X11 clients see the updated root coordinate.
+/// Warp the pointer on Linux. Wayland uses the kernel-level `TheKVM
+/// Virtual AbsMouse` uinput device first (XWarpPointer only moves
+/// Xwayland's fake root), while X11 uses `warp_pointer` first so our own
+/// injector device never echoes raw motion back into the capture backend.
+/// Uinput remains the fallback when the X11 warp fails (no display auth
+/// in a greeter).
 #[cfg(target_os = "linux")]
 type X11CacheEntry = (
     Option<String>,
@@ -394,90 +409,111 @@ fn x11_cached_cache() -> &'static std::sync::Mutex<Option<X11CacheEntry>> {
 
 #[cfg(target_os = "linux")]
 pub fn warp_cursor_on(display: Option<&str>, x: u32, y: u32) -> Result<(), PlatformError> {
+    let mut width = LAST_SCREEN_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut height = LAST_SCREEN_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    let wayland = is_wayland_session();
+
+    let try_uinput = |width: u32, height: u32| -> Result<(), PlatformError> {
+        if width == 0 || height == 0 {
+            return Err(PlatformError::Uinput(
+                "screen dimensions unknown for uinput warp".into(),
+            ));
+        }
+        crate::inject::warp_cursor_uinput(x, y, width, height)
+    };
+
+    // Wayland needs the kernel-level absolute pointer (XWarpPointer only
+    // moves Xwayland's fake root). On X11 use XWarpPointer ONLY: a
+    // redundant uinput warp emits raw motion from our own virtual device,
+    // which the passive capture backend counts as inbound peer echo and
+    // can trigger a false native-reclaim that drops the live drive
+    // mid-screen. Uinput remains a fallback if the X11 warp fails (e.g. no
+    // display auth in a greeter).
+    if wayland {
+        if let Ok(()) = try_uinput(width, height) {
+            // Still best-effort update Xwayland's root coordinate.
+            let _ = warp_cursor_x11(display, x, y, &mut width, &mut height);
+            return Ok(());
+        }
+    }
+
+    let x11_result = warp_cursor_x11(display, x, y, &mut width, &mut height);
+    if x11_result.is_ok() {
+        return Ok(());
+    }
+    let uinput_result = try_uinput(width, height);
+    if uinput_result.is_ok() {
+        return Ok(());
+    }
+    x11_result.or(uinput_result)
+}
+
+#[cfg(target_os = "linux")]
+fn warp_cursor_x11(
+    display: Option<&str>,
+    x: u32,
+    y: u32,
+    width: &mut u32,
+    height: &mut u32,
+) -> Result<(), PlatformError> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt;
 
-    let mut width = LAST_SCREEN_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
-    let mut height = LAST_SCREEN_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
-
-    // Kernel-level uinput warp first: works on Wayland, X11, and pre-login
-    // greeters/lockscreens without needing X11 authentication.
-    let mut uinput_result = if width > 0 && height > 0 {
-        crate::inject::warp_cursor_uinput(x, y, width, height)
-    } else {
-        Err(PlatformError::Uinput(
-            "screen dimensions unknown for uinput warp".into(),
-        ))
-    };
-
-    let x11_result: Result<(), PlatformError> = (|| {
-        let mut guard = x11_cached_cache()
-            .lock()
-            .map_err(|_| PlatformError::Capture("X11 cache poisoned".into()))?;
-        let display_owned = display.map(str::to_owned);
-        let needs_connect = guard
-            .as_ref()
-            .is_none_or(|(cached_disp, _, _, _, _)| *cached_disp != display_owned);
-        if needs_connect {
-            let (connection, screen) = x11rb::connect(display).map_err(|error| {
-                PlatformError::Capture(format!("connect to X11 for pointer warp: {error}"))
-            })?;
-            let info = connection
-                .setup()
-                .roots
-                .get(screen)
-                .ok_or_else(|| PlatformError::Capture("X11 screen does not exist".into()))?;
-            let w = info.width_in_pixels as u32;
-            let h = info.height_in_pixels as u32;
-            let root = info.root;
-            if w > 0 && h > 0 {
-                note_screen_size(w, h);
-            }
-            *guard = Some((display_owned, connection, root, w, h));
+    let mut guard = x11_cached_cache()
+        .lock()
+        .map_err(|_| PlatformError::Capture("X11 cache poisoned".into()))?;
+    let display_owned = display.map(str::to_owned);
+    let needs_connect = guard
+        .as_ref()
+        .is_none_or(|(cached_disp, _, _, _, _)| *cached_disp != display_owned);
+    if needs_connect {
+        let (connection, screen) = x11rb::connect(display)
+            .map_err(|error| PlatformError::Capture(format!("connect to X11 for pointer warp: {error}")))?;
+        let info = connection
+            .setup()
+            .roots
+            .get(screen)
+            .ok_or_else(|| PlatformError::Capture("X11 screen does not exist".into()))?;
+        let w = info.width_in_pixels as u32;
+        let h = info.height_in_pixels as u32;
+        let root = info.root;
+        if w > 0 && h > 0 {
+            note_screen_size(w, h);
         }
-        let (_, connection, root, w, h) = guard.as_ref().expect("just initialized");
-        if (width == 0 || height == 0) && *w > 0 && *h > 0 {
-            width = *w;
-            height = *h;
-            note_screen_size(width, height);
-        }
-        let warped = connection
-            .warp_pointer(
-                x11rb::NONE,
-                *root,
-                0,
-                0,
-                0,
-                0,
-                x.min(i16::MAX as u32) as i16,
-                y.min(i16::MAX as u32) as i16,
-            )
-            .map_err(|error| PlatformError::Capture(format!("warp X11 pointer: {error}")))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|error| PlatformError::Capture(format!("warp X11 pointer: {error}")))
+        *guard = Some((display_owned, connection, root, w, h));
+    }
+    let (_, connection, root, w, h) = guard.as_ref().expect("just initialized");
+    if (*width == 0 || *height == 0) && *w > 0 && *h > 0 {
+        *width = *w;
+        *height = *h;
+        note_screen_size(*width, *height);
+    }
+    let warped = connection
+        .warp_pointer(
+            x11rb::NONE,
+            *root,
+            0,
+            0,
+            0,
+            0,
+            x.min(i16::MAX as u32) as i16,
+            y.min(i16::MAX as u32) as i16,
+        )
+        .map_err(|error| PlatformError::Capture(format!("warp X11 pointer: {error}")))
+        .and_then(|cookie| {
+            cookie
+                .check()
+                .map_err(|error| PlatformError::Capture(format!("warp X11 pointer: {error}")))
+        })
+        .and_then(|()| {
+            connection.flush().map_err(|error| {
+                PlatformError::Capture(format!("flush X11 pointer warp: {error}"))
             })
-            .and_then(|()| {
-                connection.flush().map_err(|error| {
-                    PlatformError::Capture(format!("flush X11 pointer warp: {error}"))
-                })
-            });
-        if warped.is_err() {
-            *guard = None;
-        }
-        warped
-    })();
-
-    if uinput_result.is_err() && width > 0 && height > 0 {
-        uinput_result = crate::inject::warp_cursor_uinput(x, y, width, height);
+        });
+    if warped.is_err() {
+        *guard = None;
     }
-
-    if uinput_result.is_ok() || x11_result.is_ok() {
-        Ok(())
-    } else {
-        uinput_result.or(x11_result)
-    }
+    warped
 }
 
 #[cfg(target_os = "linux")]
@@ -843,6 +879,29 @@ pub fn suppression_force_released() -> bool {
     false
 }
 
+/// Current physical Left-button state when the platform can report it
+/// truthfully (X11 `XQueryPointer` on a non-Wayland session). None on
+/// Wayland/other platforms, where callers keep captured state as-is.
+///
+/// Windows deliberately stays None: `GetAsyncKeyState(VK_LBUTTON)` reads
+/// the physical button (ignoring SM_SWAPBUTTON), may return zero for an
+/// elevated foreground under UIPI, and a false "up" here would clear a
+/// genuine held drag across a crossing. Helper/backend teardown instead
+/// releases held state explicitly (see windows_helper + capture rebuild).
+pub fn current_primary_button_down() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland_session() {
+            return None;
+        }
+        crate::x11_capture::primary_button_down()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Linux half of the inbound-while-driving signal (see above).
 #[cfg(target_os = "linux")]
 pub fn inbound_while_driving_count() -> u64 {
@@ -879,7 +938,12 @@ pub fn create_capture(
 ) -> Result<Box<dyn CaptureBackend>, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        crate::inject::prewarm_abs_pointer();
+        // Only Wayland needs uinput absolute placement in the capture
+        // process (cursor sync). On X11 keeping a process-owned AbsMouse
+        // alive just creates an extra own-device echo source.
+        if is_wayland_session() {
+            crate::inject::prewarm_abs_pointer();
+        }
         // Manual escape hatch for multi-DE machines: the forced backend
         // runs first, then the standard session order below on failure.
         match capture_override() {
@@ -1506,6 +1570,21 @@ mod win32_hooks {
         // cursor NOW, not after a landing warp that may never come.
         SHIELD_HOLD_UNTIL_MS.store(0, Ordering::Release);
         SHIELD_FORCE_DESTROY.store(true, Ordering::Release);
+        // Wake the hook thread to lift RIDEV_NOLEGACY and destroy the
+        // topmost guard shield NOW. Without this post, a secure-desktop
+        // takeover or watchdog release left the guard armed invisibly
+        // until the next drive transition.
+        let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if thread_id != 0 {
+            unsafe {
+                if PostThreadMessageW(thread_id, WM_THEKVM_NOLEGACY, WPARAM(0), LPARAM(0)).is_err()
+                {
+                    tracing::warn!(
+                        "emergency suppression release lost: hook thread gone; guard/NOLEGACY may persist until process exit"
+                    );
+                }
+            }
+        }
     }
 
     /// Lift the shield hold and destroy the shield now (see
@@ -1837,8 +1916,11 @@ mod win32_hooks {
                 let message = wparam.0 as u32;
                 let pressed = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
                 if pressed || matches!(message, WM_KEYUP | WM_SYSKEYUP) {
-                    let usage = hid_from_scan_code(info.scanCode as u16, info.flags.0 & 0x01 != 0)
-                        .or_else(|| hid_from_vk(info.vkCode as u16));
+                    let usage = hook_key_usage(
+                        info.vkCode as u16,
+                        info.scanCode as u16,
+                        info.flags.0 & 0x01 != 0,
+                    );
                     if let Some(usage) = usage {
                         HOOK_KEY.fetch_add(1, Ordering::Relaxed);
                         send(InputEvent::Key(KeyEvent {
@@ -5574,7 +5656,7 @@ mod win32_hooks {
             0x34 => 0x37,
             0x35 => 0x38,
             0x36 => 0xe5,
-            0x37 => 0x46,
+            0x37 => 0x55, // keypad * (PrintScreen is extended 0x37)
             0x38 => 0xe2,
             0x39 => 0x2c,
             0x3a => 0x39,
@@ -5586,6 +5668,22 @@ mod win32_hooks {
             0x58 => 0x45,
             _ => return None,
         })
+    }
+
+    /// Pick the USB HID usage for a low-level keyboard-hook transition.
+    /// Pause and the F-row media VKs must win before the scan-code table:
+    /// vendor media keys reuse colliding scan codes (e.g. volume-down with
+    /// scan 0x2E, which is the letter C), and Pause reaches the hook with
+    /// NumLock's 0x45 scan code. The mapping is deterministic for press and
+    /// release, so a hold can never strand under one usage or release under
+    /// another.
+    fn hook_key_usage(vk: u16, scan_code: u16, extended: bool) -> Option<u16> {
+        match vk {
+            0x13 | 0xAD | 0xAE | 0xAF => {
+                hid_from_vk(vk).or_else(|| hid_from_scan_code(scan_code, extended))
+            }
+            _ => hid_from_scan_code(scan_code, extended).or_else(|| hid_from_vk(vk)),
+        }
     }
 
     fn hid_from_vk(vk: u16) -> Option<u16> {
@@ -5646,7 +5744,7 @@ mod win32_hooks {
 
     #[cfg(test)]
     mod tests {
-        use super::{hid_from_scan_code, hid_from_vk};
+        use super::{hid_from_scan_code, hid_from_vk, hook_key_usage};
         use crate::capture::win32_hooks::consumer_to_hid;
 
         #[test]
@@ -5892,7 +5990,8 @@ mod win32_hooks {
         fn distinguishes_keypad_enter_and_numeric_keypad_vk_codes() {
             assert_eq!(hid_from_scan_code(0x1c, true), Some(0x58));
             assert_eq!(hid_from_scan_code(0x35, true), Some(0x54));
-            assert_eq!(hid_from_scan_code(0x37, false), Some(0x46)); // print screen
+            assert_eq!(hid_from_scan_code(0x37, false), Some(0x55)); // keypad multiply
+            assert_eq!(hid_from_scan_code(0x37, true), Some(0x46)); // print screen
             assert_eq!(hid_from_vk(0x61), Some(0x59)); // keypad 1
             assert_eq!(hid_from_vk(0x60), Some(0x62)); // keypad 0
             assert_eq!(hid_from_vk(0x6a), Some(0x55)); // keypad multiply
@@ -5957,6 +6056,23 @@ mod win32_hooks {
             assert_eq!(hid_from_vk(0xAD), Some(0x7f)); // mute
             assert_eq!(hid_from_vk(0xAF), Some(0x80)); // volume up
             assert_eq!(hid_from_vk(0xAE), Some(0x81)); // volume down
+        }
+
+        #[test]
+        fn hook_usage_prioritizes_pause_and_media_vks_over_colliding_scans() {
+            // Pause shares NumLock's scan 0x45; the VK must win.
+            assert_eq!(hook_key_usage(0x13, 0x45, false), Some(0x48));
+            assert_eq!(hook_key_usage(0x90, 0x45, false), Some(0x53));
+            // Media volume-down carries scan 0x2E (the letter C) on many
+            // Fn rows; VK priority keeps it a media key on press AND release.
+            assert_eq!(hook_key_usage(0xAE, 0x2E, false), Some(0x81));
+            assert_eq!(hook_key_usage(0xAF, 0x30, false), Some(0x80));
+            assert_eq!(hook_key_usage(0xAD, 0x20, false), Some(0x7f));
+            // Ordinary letters still decode by scan/VK, preserved.
+            assert_eq!(hook_key_usage(0x43, 0x2E, false), Some(0x06));
+            // PrintScreen is extended 0x37; keypad * is non-extended 0x37.
+            assert_eq!(hook_key_usage(0x2C, 0x37, true), Some(0x46));
+            assert_eq!(hook_key_usage(0x6A, 0x37, false), Some(0x55));
         }
 
         #[test]

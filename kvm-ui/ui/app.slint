@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, Palette, Slider } from "std-widgets.slint";
+import { CheckBox, LineEdit, Palette } from "std-widgets.slint";
 
 // ---------------------------------------------------------------------
 // One loading language: a full faint ring with a single bright comet arc
@@ -212,10 +212,10 @@ struct TrustedPeer {
     // True while THIS computer is driving that peer right now: the only
     // state that fills its bullseye inner dot.
     active: bool,
-    // Per-peer speed sliders (1..=10; 5 = native 1.0x). Either machine
-    // may change them; the last change wins on both sides.
-    pointer-speed: int,
-    scroll-speed: int,
+    // Per-peer speed multipliers (0.20..=4.00; 1.00 = native 1.0x).
+    // Either machine may change them; the last change wins on both sides.
+    pointer-speed: float,
+    scroll-speed: float,
 }
 
 // One CONNECTED desktop computer for the Connect list: only live,
@@ -388,6 +388,149 @@ component ToggleSwitch inherits Rectangle {
         height: 22px;
         border-radius: 11px;
         background: #ffffff;
+    }
+}
+
+// Precision speed slider for the per-peer pointer/scroll multipliers.
+// Range 0.20x..4.00x (100 = 1.00x). Immediate raw drag with a magnetic
+// 0.05x detent (heavier around 1.00x neutral) and a short settle
+// animation ONLY on release; the shown knob/value is owned locally while
+// dragging so a model refresh can never yank it backwards mid-gesture.
+component SensitivitySlider inherits Rectangle {
+    in property <float> value: 1.0;
+    in property <bool> enabled: true;
+    callback changed(float);
+    property <bool> dragging: false;
+    property <bool> settling: false;
+    property <float> drag-value: 1.0;
+    property <float> settle-value: 1.0;
+    property <float> display-value: root.dragging ? root.drag-value : (root.settling ? root.settle-value : clamp(root.value, 0.2, 4.0));
+    property <float> fraction: clamp((root.display-value - 0.2) / 3.8, 0.0, 1.0);
+    property <float> neutral-fraction: 0.8 / 3.8;
+    property <length> inset: 9px;
+    property <length> track-width: max(1px, root.width - 2 * root.inset);
+    property <length> knob-x: root.inset + root.fraction * root.track-width - 9px;
+    out property <string> value-label: root.format-speed(root.display-value);
+    min-width: 120px;
+    height: 32px;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    function magnet(raw: float) -> float {
+        let clamped = clamp(raw, 0.2, 4.0);
+        // The neutral 1.00x point has a wider catch so it is easy to
+        // land on exactly; every 0.05x step gets a gentle detent.
+        if (abs(clamped - 1.0) <= 0.032) {
+            return 1.0;
+        }
+        let grid = round(clamped * 20.0) / 20.0;
+        if (abs(clamped - grid) <= 0.016) {
+            return grid;
+        }
+        return clamped;
+    }
+
+    function snap(raw: float) -> float {
+        return clamp(round(raw * 20.0) / 20.0, 0.2, 4.0);
+    }
+
+    function update-from-x(x: float) {
+        let usable = max(1.0, root.width / 1px - 18.0);
+        let f = clamp((x - 9.0) / usable, 0.0, 1.0);
+        let raw = 0.2 + f * 3.8;
+        let next = root.magnet(raw);
+        let previous = root.drag-value;
+        root.drag-value = next;
+        root.settle-value = next;
+        if (abs(next - previous) > 0.0005) {
+            root.changed(next);
+        }
+    }
+
+    function finish-drag() {
+        let final = root.snap(root.drag-value);
+        root.dragging = false;
+        root.settling = true;
+        root.settle-value = final;
+        if (abs(final - root.drag-value) > 0.0005) {
+            root.drag-value = final;
+            root.changed(final);
+        }
+    }
+
+    function format-speed(v: float) -> string {
+        let hundredths = round(clamp(v, 0.2, 4.0) * 100.0);
+        let whole = floor(hundredths / 100.0);
+        let frac = hundredths - whole * 100.0;
+        let tens = floor(frac / 10.0);
+        let ones = frac - tens * 10.0;
+        return whole + "." + tens + ones + "×";
+    }
+
+    // Release settle: only visible animation, never during drag.
+    animate settle-value { duration: root.dragging ? 0ms : 140ms; easing: ease-out; }
+    Timer {
+        interval: 190ms;
+        running: root.settling;
+        triggered => { root.settling = false; }
+    }
+
+    Rectangle {
+        x: root.inset;
+        y: (root.height - 4px) / 2;
+        width: root.track-width;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.border;
+    }
+    Rectangle {
+        x: root.inset;
+        y: (root.height - 4px) / 2;
+        width: max(0px, root.fraction * root.track-width);
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? Theme.accent : Theme.border-strong;
+    }
+    // Native 1.00x marker so the neutral point is always findable.
+    Rectangle {
+        x: root.inset + root.neutral-fraction * root.track-width - 1px;
+        y: (root.height - 12px) / 2;
+        width: 2px;
+        height: 12px;
+        border-radius: 1px;
+        background: Theme.faint;
+        opacity: 0.55;
+    }
+    hit := TouchArea {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                root.dragging = true;
+                root.settling = false;
+                let v = clamp(root.value, 0.2, 4.0);
+                root.drag-value = v;
+                root.settle-value = v;
+                root.update-from-x(self.mouse-x / 1px);
+            } else if (event.kind == PointerEventKind.move && root.dragging) {
+                root.update-from-x(self.mouse-x / 1px);
+            } else if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.dragging) {
+                root.finish-drag();
+            }
+        }
+    }
+    Rectangle {
+        x: root.knob-x;
+        y: (root.height - 18px) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+        border-width: 2px;
+        border-color: (root.dragging || hit.has-hover) ? Theme.accent-strong : Theme.accent;
     }
 }
 
@@ -2152,7 +2295,8 @@ export component AppWindow inherits Window {
     callback set-role(int /* 0 both, 1 controller, 2 receiver */);
     callback set-edge-mode(int /* 0 single facing edge, 1 double horizontal edges */);
     callback set-reverse-scroll(bool /* true reverses outbound wheel */);
-    callback set-peer-speeds(string /* fingerprint */, float /* pointer step */, float /* scroll step */);
+    callback set-peer-pointer-speed(string /* fingerprint */, float /* multiplier */);
+    callback set-peer-scroll-speed(string /* fingerprint */, float /* multiplier */);
     callback pair-from-invite(string /* invite */);
     callback discover-lan();
     callback hide-discovery();
@@ -4011,9 +4155,10 @@ export component AppWindow inherits Window {
                         }
                     }
                     // Mouse & trackpad: ONE virtual adapter per connection,
-                    // listed once per computer. Sliders are per-peer
-                    // (1..=10, 5 = this machine's native speed); either
-                    // machine may move them — the last change wins on both.
+                    // listed once per computer. Precision sliders are
+                    // per-peer multipliers (0.20x..4.00x, 1.00x native);
+                    // either machine may move them — the last change wins
+                    // on both sides and applies live without a relink.
                     VerticalLayout {
                         vertical-stretch: 0;
                         spacing: 10px;
@@ -4024,7 +4169,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         Text {
-                            text: "One virtual adapter per connection. Speeds apply on the controlled computer; change them here or there — the last change wins.";
+                            text: "One virtual adapter per connection. Speeds scale 0.20×–4.00× (1.00× native) live in the direction you are driving; change them here or there — the last change wins.";
                             color: Theme.faint;
                             font-size: 14px;
                             wrap: word-wrap;
@@ -4050,19 +4195,16 @@ export component AppWindow inherits Window {
                                     font-size: 15px;
                                     vertical-alignment: center;
                                 }
-                                pointer-slider := Slider {
+                                pointer-slider := SensitivitySlider {
                                     horizontal-stretch: 1;
-                                    minimum: 1;
-                                    maximum: 10;
-                                    step: 1;
                                     value: peer.pointer-speed;
-                                    changed => {
-                                        root.set-peer-speeds(peer.fingerprint, self.value, peer.scroll-speed);
+                                    changed(v) => {
+                                        root.set-peer-pointer-speed(peer.fingerprint, v);
                                     }
                                 }
                                 Text {
-                                    width: 34px;
-                                    text: peer.pointer-speed;
+                                    width: 54px;
+                                    text: pointer-slider.value-label;
                                     color: Theme.text-2;
                                     font-size: 15px;
                                     vertical-alignment: center;
@@ -4080,19 +4222,16 @@ export component AppWindow inherits Window {
                                     font-size: 15px;
                                     vertical-alignment: center;
                                 }
-                                scroll-slider := Slider {
+                                scroll-slider := SensitivitySlider {
                                     horizontal-stretch: 1;
-                                    minimum: 1;
-                                    maximum: 10;
-                                    step: 1;
                                     value: peer.scroll-speed;
-                                    changed => {
-                                        root.set-peer-speeds(peer.fingerprint, peer.pointer-speed, self.value);
+                                    changed(v) => {
+                                        root.set-peer-scroll-speed(peer.fingerprint, v);
                                     }
                                 }
                                 Text {
-                                    width: 34px;
-                                    text: peer.scroll-speed;
+                                    width: 54px;
+                                    text: scroll-slider.value-label;
                                     color: Theme.text-2;
                                     font-size: 15px;
                                     vertical-alignment: center;

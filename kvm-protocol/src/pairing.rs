@@ -364,15 +364,27 @@ pub struct PeerBook {
     pub peers: Vec<Peer>,
 }
 
-/// Pointer/scroll speed slider range (1..=10) and neutral step:
-/// factor = step / SPEED_STEP_NEUTRAL, so the default 5 is exactly
-/// 1.0x and every step is a clean 0.2x increment.
+/// Legacy pointer/scroll speed slider range (1..=10) and neutral step:
+/// factor = step / SPEED_STEP_NEUTRAL, so 5 is exactly 1.0x.
 pub const SPEED_STEP_MIN: u8 = 1;
 pub const SPEED_STEP_MAX: u8 = 10;
 pub const SPEED_STEP_NEUTRAL: u8 = 5;
 
+/// Fine-grained speed multiplier in hundredths (20..=400 = 0.20x..=4.00x,
+/// neutral 100 = 1.00x). New peers negotiate this over the legacy 1..=10
+/// step: precision is 0.01x and the range is wide enough that every slider
+/// position is clearly felt (0.2x through 4x). Legacy steps map 1:1 to
+/// 20 * step so an old 5 remains 1.00x.
+pub const SPEED_FINE_MIN: u16 = 20;
+pub const SPEED_FINE_MAX: u16 = 400;
+pub const SPEED_FINE_NEUTRAL: u16 = 100;
+
 fn default_speed_step() -> u8 {
     SPEED_STEP_NEUTRAL
+}
+
+fn default_speed_fine() -> u16 {
+    0
 }
 
 /// Clamp a slider value into the valid 1..=10 range (0/out-of-range
@@ -380,6 +392,22 @@ fn default_speed_step() -> u8 {
 /// bounds, never zero — a zero factor would freeze the pointer).
 pub fn clamped_speed_step(value: u8) -> u8 {
     value.clamp(SPEED_STEP_MIN, SPEED_STEP_MAX)
+}
+
+/// Clamp a fine multiplier (hundredths) into 0.20x..=4.00x.
+pub fn clamped_speed_fine(value: u16) -> u16 {
+    value.clamp(SPEED_FINE_MIN, SPEED_FINE_MAX)
+}
+
+/// Legacy 1..=10 step -> fine hundredths (1 -> 0.20x, 5 -> 1.00x, 10 -> 2.00x).
+pub fn speed_fine_from_step(step: u8) -> u16 {
+    u16::from(clamped_speed_step(step)) * 20
+}
+
+/// Fine hundredths -> closest legacy 1..=10 step for older peers.
+pub fn speed_step_from_fine(fine: u16) -> u8 {
+    let fine = clamped_speed_fine(fine);
+    (((u32::from(fine) + 10) / 20).clamp(1, 10)) as u8
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -393,15 +421,20 @@ pub struct Peer {
     /// yellow dot + platform label in every roster.
     #[serde(default)]
     pub kind: kvm_core::ClientKind,
-    /// Per-peer pointer speed slider (1..=10, default 5 = 1.0x). The
-    /// controlled side applies it to incoming motion for THIS peer;
-    /// either side may change it and the last writer (by
-    /// `speeds_revision`) wins on both machines.
+    /// Legacy per-peer pointer speed slider (1..=10, default 5 = 1.0x),
+    /// kept in sync with `pointer_speed_fine` for older peers/books.
     #[serde(default = "default_speed_step")]
     pub pointer_speed: u8,
-    /// Per-peer scroll speed slider (1..=10, default 5 = 1.0x).
+    /// Legacy per-peer scroll speed slider (1..=10, default 5 = 1.0x).
     #[serde(default = "default_speed_step")]
     pub scroll_speed: u8,
+    /// Fine pointer speed multiplier in hundredths (20..=400 = 0.20x..=4.00x,
+    /// 100 = 1.00x). 0 in pre-fine books -> derived from `pointer_speed`.
+    #[serde(default = "default_speed_fine")]
+    pub pointer_speed_fine: u16,
+    /// Fine scroll speed multiplier in hundredths; see `pointer_speed_fine`.
+    #[serde(default = "default_speed_fine")]
+    pub scroll_speed_fine: u16,
     /// Monotonic-ish revision (wall-clock ms of last change) used
     /// for last-writer-wins convergence between the two machines.
     #[serde(default)]
@@ -482,6 +515,8 @@ impl PeerBook {
                 kind,
                 pointer_speed: SPEED_STEP_NEUTRAL,
                 scroll_speed: SPEED_STEP_NEUTRAL,
+                pointer_speed_fine: SPEED_FINE_NEUTRAL,
+                scroll_speed_fine: SPEED_FINE_NEUTRAL,
                 speeds_revision: 0,
             });
             self.save()?;
@@ -510,7 +545,7 @@ impl PeerBook {
         Ok(())
     }
 
-    /// Current (pointer, scroll, revision) speeds for a peer.
+    /// Current legacy (pointer step, scroll step, revision) speeds for a peer.
     pub fn peer_speeds(&self, fingerprint_hex: &str) -> Option<(u8, u8, u64)> {
         let wanted = fingerprint_hex.trim().to_ascii_lowercase();
         self.peers
@@ -519,15 +554,45 @@ impl PeerBook {
             .map(|peer| (peer.pointer_speed, peer.scroll_speed, peer.speeds_revision))
     }
 
-    /// Apply a speeds write under last-writer-wins: only a strictly
-    /// newer revision than the stored one replaces the values.
-    /// Returns true when applied (and persisted). Values clamp into
-    /// the 1..=10 slider range.
+    /// Current fine (pointer hundredths, scroll hundredths, revision) speeds.
+    pub fn peer_speeds_fine(&self, fingerprint_hex: &str) -> Option<(u16, u16, u64)> {
+        let wanted = fingerprint_hex.trim().to_ascii_lowercase();
+        self.peers
+            .iter()
+            .find(|peer| peer.fingerprint_hex == wanted)
+            .map(|peer| {
+                (
+                    peer.pointer_speed_fine,
+                    peer.scroll_speed_fine,
+                    peer.speeds_revision,
+                )
+            })
+    }
+
+    /// Apply a legacy (1..=10) speeds write under last-writer-wins.
     pub fn set_peer_speeds(
         &mut self,
         fingerprint_hex: &str,
         pointer: u8,
         scroll: u8,
+        revision: u64,
+    ) -> std::io::Result<bool> {
+        self.set_peer_speeds_fine(
+            fingerprint_hex,
+            speed_fine_from_step(pointer),
+            speed_fine_from_step(scroll),
+            revision,
+        )
+    }
+
+    /// Apply a fine-grained speeds write under last-writer-wins: only a
+    /// strictly newer revision than the stored one replaces the values.
+    /// Values clamp into the 0.20x..=4.00x fine range.
+    pub fn set_peer_speeds_fine(
+        &mut self,
+        fingerprint_hex: &str,
+        pointer_fine: u16,
+        scroll_fine: u16,
         revision: u64,
     ) -> std::io::Result<bool> {
         let wanted = fingerprint_hex.trim().to_ascii_lowercase();
@@ -541,8 +606,12 @@ impl PeerBook {
         if revision <= peer.speeds_revision {
             return Ok(false);
         }
-        peer.pointer_speed = clamped_speed_step(pointer);
-        peer.scroll_speed = clamped_speed_step(scroll);
+        let pointer_fine = clamped_speed_fine(pointer_fine);
+        let scroll_fine = clamped_speed_fine(scroll_fine);
+        peer.pointer_speed_fine = pointer_fine;
+        peer.scroll_speed_fine = scroll_fine;
+        peer.pointer_speed = speed_step_from_fine(pointer_fine);
+        peer.scroll_speed = speed_step_from_fine(scroll_fine);
         peer.speeds_revision = revision;
         self.save()?;
         Ok(true)
@@ -588,8 +657,20 @@ fn normalize_and_validate_peers(
         peer.name = peer.name.trim().to_owned();
         peer.fingerprint_hex = peer.fingerprint_hex.to_ascii_lowercase();
         peer.address = peer.address.take().map(|address| address.trim().to_owned());
-        peer.pointer_speed = clamped_speed_step(peer.pointer_speed);
-        peer.scroll_speed = clamped_speed_step(peer.scroll_speed);
+        if peer.pointer_speed_fine == 0 {
+            peer.pointer_speed = clamped_speed_step(peer.pointer_speed);
+            peer.pointer_speed_fine = speed_fine_from_step(peer.pointer_speed);
+        } else {
+            peer.pointer_speed_fine = clamped_speed_fine(peer.pointer_speed_fine);
+            peer.pointer_speed = speed_step_from_fine(peer.pointer_speed_fine);
+        }
+        if peer.scroll_speed_fine == 0 {
+            peer.scroll_speed = clamped_speed_step(peer.scroll_speed);
+            peer.scroll_speed_fine = speed_fine_from_step(peer.scroll_speed);
+        } else {
+            peer.scroll_speed_fine = clamped_speed_fine(peer.scroll_speed_fine);
+            peer.scroll_speed = speed_step_from_fine(peer.scroll_speed_fine);
+        }
         validate_peer_fields(
             &peer.name,
             &peer.fingerprint_hex,
@@ -961,6 +1042,51 @@ mod peer_tests {
         // A later legacy (Desktop) re-pin must not downgrade it back.
         peers.pin_with_address("phone", fingerprint, None).unwrap();
         assert_eq!(peers.peers[0].kind, kvm_core::ClientKind::Android);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fine_speeds_migrate_clamp_and_last_writer_wins() {
+        // Legacy step-only peer decodes with fine fields at 0 until normalized.
+        let peer: super::Peer = serde_json::from_str(
+            r#"{"name":"old","fingerprint_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pointer_speed":2,"scroll_speed":10}"#,
+        )
+        .unwrap();
+        assert_eq!(peer.pointer_speed_fine, 0);
+        assert_eq!(peer.scroll_speed_fine, 0);
+        assert_eq!(super::speed_fine_from_step(2), 40);
+        assert_eq!(super::speed_fine_from_step(10), 200);
+        assert_eq!(super::speed_step_from_fine(40), 2);
+        assert_eq!(super::speed_step_from_fine(400), 10);
+        assert_eq!(super::clamped_speed_fine(0), 20);
+        assert_eq!(super::clamped_speed_fine(9999), 400);
+        // 1.00x neutral is fine 100, not legacy step 1.
+        assert_eq!(super::SPEED_FINE_NEUTRAL, 100);
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("thekvm-peer-fine-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let fp = "ab".repeat(32);
+        let raw = serde_json::json!([
+            {"name":"peer","fingerprint_hex":fp,"address":null,"pointer_speed":2,"scroll_speed":5}
+        ]);
+        std::fs::write(root.join("peers.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut book = PeerBook::load_or_create(&root).unwrap();
+        // Legacy book migrates: step 2 -> 0.40x, step 5 -> 1.00x.
+        assert_eq!(book.peer_speeds_fine(&fp), Some((40, 100, 0)));
+        // Fine write clamps into 0.20x..=4.00x and syncs legacy fields.
+        assert!(book.set_peer_speeds_fine(&fp, 137, 250, 10).unwrap());
+        assert_eq!(book.peer_speeds_fine(&fp), Some((137, 250, 10)));
+        assert_eq!(book.peer_speeds(&fp), Some((7, 10, 10)));
+        // Older revision is ignored (last-writer-wins).
+        assert!(!book.set_peer_speeds_fine(&fp, 20, 20, 9).unwrap());
+        assert_eq!(book.peer_speeds_fine(&fp), Some((137, 250, 10)));
+        // Re-load persists the fine values.
+        let reloaded = PeerBook::load_or_create(&root).unwrap();
+        assert_eq!(reloaded.peer_speeds_fine(&fp), Some((137, 250, 10)));
         let _ = std::fs::remove_dir_all(root);
     }
 

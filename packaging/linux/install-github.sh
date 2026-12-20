@@ -134,23 +134,44 @@ install_from_source() {
         apt-get update
         apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
-            libdbus-1-dev libfontconfig1-dev libinput-dev libwayland-dev \
+            libdbus-1-dev libfontconfig1-dev libgtk-3-dev libinput-dev libwayland-dev \
             libx11-xcb-dev libxi-dev libxkbcommon-dev libxtst-dev \
             libayatana-appindicator3-dev || apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config \
-            libdbus-1-dev libfontconfig1-dev libinput-dev libwayland-dev \
+            libdbus-1-dev libfontconfig1-dev libgtk-3-dev libinput-dev libwayland-dev \
             libx11-xcb-dev libxi-dev libxkbcommon-dev libxtst-dev
     elif command -v dnf >/dev/null 2>&1; then
         dnf install -y gcc pkgconf-pkg-config git curl \
-            dbus-devel fontconfig-devel libinput-devel libwayland-devel \
-            libX11-devel libXi-devel libXtst-devel \
-            libappindicator-gtk3-devel
+            dbus-devel fontconfig-devel gtk3-devel libinput-devel \
+            libwayland-devel libX11-devel libXi-devel libXtst-devel \
+            libxkbcommon-devel libappindicator-gtk3-devel
     elif command -v pacman >/dev/null 2>&1; then
-        pacman -Sy --noconfirm base-devel pkgconf git curl \
-            dbus fontconfig libinput wayland libx11 libxi libxtst \
-            libappindicator-gtk3
+        pacman -Sy --noconfirm --needed base-devel pkgconf git curl \
+            dbus fontconfig gtk3 libinput wayland libx11 libxi libxtst \
+            libxkbcommon libayatana-appindicator
+    elif command -v emerge >/dev/null 2>&1; then
+        emerge --noreplace dev-vcs/git dev-lang/rust virtual/pkgconfig \
+            sys-apps/dbus media-libs/fontconfig \
+            dev-libs/libinput dev-libs/wayland x11-libs/gtk+:3 x11-libs/libxcb \
+            x11-libs/libX11 x11-libs/libXi x11-libs/libXtst x11-libs/libxkbcommon \
+            dev-libs/libayatana-appindicator
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive install gcc pkg-config git curl \
+            dbus-1-devel fontconfig-devel gtk3-devel libinput-devel \
+            libwayland-devel libX11-devel libXi-devel libXtst-devel \
+            libxkbcommon-devel libappindicator3-devel || \
+            zypper --non-interactive install \
+            gcc pkg-config git curl dbus-1-devel fontconfig-devel gtk3-devel \
+            libinput-devel libwayland-devel libX11-devel libXi-devel \
+            libXtst-devel libxkbcommon-devel
+    elif command -v xbps-install >/dev/null 2>&1; then
+        xbps-install -Sy base-devel pkg-config git curl fontconfig-devel \
+            gtk+3-devel libxkbcommon-devel wayland-devel libayatana-appindicator
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache build-base pkgconf git curl fontconfig-dev \
+            gtk+3.0-dev libxkbcommon-dev wayland-dev libayatana-appindicator
     else
-        echo "source builds need a supported package manager for build dependencies (apt/dnf/pacman); install them manually and re-run" >&2
+        echo "source builds need a supported package manager for build dependencies (apt/dnf/pacman/emerge/zypper/xbps/apk); install them manually and re-run" >&2
         exit 1
     fi
     if ! command -v cargo >/dev/null 2>&1; then

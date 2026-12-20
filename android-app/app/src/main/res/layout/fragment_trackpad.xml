@@ -5,9 +5,9 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:paddingHorizontal="12dp"
-    android:paddingTop="8dp"
-    android:paddingBottom="8dp">
+    android:paddingHorizontal="10dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
 
     <com.google.android.material.card.MaterialCardView
         style="@style/Widget.TheKVM.Card"
@@ -17,56 +17,56 @@
         <androidx.constraintlayout.widget.ConstraintLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingHorizontal="16dp"
-            android:paddingVertical="8dp">
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="2dp">
 
             <View
                 android:id="@+id/dot"
-                android:layout_width="12dp"
-                android:layout_height="12dp"
+                android:layout_width="10dp"
+                android:layout_height="10dp"
                 android:background="@drawable/status_dot"
                 app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
                 app:layout_constraintTop_toTopOf="parent" />
 
-            <TextView
-                android:id="@+id/connected_name"
+            <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="14dp"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:textColor="@color/text"
-                android:textSize="16sp"
-                android:textStyle="bold"
+                android:layout_marginStart="10dp"
+                android:orientation="vertical"
+                app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintEnd_toStartOf="@id/disconnect"
                 app:layout_constraintStart_toEndOf="@id/dot"
-                app:layout_constraintTop_toTopOf="parent"
-                tools:text="DESKTOP-9F3K · 1a2b3c4d" />
+                app:layout_constraintTop_toTopOf="parent">
 
-            <TextView
-                android:id="@+id/trackpad_status"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="14dp"
-                android:layout_marginTop="2dp"
-                android:ellipsize="end"
-                android:maxLines="2"
-                android:textColor="@color/muted"
-                android:textSize="12sp"
-                app:layout_constraintEnd_toStartOf="@id/disconnect"
-                app:layout_constraintStart_toEndOf="@id/dot"
-                app:layout_constraintTop_toBottomOf="@id/connected_name"
-                tools:text="Live · connected" />
+                <TextView
+                    android:id="@+id/connected_name"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textColor="@color/text"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    tools:text="DESKTOP-9F3K · 1a2b3c4d" />
+
+                <TextView
+                    android:id="@+id/trackpad_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:textColor="@color/muted"
+                    android:textSize="11sp"
+                    tools:text="Live · connected" />
+            </LinearLayout>
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/disconnect"
-                style="@style/Widget.Material3.Button.TextButton"
+                style="@style/Widget.TheKVM.ButtonOutlined"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:minHeight="48dp"
-                android:minWidth="64dp"
-                android:textSize="15sp"
+                android:layout_height="48dp"
+                android:layout_marginStart="6dp"
                 android:text="@string/disconnect"
                 app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintEnd_toEndOf="parent"
@@ -77,7 +77,7 @@
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="4dp"
         android:layout_weight="1"
         android:background="@drawable/bg_trackpad">
 
@@ -91,24 +91,41 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
+            android:alpha="0.85"
+            android:clickable="false"
+            android:focusable="false"
             android:gravity="center"
-            android:padding="24dp"
+            android:padding="12dp"
             android:text="@string/trackpad_hint"
             android:textColor="@color/muted"
-            android:textSize="13sp" />
+            android:textSize="11sp" />
+
+        <!-- Small orientation illustration over the top-center of the pad.
+             It does not consume touches (onTouchEvent returns false), so the
+             full pad remains usable while this stays clearly visible. -->
+        <dev.thekvm.app.OrientationIndicatorView
+            android:id="@+id/orientation_indicator"
+            android:layout_width="200dp"
+            android:layout_height="44dp"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginTop="8dp"
+            android:clickable="false"
+            android:contentDescription="@string/accessibility_orientation_initial"
+            android:focusable="false"
+            android:importantForAccessibility="yes" />
     </FrameLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="6dp"
         android:orientation="horizontal">
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/left_click"
             style="@style/Widget.TheKVM.Button"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:text="@string/left_click" />
 
@@ -116,17 +133,18 @@
             android:id="@+id/right_click"
             style="@style/Widget.TheKVM.ButtonOutlined"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="6dp"
             android:layout_weight="1"
             android:text="@string/right_click" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/rotate"
             style="@style/Widget.TheKVM.ButtonOutlined"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
             android:contentDescription="@string/accessibility_rotation"
             android:text="@string/rotate" />
     </LinearLayout>
@@ -141,7 +159,7 @@
             android:id="@+id/prev_computer"
             style="@style/Widget.TheKVM.ButtonOutlined"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:text="@string/prev_computer" />
 
@@ -149,8 +167,8 @@
             android:id="@+id/next_computer"
             style="@style/Widget.TheKVM.ButtonOutlined"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="6dp"
             android:layout_weight="1"
             android:text="@string/next_computer" />
     </LinearLayout>
@@ -175,15 +193,17 @@
                 android:layout_height="wrap_content"
                 android:imeOptions="actionSend|flagNoExtractUi"
                 android:inputType="textNoSuggestions|textVisiblePassword"
-                android:maxLines="1" />
+                android:maxLines="1"
+                android:minHeight="48dp" />
         </com.google.android.material.textfield.TextInputLayout>
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/send"
             style="@style/Widget.TheKVM.Button"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="0.35"
             android:text="@string/send" />
     </LinearLayout>
 </LinearLayout>

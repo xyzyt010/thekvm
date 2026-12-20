@@ -54,4 +54,8 @@
     <string name="rotate">Rotate</string>
     <string name="ok">OK</string>
     <string name="accessibility_rotation">Rotate the trackpad</string>
+    <string name="orientation_caption">Trackpad orientation</string>
+    <string name="orientation_degrees">%1$d°</string>
+    <string name="accessibility_orientation">Trackpad orientation: %1$d degrees</string>
+    <string name="accessibility_orientation_initial">Trackpad orientation: 0 degrees</string>
 </resources>

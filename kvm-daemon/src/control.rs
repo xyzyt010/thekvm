@@ -1467,6 +1467,8 @@ where
             fingerprint_hex,
             pointer,
             scroll,
+            pointer_fine,
+            scroll_fine,
             revision,
         } => {
             if !is_fingerprint(&fingerprint_hex) {
@@ -1476,18 +1478,24 @@ where
             } else {
                 let fingerprint_hex = fingerprint_hex.to_ascii_lowercase();
                 let mut book = peers.write().await;
-                let (cur_pointer, cur_scroll, cur_revision) =
-                    book.peer_speeds(&fingerprint_hex).unwrap_or((
-                        kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
-                        kvm_protocol::pairing::SPEED_STEP_NEUTRAL,
+                let (cur_pointer_fine, cur_scroll_fine, cur_revision) =
+                    book.peer_speeds_fine(&fingerprint_hex).unwrap_or((
+                        kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
+                        kvm_protocol::pairing::SPEED_FINE_NEUTRAL,
                         0,
                     ));
+                let pointer_fine = pointer_fine
+                    .or_else(|| pointer.map(kvm_protocol::pairing::speed_fine_from_step))
+                    .unwrap_or(cur_pointer_fine);
+                let scroll_fine = scroll_fine
+                    .or_else(|| scroll.map(kvm_protocol::pairing::speed_fine_from_step))
+                    .unwrap_or(cur_scroll_fine);
                 let effective_revision = revision
                     .unwrap_or_else(|| crate::service::speeds_now_revision().max(cur_revision + 1));
-                match book.set_peer_speeds(
+                match book.set_peer_speeds_fine(
                     &fingerprint_hex,
-                    pointer.unwrap_or(cur_pointer),
-                    scroll.unwrap_or(cur_scroll),
+                    pointer_fine,
+                    scroll_fine,
                     effective_revision,
                 ) {
                     Ok(applied) => {
@@ -1497,8 +1505,8 @@ where
                                 &data_dir,
                                 &format!(
                                     "peer-speeds fingerprint={fingerprint_hex} pointer={} scroll={} revision={effective_revision}",
-                                    pointer.unwrap_or(cur_pointer),
-                                    scroll.unwrap_or(cur_scroll),
+                                    pointer_fine,
+                                    scroll_fine,
                                 ),
                             );
                         }

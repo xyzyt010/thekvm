@@ -22,6 +22,7 @@ public final class AppState {
     public final float pointerSpeed;
     public final float scrollSpeed;
     public final boolean naturalScroll;
+    /** Trackpad rotation in quarter turns: 0=0°, 1=90°, 2=180°, 3=270°. */
     public final int rotation;
     public final boolean pasteMode;
     /** Typed-text ack: seq changes once per desktop verdict. */

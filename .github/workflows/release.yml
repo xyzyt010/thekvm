@@ -118,7 +118,8 @@ jobs:
              packaging/linux/thekvm.conf packaging/linux/thekvmd.service \
              packaging/linux/thekvm-agent.service packaging/linux/thekvm-agent-user.service \
              packaging/linux/purge-thekvm.sh packaging/linux/thekvm.png \
-             packaging/linux/thekvm-ui.desktop LICENSE README.md "$STAGE/"
+             packaging/linux/thekvm-ui.desktop packaging/linux/thekvm-ui-autostart.desktop \
+             LICENSE README.md "$STAGE/"
           tar czf "$STAGE.tar.gz" "$STAGE"
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -224,7 +225,8 @@ jobs:
              packaging/linux/thekvm.conf packaging/linux/thekvmd.service \
              packaging/linux/thekvm-agent.service packaging/linux/thekvm-agent-user.service \
              packaging/linux/purge-thekvm.sh packaging/linux/thekvm.png \
-             packaging/linux/thekvm-ui.desktop LICENSE README.md "$STAGE/"
+             packaging/linux/thekvm-ui.desktop packaging/linux/thekvm-ui-autostart.desktop \
+             LICENSE README.md "$STAGE/"
           tar czf "$STAGE.tar.gz" "$STAGE"
       - name: Upload Linux ARM64 artifacts
         uses: actions/upload-artifact@v4
@@ -236,6 +238,8 @@ jobs:
 
   windows-arm64:
     name: Windows ARM64
+    # GitHub-hosted Windows 11 ARM64 runner (public preview; requires
+    # repository/plan access, otherwise use a self-hosted ARM64 runner).
     runs-on: windows-11-arm
     steps:
       - name: Check out source

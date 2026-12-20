@@ -49,16 +49,23 @@ pub enum ControlRequest {
         #[serde(default)]
         address: Option<String>,
     },
-    /// Set one peer's pointer/scroll speed sliders (1..=10 each;
-    /// omitted fields keep their current values). Applies
-    /// last-writer-wins against the peer book and, for a live
-    /// episode, is forwarded to the other machine by the daemon.
+    /// Set one peer's pointer/scroll speed sliders (legacy 1..=10 steps
+    /// and/or fine hundredths 20..=400; omitted fields keep their current
+    /// values). Applies last-writer-wins against the peer book and, for a
+    /// live episode, is forwarded to the other machine by the daemon.
     SetPeerSpeeds {
         fingerprint_hex: String,
         #[serde(default)]
         pointer: Option<u8>,
         #[serde(default)]
         scroll: Option<u8>,
+        /// Fine pointer multiplier in hundredths (100 = 1.00x); takes
+        /// precedence over `pointer` when present.
+        #[serde(default)]
+        pointer_fine: Option<u16>,
+        /// Fine scroll multiplier in hundredths.
+        #[serde(default)]
+        scroll_fine: Option<u16>,
         /// Explicit revision for adoption writes (the other machine's
         /// winning values); omitted for a fresh local slider change,
         /// which stamps wall-clock-now.

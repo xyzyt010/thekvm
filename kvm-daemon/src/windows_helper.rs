@@ -892,6 +892,9 @@ impl ServiceCaptureProxy {
                 Ok((mut stream, address)) => {
                     stream.set_nodelay(true)?;
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    // A wedged helper must never park the service/UI child
+                    // in set_exclusive/warp while suppression is held.
+                    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
                     let received = read_ipc_frame(&mut stream)
                         .context("read capture helper authentication")?;
                     if received != token.as_bytes() {
@@ -1002,12 +1005,37 @@ impl ServiceCaptureProxy {
             .unwrap_or(true)
     }
 
+    /// Send one command frame to every live helper stream, pruning dead
+    /// ones. Succeeds when at least one helper received the frame: a dead
+    /// Winlogon helper must never prevent SetExclusive(false) from reaching
+    /// the live Default helper (that left suppression armed locally after a
+    /// secure-desktop helper exited).
+    fn send_command(&mut self, payload: &[u8], context: &str) -> Result<usize> {
+        let mut dead = Vec::new();
+        let mut sent = 0usize;
+        for (index, stream) in self.command_streams.iter_mut().enumerate() {
+            match write_ipc_frame(stream, payload) {
+                Ok(()) => sent += 1,
+                Err(_) => dead.push(index),
+            }
+        }
+        for index in dead.into_iter().rev() {
+            tracing::warn!(
+                context,
+                "Windows capture helper command stream failed; dropping it"
+            );
+            self.command_streams.remove(index);
+        }
+        if sent == 0 {
+            bail!("{context}: all Windows capture helpers are gone");
+        }
+        Ok(sent)
+    }
+
     pub fn set_exclusive(&mut self, enabled: bool) -> Result<()> {
         let message = serde_json::to_vec(&HelperMessage::SetExclusive(enabled))?;
-        for stream in &mut self.command_streams {
-            write_ipc_frame(stream, &message).context("set Windows capture exclusivity")?;
-        }
-        Ok(())
+        self.send_command(&message, "set Windows capture exclusivity")
+            .map(|_| ())
     }
 
     /// Warp the visible cursor on the helpers (LOCAL logical px).
@@ -1018,9 +1046,7 @@ impl ServiceCaptureProxy {
     /// never the drive state.
     pub fn warp_cursor(&mut self, x: u32, y: u32) {
         if let Ok(message) = serde_json::to_vec(&HelperMessage::WarpCursor { x, y }) {
-            for stream in &mut self.command_streams {
-                let _ = write_ipc_frame(stream, &message);
-            }
+            let _ = self.send_command(&message, "warp Windows helper cursor");
         }
     }
 }
@@ -2090,11 +2116,16 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
             prev_exclusive = exclusive.load(std::sync::atomic::Ordering::Acquire);
             was_input_owner = owns_now;
             if takeover_released {
-                // Native input owns this desktop now: drop the event that
-                // crossed the flip instead of forwarding it to the peer,
-                // and forward nothing further until a fresh drive arms
-                // suppression again.
-                continue;
+                // Native input owns this desktop now. Exit and close the
+                // stream instead of idling forever: the controller sees
+                // HelpersClosed/disconnect, drops its cached exclusive
+                // state, clears held controls and respawns helpers, which
+                // also lets the next drive re-arm suppression cleanly.
+                tracing::warn!(
+                    desktop,
+                    "capture helper exiting after secure desktop takeover"
+                );
+                break;
             }
             // Relay before the desktop gate and before the Input frame:
             // ordering on this one stream is what lets the consumer apply
@@ -2207,7 +2238,7 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                     // ends us via EOF on the command stream.
                     stalled_sends += 1;
                     exclusive.store(false, std::sync::atomic::Ordering::Release);
-                    kvm_platform::capture::set_exclusive(false);
+                    kvm_platform::capture::force_release_local_input();
                     let due = last_stall_warn
                         .map(|when| when.elapsed() > std::time::Duration::from_secs(30))
                         .unwrap_or(true);
@@ -2215,10 +2246,16 @@ pub fn run_capture_helper(port: u16, token: &str, desktop: &str) -> Result<()> {
                         last_stall_warn = Some(std::time::Instant::now());
                         tracing::warn!(
                             stalled_sends,
-                            "service stopped draining capture pipe; released local suppression (service task may be wedged)"
+                            "service stopped draining capture pipe; released local suppression and closing helper so the controller re-arms cleanly"
                         );
                     }
-                    continue;
+                    // Close rather than retrying silently: the controller
+                    // still believes SetExclusive(true) was applied, so
+                    // staying alive would forward without local suppression
+                    // (or, once the service drains, look exclusive while
+                    // not). Closing makes the backend fail and rebuild.
+                    return Err(error)
+                        .context("service stopped draining capture pipe; closed capture helper");
                 }
                 Err(error) => {
                     return Err(error).context("send captured Windows input");

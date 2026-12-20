@@ -42,6 +42,9 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
         // Per-desktop auto-calibration input: live pad size in dp.
         binding.trackpad.setPadSizeListener((wDp, hDp) ->
                 Native.nativeSetPadSize(wDp, hDp));
+        // Initialize the orientation strip immediately; repeated state
+        // snapshots with the same rotation are ignored by the view.
+        binding.orientationIndicator.setTrackpadRotation(NativeBridge.get().state().rotation);
 
         binding.leftClick.setOnClickListener(v -> Native.nativeClick(0));
         binding.rightClick.setOnClickListener(v -> Native.nativeClick(1));
@@ -154,6 +157,7 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
                 }
             }
         }
+        binding.orientationIndicator.setTrackpadRotation(state.rotation);
         binding.connectedName.setText(
                 state.connectedName.isEmpty() ? getString(R.string.nav_trackpad) : state.connectedName);
         String status = state.status;

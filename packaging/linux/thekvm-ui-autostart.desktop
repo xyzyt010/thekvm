@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=TheKVM
+GenericName=Cross-OS keyboard/mouse sharing
+Comment=Pair and control nearby machines with one keyboard and mouse
+# Login-autostart entry: only launch on the physical :0 seat or a real
+# Wayland session (keeps virtual KasmVNC/Xvnc :1 sessions from spawning a
+# competing UI/clipboard relay). The same guard is written by the UI's
+# own per-user autostart toggles.
+Exec=sh -c 'case "$DISPLAY" in :0|:0.0) exec /usr/bin/kvm-ui ;; *) [ -n "$WAYLAND_DISPLAY" ] && exec /usr/bin/kvm-ui ;; esac'
+Icon=thekvm
+Terminal=false
+Categories=Network;Utility;
+Keywords=kvm;keyboard;mouse;synergy;deskflow;
+X-GNOME-Autostart-enabled=true

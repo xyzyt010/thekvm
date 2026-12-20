@@ -31,6 +31,28 @@ mod linux_uinput {
     const BTN_SIDE: u16 = 0x113;
     const BTN_EXTRA: u16 = 0x114;
 
+    /// Minimum spacing between a button release and the next press of the
+    /// same button on the receiver's uinput mouse.
+    ///
+    /// Xorg/wayland libinput applies button-debounce filtering to virtual
+    /// mice (libinput 1.25 on Ubuntu 24.04 still does; only 1.29.2+ excludes
+    /// virtual devices). Touchpad tap-to-click with tap-and-drag emits the
+    /// release of tap N immediately followed by the press of tap N+1 — zero
+    /// gap — and libinput's bounce filter merges that release+press pair
+    /// into one long press. The user sees the first double-click work and
+    /// every later one disappear. Separating the pair by a few tens of ms
+    /// keeps both clicks while staying far below the 400 ms double-click
+    /// window (physical tap holds are ~180 ms).
+    const RELEASE_PRESS_GUARD: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// Remaining wait needed before emitting a press that follows a release
+    /// of the same button. Pure so the debounce guard is unit-tested.
+    fn release_press_guard_wait(since_release: std::time::Duration) -> Option<std::time::Duration> {
+        RELEASE_PRESS_GUARD
+            .checked_sub(since_release)
+            .filter(|wait| !wait.is_zero())
+    }
+
     const UI_SET_EVBIT: IoctlRequest = 0x4004_5564;
     const UI_SET_KEYBIT: IoctlRequest = 0x4004_5565;
     const UI_SET_RELBIT: IoctlRequest = 0x4004_5566;
@@ -111,6 +133,10 @@ mod linux_uinput {
         /// The touch-unavailable journal line fires once per process,
         /// never per event (every later pinch degrades silently).
         touch_warned: bool,
+        /// Last button release (uinput code, instant): a same-button press
+        /// arriving inside libinput's debounce window is spaced out by
+        /// RELEASE_PRESS_GUARD so libinput cannot merge two clicks into one.
+        last_button_release: Option<(u16, std::time::Instant)>,
     }
 
     static SHARED_UINPUT: std::sync::OnceLock<std::sync::Mutex<Option<RawUinputDevice>>> =
@@ -308,6 +334,7 @@ mod linux_uinput {
                 touch: None,
                 touch_anchor: (0, 0),
                 touch_warned: false,
+                last_button_release: None,
             })
         }
 
@@ -350,6 +377,20 @@ mod linux_uinput {
                     // StateSync/release_all heals any divergence at
                     // episode boundaries, which is where a phantom edge
                     // would otherwise come from.
+                    if pressed {
+                        if let Some((last_code, released_at)) = self.last_button_release {
+                            if last_code == code {
+                                if let Some(wait) =
+                                    release_press_guard_wait(released_at.elapsed())
+                                {
+                                    std::thread::sleep(wait);
+                                }
+                            }
+                        }
+                        self.last_button_release = None;
+                    } else {
+                        self.last_button_release = Some((code, std::time::Instant::now()));
+                    }
                     Self::emit(&mut self.mouse, EV_KEY, code, i32::from(pressed))
                         .map_err(io_error)?;
                     if pressed {
@@ -794,6 +835,7 @@ mod linux_uinput {
             }
             self.pressed_keys.clear();
             self.pressed_buttons.clear();
+            self.last_button_release = None;
             if let Some(error) = first_error {
                 return Err(error);
             }
@@ -1648,6 +1690,25 @@ mod linux_uinput {
             // Degenerate spans map to the origin instead of dividing by 0.
             assert_eq!(abs_pointer_unit(100, 0), 0);
             assert_eq!(abs_pointer_unit(100, 1), 0);
+        }
+
+        #[test]
+        fn release_press_guard_spaces_back_to_back_clicks() {
+            use super::release_press_guard_wait;
+            use std::time::Duration;
+            // Zero-gap release+press (touchpad tap-and-drag): wait full guard.
+            assert_eq!(
+                release_press_guard_wait(Duration::ZERO),
+                Some(Duration::from_millis(50))
+            );
+            // Partially elapsed window: only the remainder is waited.
+            assert_eq!(
+                release_press_guard_wait(Duration::from_millis(20)),
+                Some(Duration::from_millis(30))
+            );
+            // Already outside the libinput debounce window: no delay.
+            assert_eq!(release_press_guard_wait(Duration::from_millis(50)), None);
+            assert_eq!(release_press_guard_wait(Duration::from_millis(120)), None);
         }
 
         #[test]
@@ -2994,7 +3055,7 @@ mod win32_inject {
             0x50 => (0x4b, true),
             0x51 => (0x50, true),
             0x52 => (0x48, true),
-            0x53 => (0x45, false),
+            0x53 => (0x45, true), // NumLock: extended E0 45 (Pause goes via VK path)
             0x54 => (0x35, true),
             0x55 => (0x37, false),
             0x56 => (0x4a, false),

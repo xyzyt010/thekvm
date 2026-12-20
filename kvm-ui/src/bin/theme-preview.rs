@@ -52,8 +52,8 @@ fn main() {
             is_android: false,
             connected: true,
             active: true,
-            pointer_speed: 7,
-            scroll_speed: 4,
+            pointer_speed: 1.4,
+            scroll_speed: 0.8,
         },
         TrustedPeer {
             name: SharedString::from("android-controller"),
@@ -63,8 +63,8 @@ fn main() {
             is_android: true,
             connected: false,
             active: false,
-            pointer_speed: 5,
-            scroll_speed: 5,
+            pointer_speed: 1.0,
+            scroll_speed: 1.0,
         },
     ])));
     ui.set_grid_peers(ModelRc::new(VecModel::from(vec![

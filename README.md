@@ -37,9 +37,11 @@ verified against `SHA256SUMS.txt`):
 curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash
 ```
 
-Native sources: [`thekvm.spec`](thekvm.spec) (Fedora family) ·
-[`PKGBUILD`](PKGBUILD) (Arch). Log out and back in once on Linux so the
-`thekvm`/`input` groups apply.
+Native sources: [`thekvm.spec`](thekvm.spec) (Fedora/RHEL/openSUSE) ·
+[`PKGBUILD`](PKGBUILD) (Arch) ·
+[`packaging/gentoo/thekvm-0.9.99.ebuild`](packaging/gentoo/thekvm-0.9.99.ebuild)
+(Gentoo). Log out and back in once on Linux so the `thekvm`/`input` groups
+apply.
 
 **Android** — sideload `TheKVM-Android-Material3.apk` from the release.
 
@@ -70,13 +72,18 @@ supported — use copy/paste.
 | Debian / Ubuntu / Mint | x86_64, ARM64 | `.deb` via one-paste installer |
 | Fedora / RHEL / openSUSE | x86_64, ARM64 | one-paste tarball, or `thekvm.spec` |
 | Arch Linux | x86_64, ARM64 | one-paste tarball, or `PKGBUILD` |
-| Gentoo / Void / Alpine | x86_64, ARM64 | one-paste tarball installer |
+| Gentoo | x86_64, ARM64 | source ebuild (or one-paste tarball) |
+| Void / Alpine | x86_64, ARM64 | one-paste tarball installer |
 | FreeBSD | x86_64 | source + rc.d template (experimental) |
 | Android | arm64-v8a, x86_64 | sideload APK |
 
-Linux binaries target glibc 2.39+ (Ubuntu 24.04 / Mint 22 and newer);
-the `.deb` declares `libc6 >= 2.34`. X11 sessions use XInput2/evdev;
-Wayland uses the input-capture portal with an evdev fallback.
+Linux binaries target glibc 2.39+ (Ubuntu 24.04 / Mint 22 / Debian 13 and
+newer); the `.deb` declares `libc6 >= 2.39` (older glibc distros need a
+source build). X11 sessions use XInput2/evdev; Wayland uses the
+input-capture portal with an evdev fallback. Native packages ship systemd
+units (OpenRC-only/alpine-default setups need manual service management),
+and full per-distro/arch validation status is in
+[`docs/PLATFORM-SUPPORT.md`](docs/PLATFORM-SUPPORT.md).
 
 ## Architecture
 
@@ -103,7 +110,8 @@ kvm-daemon status         # local control endpoint query
 ```
 
 Full user guide: [`dist/README.md`](dist/README.md) · Design notes,
-audit and acceptance records: [`docs/`](docs/) ·
+audit and acceptance records: [`docs/`](docs/) · Input diagnostics and
+log collection: [`docs/INPUT-DIAGNOSTICS.md`](docs/INPUT-DIAGNOSTICS.md) ·
 [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
 ## License
