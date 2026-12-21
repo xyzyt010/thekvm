@@ -26,14 +26,14 @@ android-app/                         Gradle project (AGP 9, compileSdk 36)
   app/src/main/AndroidManifest.xml
   app/src/main/res/                  Material 3 theme, colors, layouts, icons
   app/src/main/java/dev/thekvm/app/
-    Native.java                      the 16 JNI entry points
+    Native.java                      the JNI entry points
     NativeBridge.java                JSON snapshot fan-out to the main thread
     AppState.java / Device.java      parsed engine state
     TheKvmApp.java                   calls nativeInit once per process
     MainActivity.java                bottom-bar host, follows the engine phase
     DevicesFragment/Adapter          discovered + remembered computers
     TrackpadFragment/TrackpadView    gesture surface + clicks + typing
-    SettingsFragment                 pointer/scroll speed, natural scroll, paste, rotation
+    SettingsFragment                 pointer/scroll speed, natural scroll, paste
 
 kvm-android-jni/                     Rust cdylib (the JNI engine)
   src/lib.rs                         UI-agnostic controller ported from kvm-android

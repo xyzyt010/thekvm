@@ -107,6 +107,323 @@ mod linux_uinput {
         bytes
     }
 
+    /// Convert one scalar from a typed string to the X11 keysym that
+    /// produces it. Control characters with keysyms (Return/Tab/Backspace)
+    /// map to those; CR is skipped because CRLF text would otherwise emit
+    /// two Returns.
+    fn x11_keysym_for_char(ch: char) -> Option<u32> {
+        match ch {
+            '\r' => None,
+            '\n' => Some(0xFF0D),
+            '\t' => Some(0xFF09),
+            '\u{8}' => Some(0xFF08),
+            _ => {
+                let codepoint = ch as u32;
+                Some(if codepoint < 0x100 {
+                    codepoint
+                } else {
+                    0x0100_0000 | codepoint
+                })
+            }
+        }
+    }
+
+    /// How long a scratch-keycode remap stays in place after its key
+    /// event is sent. The X server delivers only the keycode; the focused
+    /// client translates it to a keysym when its event loop runs. Holding
+    /// the map for this long lets that translation happen before the next
+    /// remap (or the restore) can change what the keycode means.
+    const X11_SCRATCH_SETTLE_MS: u64 = 45;
+
+    /// Build lookup tables from the server's current keyboard mapping for
+    /// one layout group (group columns are two levels per group: base and
+    /// Shift). Returns (unshifted, shifted, Shift keycode, scratch keycode).
+    /// Pure so the key planning is unit-tested on any platform.
+    fn x11_build_key_lookup(
+        keysyms: &[u32],
+        per_keycode: usize,
+        min_keycode: u8,
+        max_keycode: u8,
+        active_group: usize,
+    ) -> (
+        std::collections::HashMap<u32, u8>,
+        std::collections::HashMap<u32, u8>,
+        Option<u8>,
+        u8,
+    ) {
+        let mut unshifted = std::collections::HashMap::new();
+        let mut shifted = std::collections::HashMap::new();
+        let mut shift_keycode = None;
+        let mut scratch_keycode = None;
+        if per_keycode == 0 {
+            return (unshifted, shifted, shift_keycode, 250);
+        }
+        let level_base = if active_group * 2 < per_keycode {
+            active_group * 2
+        } else {
+            0
+        };
+        let keycodes = min_keycode..=max_keycode;
+        for keycode in keycodes {
+            let offset = usize::from(keycode - min_keycode) * per_keycode;
+            let Some(slice) = keysyms.get(offset..offset + per_keycode) else {
+                continue;
+            };
+            if slice.iter().all(|sym| *sym == 0) {
+                if scratch_keycode.is_none() && keycode >= 200 {
+                    scratch_keycode = Some(keycode);
+                }
+                continue;
+            }
+            let base_sym = slice.get(level_base).copied().unwrap_or(0);
+            let shift_sym = slice.get(level_base + 1).copied().unwrap_or(0);
+            if base_sym == 0xFFE1 && shift_keycode.is_none() {
+                shift_keycode = Some(keycode);
+            }
+            if base_sym != 0 {
+                unshifted.entry(base_sym).or_insert(keycode);
+            }
+            if shift_sym != 0 && shift_sym != base_sym {
+                shifted.entry(shift_sym).or_insert(keycode);
+            }
+        }
+        // Keycode 250 is the conventional spare on PC layouts; prefer an
+        // all-NoSymbol keycode so a temporary remap never shadows a real
+        // key. If the layout has no spare in the high range, reuse 250
+        // (its original mapping is saved and restored regardless).
+        let scratch_keycode = scratch_keycode
+            .or_else(|| ((200..=255).contains(&250) && min_keycode <= 250 && max_keycode >= 250).then_some(250))
+            .or_else(|| {
+                (min_keycode..=max_keycode).rev().find(|keycode| {
+                    let offset = usize::from(*keycode - min_keycode) * per_keycode;
+                    keysyms
+                        .get(offset..offset + per_keycode)
+                        .is_some_and(|slice| slice.iter().all(|sym| *sym == 0))
+                })
+            })
+            .unwrap_or(max_keycode);
+        (unshifted, shifted, shift_keycode, scratch_keycode)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x11_fake_key(
+        connection: &x11rb::rust_connection::RustConnection,
+        keycode: u8,
+        pressed: bool,
+    ) -> Result<(), PlatformError> {
+        use x11rb::protocol::xtest::fake_input;
+        let event_type = if pressed { 2 } else { 3 };
+        fake_input(connection, event_type, keycode, 0, 0, 0, 0, 0)
+            .map_err(|error| PlatformError::Uinput(format!("X11 key event: {error}")))?
+            .check()
+            .map_err(|error| PlatformError::Uinput(format!("X11 key event: {error}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x11_type_text(
+        connection: &x11rb::rust_connection::RustConnection,
+        text: &str,
+    ) -> Result<(), PlatformError> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xkb::{ConnectionExt as XkbConnectionExt, ID};
+        use x11rb::protocol::xproto::ConnectionExt as Xproto;
+
+        let (min_keycode, max_keycode) = {
+            let setup = connection.setup();
+            (setup.min_keycode, setup.max_keycode)
+        };
+        let count = (u16::from(max_keycode) - u16::from(min_keycode) + 1).min(255) as u8;
+        let mapping = connection
+            .get_keyboard_mapping(min_keycode, count)
+            .map_err(|error| PlatformError::Uinput(format!("X11 keymap query: {error}")))?
+            .reply()
+            .map_err(|error| PlatformError::Uinput(format!("X11 keymap reply: {error}")))?;
+        let per_keycode = usize::from(mapping.keysyms_per_keycode);
+        if per_keycode == 0 {
+            return Err(PlatformError::Uinput("X11 keymap has zero keysyms per keycode".into()));
+        }
+
+        // Active XKB group + Caps Lock state: typing the user's text must
+        // not flip case or use the wrong layout group.
+        let mut active_group = 0usize;
+        let mut caps_lock = false;
+        if let Ok(cookie) = connection.xkb_use_extension(1, 0) {
+            if cookie.reply().is_ok() {
+                if let Ok(cookie) = connection.xkb_get_state(u16::from(ID::USE_CORE_KBD)) {
+                    if let Ok(state) = cookie.reply() {
+                        active_group = usize::from(u8::from(state.group)).min(3);
+                        caps_lock = (u16::from(state.locked_mods) & 0x02) != 0;
+                    }
+                }
+            }
+        }
+
+        let (unshifted, shifted, shift_keycode, scratch_keycode) = x11_build_key_lookup(
+            &mapping.keysyms,
+            per_keycode,
+            min_keycode,
+            max_keycode,
+            active_group,
+        );
+        let scratch_slice = {
+            let offset = usize::from(scratch_keycode.saturating_sub(min_keycode)) * per_keycode;
+            mapping
+                .keysyms
+                .get(offset..offset + per_keycode)
+                .map(|slice| slice.to_vec())
+        };
+
+        let mut shift_held = false;
+        let mut scratch_dirty = false;
+        let mut scratch_settle_pending = false;
+        let mut scratch_err: Option<PlatformError> = None;
+
+        let typing: Result<(), PlatformError> = (|| {
+            for ch in text.chars() {
+                let Some(keysym) = x11_keysym_for_char(ch) else {
+                    continue;
+                };
+                let direct = unshifted
+                    .get(&keysym)
+                    .copied()
+                    .map(|keycode| (keycode, false))
+                    .or_else(|| {
+                        shift_keycode.and_then(|_| {
+                            shifted.get(&keysym).copied().map(|keycode| (keycode, true))
+                        })
+                    });
+                if let Some((keycode, needs_shift)) = direct {
+                    if scratch_settle_pending {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            X11_SCRATCH_SETTLE_MS,
+                        ));
+                        scratch_settle_pending = false;
+                    }
+                    // Caps Lock inverts Shift for alphabetic keysyms.
+                    let alpha = (0x41..=0x5A).contains(&keysym)
+                        || (0x61..=0x7A).contains(&keysym)
+                        || ((0xC0..=0xFF).contains(&keysym)
+                            && keysym != 0xD7
+                            && keysym != 0xF7);
+                    let effective_shift = needs_shift ^ (caps_lock && alpha);
+                    if effective_shift != shift_held {
+                        if let Some(shift_code) = shift_keycode {
+                            x11_fake_key(connection, shift_code, effective_shift)?;
+                            shift_held = effective_shift;
+                        }
+                    }
+                    x11_fake_key(connection, keycode, true)?;
+                    if let Err(error) = x11_fake_key(connection, keycode, false) {
+                        let _ = x11_fake_key(connection, keycode, false);
+                        return Err(error);
+                    }
+                    continue;
+                }
+
+                // Character not present in the active layout: fall back to
+                // a temporary scratch-keycode remap, with a settle delay
+                // before and after so the focused client translates its
+                // keycode while the keysym is still mapped.
+                if scratch_settle_pending {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        X11_SCRATCH_SETTLE_MS,
+                    ));
+                    scratch_settle_pending = false;
+                }
+                if shift_held {
+                    if let Some(shift_code) = shift_keycode {
+                        x11_fake_key(connection, shift_code, false)?;
+                    }
+                    shift_held = false;
+                }
+                let fill = vec![keysym; per_keycode];
+                connection
+                    .change_keyboard_mapping(
+                        1,
+                        scratch_keycode,
+                        per_keycode as u8,
+                        &fill,
+                    )
+                    .map_err(|error| PlatformError::Uinput(format!("X11 keymap change: {error}")))?;
+                scratch_dirty = true;
+                connection
+                    .flush()
+                    .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
+                connection
+                    .get_input_focus()
+                    .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
+                    .reply()
+                    .map_err(|error| PlatformError::Uinput(format!("X11 sync reply: {error}")))?;
+                x11_fake_key(connection, scratch_keycode, true)?;
+                if let Err(error) = x11_fake_key(connection, scratch_keycode, false) {
+                    let _ = x11_fake_key(connection, scratch_keycode, false);
+                    return Err(error);
+                }
+                connection
+                    .flush()
+                    .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
+                scratch_settle_pending = true;
+            }
+            if shift_held {
+                if let Some(shift_code) = shift_keycode {
+                    x11_fake_key(connection, shift_code, false)?;
+                }
+            }
+            if scratch_settle_pending {
+                std::thread::sleep(std::time::Duration::from_millis(X11_SCRATCH_SETTLE_MS));
+            }
+            if scratch_dirty {
+                if let Some(original) = scratch_slice.as_deref() {
+                    connection
+                        .change_keyboard_mapping(
+                            1,
+                            scratch_keycode,
+                            per_keycode as u8,
+                            original,
+                        )
+                        .map_err(|error| {
+                            PlatformError::Uinput(format!("X11 keymap restore: {error}"))
+                        })?;
+                }
+                connection
+                    .flush()
+                    .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))?;
+                if let Ok(cookie) = connection.get_input_focus() {
+                    if let Err(error) = cookie.reply() {
+                        scratch_err = Some(PlatformError::Uinput(format!(
+                            "X11 restore sync reply: {error}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        // Best-effort cleanup if typing failed mid-way.
+        if typing.is_err() {
+            if shift_held {
+                if let Some(shift_code) = shift_keycode {
+                    let _ = x11_fake_key(connection, shift_code, false);
+                }
+            }
+            if scratch_dirty {
+                if let Some(original) = scratch_slice.as_deref() {
+                    let _ = connection.change_keyboard_mapping(
+                        1,
+                        scratch_keycode,
+                        per_keycode as u8,
+                        original,
+                    );
+                    let _ = connection.flush();
+                }
+            }
+        }
+        match typing {
+            Ok(()) => scratch_err.map_or(Ok(()), Err),
+            Err(error) => Err(error),
+        }
+    }
+
     struct RawUinputDevice {
         mouse: File,
         keyboard: File,
@@ -523,14 +840,20 @@ mod linux_uinput {
 
             #[cfg(target_os = "linux")]
             {
-                use x11rb::connection::Connection;
-                use x11rb::protocol::xproto::ConnectionExt as Xproto;
-                use x11rb::protocol::xtest::{fake_input, ConnectionExt as Xtest};
-
-                // The scratch-keycode remap below is process-global: two
-                // sessions typing at once would interleave remap/press/
-                // restore and type each other's characters. Serialise
-                // whole texts (typing is short; correctness wins).
+                // Typing uses XTEST with the keyboard's EXISTING keysyms
+                // wherever the active layout already provides the character
+                // (Shift toggled for the shifted level). The old path
+                // remapped a single scratch keycode (250) per character and
+                // sent press+release immediately. X11 delivers only the
+                // keycode to the focused client, and the client looks up
+                // the keysym later when its event loop drains the queue —
+                // so fast remaps typed whatever keysym keycode 250 held by
+                // the time the app read the event ("destroy" became
+                // "dsrryeedd"). Existing keycodes are immutable mapping-wise
+                // and always translate exactly. Only characters absent from
+                // the layout fall back to a scratch remap, held for a
+                // settle delay so the client can translate before the next
+                // remap/restore.
                 static SEND_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
                     std::sync::OnceLock::new();
                 let _send_guard = SEND_LOCK
@@ -596,101 +919,7 @@ mod linux_uinput {
                         return Ok(());
                     }
                 };
-                // Keycodes 250+ are outside the normal PC keyboard range and
-                // are conventionally free for temporary remaps.
-                let keycode: u8 = 250;
-                let original = match connection.get_keyboard_mapping(keycode, 1) {
-                    Ok(cookie) => cookie.reply().map_err(|error| {
-                        PlatformError::Uinput(format!("X11 keymap reply: {error}"))
-                    })?,
-                    Err(error) => {
-                        return Err(PlatformError::Uinput(format!("X11 keymap query: {error}")))
-                    }
-                };
-                // Type into a result first so the scratch keycode is
-                // ALWAYS restored — a mid-text failure used to strand
-                // keycode 250 remapped to the last character's keysym.
-                let typing: Result<(), PlatformError> = (|| {
-                    for ch in text.chars() {
-                        let codepoint = ch as u32;
-                        let keysym = if codepoint < 0x100 {
-                            codepoint
-                        } else {
-                            0x0100_0000 | codepoint
-                        };
-                        connection
-                            .change_keyboard_mapping(1, keycode, 1, &[keysym])
-                            .map_err(|error| {
-                                PlatformError::Uinput(format!("X11 keymap change: {error}"))
-                            })?;
-                        connection.flush().map_err(|error| {
-                            PlatformError::Uinput(format!("X11 flush: {error}"))
-                        })?;
-                        // Round-trip until the remap is applied server-side
-                        // BEFORE the fake key press: without this sync a fast
-                        // press can still carry the scratch keycode's OLD
-                        // keysym and type the wrong character.
-                        connection
-                            .get_input_focus()
-                            .map_err(|error| PlatformError::Uinput(format!("X11 sync: {error}")))?
-                            .reply()
-                            .map_err(|error| {
-                                PlatformError::Uinput(format!("X11 sync reply: {error}"))
-                            })?;
-                        // X11 event types 2 = KeyPress, 3 = KeyRelease.
-                        match fake_input(&connection, 2, keycode, 0, 0, 0, 0, 0) {
-                            Ok(cookie) => cookie.check().map_err(|error| {
-                                PlatformError::Uinput(format!("X11 key press: {error}"))
-                            })?,
-                            Err(error) => {
-                                return Err(PlatformError::Uinput(format!(
-                                    "X11 key press: {error}"
-                                )))
-                            }
-                        }
-                        match fake_input(&connection, 3, keycode, 0, 0, 0, 0, 0) {
-                            Ok(cookie) => cookie.check().map_err(|error| {
-                                PlatformError::Uinput(format!("X11 key release: {error}"))
-                            })?,
-                            Err(error) => {
-                                return Err(PlatformError::Uinput(format!(
-                                    "X11 key release: {error}"
-                                )))
-                            }
-                        }
-                        // Flush press+release before the next character
-                        // remaps the scratch keycode, so the pair can never
-                        // be re-read under the following character's keysym.
-                        connection.flush().map_err(|error| {
-                            PlatformError::Uinput(format!("X11 flush: {error}"))
-                        })?;
-                    }
-                    Ok(())
-                })();
-                let restore = connection
-                    .change_keyboard_mapping(
-                        1,
-                        keycode,
-                        original.keysyms_per_keycode,
-                        &original.keysyms,
-                    )
-                    .map_err(|error| {
-                        PlatformError::Uinput(format!("X11 keymap restore: {error}"))
-                    })
-                    .and_then(|_| {
-                        connection
-                            .flush()
-                            .map_err(|error| PlatformError::Uinput(format!("X11 flush: {error}")))
-                    });
-                match typing {
-                    Ok(()) => restore,
-                    Err(error) => {
-                        if let Err(restore_error) = restore {
-                            tracing::warn!(%restore_error, "scratch keycode restore also failed");
-                        }
-                        Err(error)
-                    }
-                }
+                x11_type_text(&connection, text)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1538,7 +1767,46 @@ mod linux_uinput {
     mod tests {
         use super::{
             abs_setup_bytes, bank_smooth_debt, hid_to_evdev, touch_contacts, touch_separation,
+            x11_build_key_lookup, x11_keysym_for_char,
         };
+
+        #[test]
+        fn x11_key_lookup_uses_existing_keycodes_and_shift_levels() {
+            // Two keycodes, four keysyms per keycode (base, shift, group1
+            // base, group1 shift). 'd' unshifted, 'D' shifted, 's' base,
+            // 'S' shifted; keycode 250 is blank -> scratch.
+            let mut keysyms = vec![0u32; 4 * 246];
+            let base = 4 * (10 - 8);
+            keysyms[base..base + 4].copy_from_slice(&[0x64, 0x44, 0, 0]);
+            keysyms[base + 4..base + 8].copy_from_slice(&[0x73, 0x53, 0, 0]);
+            let shift_base = 4 * (50 - 8);
+            keysyms[shift_base..shift_base + 4].copy_from_slice(&[0xFFE1, 0xFFE1, 0, 0]);
+            let (unshifted, shifted, shift, scratch) =
+                x11_build_key_lookup(&keysyms, 4, 8, 255, 0);
+            assert_eq!(unshifted.get(&u32::from('d')), Some(&10));
+            assert_eq!(shifted.get(&u32::from('D')), Some(&10));
+            assert_eq!(unshifted.get(&u32::from('s')), Some(&11));
+            assert_eq!(shifted.get(&u32::from('S')), Some(&11));
+            assert_eq!(shift, Some(50));
+            assert!((200..=253).contains(&scratch));
+            let scratch_offset = 4 * (usize::from(scratch) - 8);
+            assert!(keysyms[scratch_offset..scratch_offset + 4]
+                .iter()
+                .all(|sym| *sym == 0));
+            // Active group 1 has no symbols in this synthetic map, so the
+            // lookup must not accidentally use group 0's keys.
+            let (g1_unshifted, _, _, _) = x11_build_key_lookup(&keysyms, 4, 8, 255, 1);
+            assert!(g1_unshifted.is_empty());
+        }
+
+        #[test]
+        fn x11_keysym_maps_unicode_and_control_characters() {
+            assert_eq!(x11_keysym_for_char('a'), Some(0x61));
+            assert_eq!(x11_keysym_for_char('\n'), Some(0xFF0D));
+            assert_eq!(x11_keysym_for_char('\t'), Some(0xFF09));
+            assert_eq!(x11_keysym_for_char('\r'), None);
+            assert_eq!(x11_keysym_for_char('\u{20AC}'), Some(0x0100_20AC));
+        }
 
         #[test]
         fn preserves_non_linear_linux_keypad_codes() {

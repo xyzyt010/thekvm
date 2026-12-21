@@ -16,7 +16,7 @@
 # Explicit desktop user / pinned version / source build:
 #   curl -fsSL .../install-github.sh -o /tmp/thekvm-install.sh
 #   sudo bash /tmp/thekvm-install.sh --desktop-user "$USER"
-#   sudo bash /tmp/thekvm-install.sh --version 0.9.99
+#   sudo bash /tmp/thekvm-install.sh --version 0.10.0
 #   sudo bash /tmp/thekvm-install.sh --from-source
 set -eu
 

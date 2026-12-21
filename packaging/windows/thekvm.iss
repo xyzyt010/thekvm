@@ -16,7 +16,7 @@
 #ifndef MyAppVersion
 ; Keep in sync with [workspace.package].version in Cargo.toml; CI always
 ; overrides via /DMyAppVersion=<tag>.
-#define MyAppVersion "0.9.99"
+#define MyAppVersion "0.10.0"
 #endif
 #ifndef MyAppArch
 ; Inno architecture token: x64compatible (default) or arm64. CI passes

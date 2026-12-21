@@ -75,5 +75,5 @@ else
 fi
 
 echo "TheKVM removed. Reinstall cleanly with the current release:"
-echo "  sudo apt-get install -y ./thekvm_0.9.99_\$(dpkg --print-architecture 2>/dev/null || echo amd64).deb"
+echo "  sudo apt-get install -y ./thekvm_0.10.0_\$(dpkg --print-architecture 2>/dev/null || echo amd64).deb"
 echo "then log out and back in once so group memberships apply."

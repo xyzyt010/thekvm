@@ -1,8 +1,35 @@
 # Changelog
 
 All notable changes are recorded here. Versioning follows the workspace
-version in `Cargo.toml`; `0.9.99` is the current release line and its
-assets are refreshed in place under the existing GitHub tag.
+version in `Cargo.toml`; `0.10.0` is the current release line.
+
+## 0.10.0 — smooth crossings, exact text typing, two-position Android trackpad
+
+### Desktop (Linux ↔ Linux)
+- **Entry/exit cursor spring fixed.** `warp_cursor_verified` is now
+  single-shot everywhere except Windows (where the helper park-glue race
+  exists). The old non-Windows readback retry re-warped the visible cursor up
+  to ten times while the hand kept moving after a crossing, producing the
+  split-second back-and-forth rubber-band on entry and exit.
+- **Typed text is exact.** Linux X11 text injection now types with the active
+  keyboard layout's existing keycodes and Shift levels (with XKB group and
+  Caps Lock handling) instead of remapping one scratch keycode per character;
+  out-of-layout Unicode falls back to a settled scratch remap. This removes
+  the client-translation race that turned `destroy` into `dsrryeedd`.
+
+### Android controller
+- Rotation is strictly two-position: portrait (0°) and landscape (90°),
+  driven by the gyroscope/rotation-vector sensor (accelerometer fallback) with
+  hysteresis; the Activity's screen orientation follows, using a thin header,
+  large horizontal trackpad and compact type bar in landscape.
+- Removed the Left/Right click and previous/next/rotate text buttons. A small
+  rotate icon button toggles orientation; the top bar shows the current
+  device and switches computers with a sideways touch swipe.
+- Redesigned the orientation illustration: symmetric phone silhouette with
+  matching ends, curved rotation arrows and smooth 0°↔90° animation, with no
+  text or degree readout.
+- Native rotation state normalises to 0/1; landscape touch axes are no longer
+  double-rotated now that the screen itself rotates.
 
 ## Unreleased — precise speed scaling, Linux↔Linux control continuity + clipboard/autostart fixes
 

@@ -480,7 +480,7 @@ impl Controller {
             pointer_speed: Mutex::new(store.pointer_speed.clamp(0.4, 4.0)),
             scroll_speed: Mutex::new(store.scroll_speed.clamp(0.4, 4.0)),
             natural_scroll: Mutex::new(store.natural_scroll),
-            rotation: Mutex::new(store.rotation.rem_euclid(4)),
+            rotation: Mutex::new(store.rotation.rem_euclid(2)),
             click_gen: Arc::new(AtomicU64::new(0)),
             hold_gen: Arc::new(AtomicU64::new(0)),
             multi_finger: Arc::new(AtomicBool::new(false)),
@@ -785,12 +785,14 @@ impl Controller {
     // ---- Feel settings -----------------------------------------------------
 
     fn rotate(&self, dx: f32, dy: f32) -> (f32, f32) {
-        match *self.rotation.lock().unwrap() & 3 {
-            1 => (dy, -dx),
-            2 => (-dx, -dy),
-            3 => (-dy, dx),
-            _ => (dx, dy),
-        }
+        // Rotation only has two positions now (0 = portrait, 1 =
+        // landscape) and the Android activity's own orientation follows
+        // it, so MotionEvent x/y are already expressed in the upright
+        // screen's axes. Swapping them again would double-rotate touches
+        // (landscape drag right would move the pointer up). Identity is
+        // the honest mapping in both positions.
+        let _ = *self.rotation.lock().unwrap();
+        (dx, dy)
     }
 
     fn pointer_gain(&self) -> f32 {
@@ -835,14 +837,9 @@ impl Controller {
     /// dp already contains the density normalization.
     fn desktop_factor(&self) -> f32 {
         let width = self.active_desktop_width.load(Ordering::Relaxed);
-        let odd_rotation = (*self.rotation.lock().unwrap() & 3) % 2 == 1;
-        let pad = f32::from_bits(
-            if odd_rotation {
-                self.pad_h_dp.load(Ordering::Relaxed)
-            } else {
-                self.pad_w_dp.load(Ordering::Relaxed)
-            },
-        );
+        // The view rotates with the screen, so its width is always the
+        // horizontal travel axis in the current orientation.
+        let pad = f32::from_bits(self.pad_w_dp.load(Ordering::Relaxed));
         if (640..=16384).contains(&width) && pad > 1.0 {
             ((0.25 * width as f32 / pad) / 1.4).clamp(0.3, 4.3)
         } else {
@@ -936,16 +933,28 @@ impl Controller {
         self.emit();
     }
 
-    fn cycle_rotation(&self) {
-        let next = {
+    /// Set the single supported rotation position: 0 = portrait, 1 =
+    /// landscape (90 degrees). Anything else normalises into those two.
+    fn set_rotation(&self, rotation: i32) {
+        let next = rotation.rem_euclid(2);
+        {
             let mut r = self.rotation.lock().unwrap();
-            *r = (*r + 1) & 3;
-            *r
-        };
-        let side = next % 2 == 1;
+            if *r == next {
+                // Still make sure persisted legacy 180/270 values migrate.
+                let mut store = self.store();
+                if store.rotation != next || store.horizontal_mode != (next == 1) {
+                    store.rotation = next;
+                    store.horizontal_mode = next == 1;
+                    store.save(&self.data_dir);
+                }
+                return;
+            }
+            *r = next;
+        }
+        let side = next == 1;
         *self.horizontal_mode.lock().unwrap() = side;
-        // Fractional carries are denominated in rotated/output axes:
-        // zero them so a mid-touch rotation toggle cannot mix frames.
+        // Fractional carries are denominated in output axes: zero them so
+        // a mid-touch orientation change cannot mix frames.
         {
             let mut touch = self.touch.lock().unwrap();
             touch.frac_dx = 0.0;
@@ -962,6 +971,11 @@ impl Controller {
         store.horizontal_mode = side;
         store.save(&self.data_dir);
         self.emit();
+    }
+
+    fn cycle_rotation(&self) {
+        let current = *self.rotation.lock().unwrap();
+        self.set_rotation(current + 1);
     }
 
     fn set_paste_mode(&self, value: bool) {
@@ -2178,6 +2192,17 @@ pub extern "system" fn Java_dev_thekvm_app_Native_nativeCycleRotation(
 ) {
     if let Some(controller) = controller() {
         controller.cycle_rotation();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_thekvm_app_Native_nativeSetRotation(
+    _env: JNIEnv,
+    _class: JClass,
+    rotation: jint,
+) {
+    if let Some(controller) = controller() {
+        controller.set_rotation(rotation);
     }
 }
 

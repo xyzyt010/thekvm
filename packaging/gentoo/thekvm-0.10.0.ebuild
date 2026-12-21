@@ -3,7 +3,7 @@
 
 EAPI=8
 
-# Pinned from Cargo.lock in TheKVM 0.9.99. Keeping this list complete lets
+# Pinned from Cargo.lock in TheKVM 0.10.0. Keeping this list complete lets
 # cargo.eclass unpack the crate registry under Portage's network sandbox.
 CRATES="
 	ab_glyph@0.2.32

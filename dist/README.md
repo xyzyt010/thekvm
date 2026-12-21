@@ -1,15 +1,14 @@
 # TheKVM — install & first pairing
 
-Current release: **0.9.99** (assets refreshed under the existing
-`v0.9.99` GitHub tag; verify any download against `SHA256SUMS.txt` in
-the same release).
+Current release: **0.10.0** (`v0.10.0` GitHub tag). Verify any download
+against `SHA256SUMS.txt` in the same release.
 
 ## Install — 60 seconds
 
 ### Windows 10/11 (x86_64 and ARM64)
 
-Download `thekvm-0.9.99-setup.exe` (x64) or
-`thekvm-0.9.99-setup-arm64.exe` (ARM64) from
+Download `thekvm-0.10.0-setup.exe` (x64) or
+`thekvm-0.10.0-setup-arm64.exe` (ARM64) from
 <https://github.com/xyzyt010/thekvm/releases/latest> and run it: dark-grey
 modern wizard (device name + lock-screen options), then it stops any old
 service, installs to Program Files, registers/starts the LocalSystem
@@ -24,8 +23,8 @@ checksum, runs setup silently):
 irm https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/windows/install-one-liner.ps1 | iex
 ```
 
-Manual zip: `thekvm-0.9.99-windows-x86_64.zip` or
-`thekvm-0.9.99-windows-arm64.zip` — extract and run `install-service.ps1`
+Manual zip: `thekvm-0.10.0-windows-x86_64.zip` or
+`thekvm-0.10.0-windows-arm64.zip` — extract and run `install-service.ps1`
 from an elevated PowerShell. Windows ARM64 builds are CI-compiled; physical
 lock-screen/multi-monitor validation on ARM64 hardware is still pending.
 
@@ -38,10 +37,10 @@ One paste handles architecture (x86_64/ARM64) and package manager
 curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash
 ```
 
-Or manually: `thekvm_0.9.99_amd64.deb` (or `thekvm_0.9.99_arm64.deb`) →
-`sudo apt install ./thekvm_0.9.99_amd64.deb`; tarball →
+Or manually: `thekvm_0.10.0_amd64.deb` (or `thekvm_0.10.0_arm64.deb`) →
+`sudo apt install ./thekvm_0.10.0_amd64.deb`; tarball →
 `sudo sh install.sh`. Native source packages: `thekvm.spec` (Fedora/RHEL/openSUSE),
-`PKGBUILD` (Arch), and `packaging/gentoo/thekvm-0.9.99.ebuild` (Gentoo) in
+`PKGBUILD` (Arch), and `packaging/gentoo/thekvm-0.10.0.ebuild` (Gentoo) in
 the repo.
 
 **Log out and back in once** after a Linux install so the `thekvm` and

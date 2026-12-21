@@ -1482,7 +1482,7 @@ export component AppWindow inherits Window {
     // ---- guide --------------------------------------------------------
     in-out property <int> guide-page: 0;
     in-out property <int> guide-offset: 0; // 0 first-run (6 pages), 2 reopened (4 pages)
-    in-out property <string> app-version: "0.9.99";
+    in-out property <string> app-version: "0.10.0";
 
     // ---- mock flow helpers --------------------------------------------
     function role-sentence() -> string {
@@ -3543,7 +3543,7 @@ export component AppWindow inherits Window {
                                         spacing: 3px;
                                         horizontal-stretch: 1;
                                         Text { text: "Install TheKVM on the other computer:"; color: Theme.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
-                                        Text { text: "Windows | download thekvm-0.9.99-setup.exe from github.com/xyzyt010/thekvm/releases/latest and run it."; color: Theme.muted; font-size: 13px; font-family: "Consolas, monospace"; wrap: word-wrap; }
+                                        Text { text: "Windows | download the latest thekvm Windows installer (.exe) from github.com/xyzyt010/thekvm/releases/latest and run it."; color: Theme.muted; font-size: 13px; font-family: "Consolas, monospace"; wrap: word-wrap; }
                                         Text { text: "Linux | curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linux/install-github.sh | sudo bash"; color: Theme.muted; font-size: 13px; font-family: "Consolas, monospace"; wrap: word-wrap; }
                                         Text { text: "Android | TheKVM-Android-Material3.apk from the same releases page (sideload it)."; color: Theme.muted; font-size: 13px; font-family: "Consolas, monospace"; wrap: word-wrap; }
                                     }

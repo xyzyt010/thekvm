@@ -11,7 +11,7 @@ cd "$BUILD_DIR"
 # Version and architecture are env-driven (CI passes the tag + the
 # runner's dpkg arch) so one script builds amd64 and arm64 .debs; the
 # defaults keep the documented Mint x86_64 build unchanged.
-VER="${THEKVM_VERSION:-0.9.99}"
+VER="${THEKVM_VERSION:-0.10.0}"
 ARCH="${THEKVM_ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 # glibc baseline of the release binaries built on Ubuntu 24.04. Override
 # when building a .deb against an older target toolchain (e.g. Debian 12).

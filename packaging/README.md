@@ -110,7 +110,7 @@ edge-based rather than a global desktop hook. The packaged system and user contr
 
 The ebuild and overlay instructions are in
 [`packaging/gentoo/`](gentoo/README.md):
-`thekvm-0.9.99.ebuild` (with `metadata.xml`) pins all crates from
+`thekvm-0.10.0.ebuild` (with `metadata.xml`) pins all crates from
 `Cargo.lock` for offline builds, installs the binaries, units, udev rule,
 modules-load entry, desktop/autostart entries, icon and LICENSE, and creates
 the `thekvm` service group/user in `pkg_postinst`. It targets systemd-based

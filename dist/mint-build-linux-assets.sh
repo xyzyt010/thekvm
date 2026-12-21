@@ -33,4 +33,4 @@ cp /home/hs01/thekvm/packaging/linux/install.sh \
    "stage/TheKVM-Linux-${TAR_ARCH}/"
 tar czf "TheKVM-Linux-${TAR_ARCH}.tar.gz" -C stage "TheKVM-Linux-${TAR_ARCH}"
 echo "=== hashes ==="
-sha256sum in/kvm-ui in/kvm-daemon "thekvm_0.9.99_${ARCH}.deb" "TheKVM-Linux-${TAR_ARCH}.tar.gz"
+sha256sum in/kvm-ui in/kvm-daemon "thekvm_0.10.0_${ARCH}.deb" "TheKVM-Linux-${TAR_ARCH}.tar.gz"

@@ -11,7 +11,7 @@
 # so sha256sums carries the real tarball hash instead of SKIP.
 
 pkgname=thekvm
-pkgver=0.9.99
+pkgver=0.10.0
 pkgrel=1
 pkgdesc="Cross-OS keyboard/mouse sharing over QUIC (Windows + Linux)"
 arch=('x86_64' 'aarch64')

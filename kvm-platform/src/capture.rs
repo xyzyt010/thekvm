@@ -185,6 +185,20 @@ pub fn virtual_centre() -> Option<(u32, u32)> {
 /// the single-shot behaviour. Final failure is logged here so discarded
 /// results upstream still leave evidence.
 pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
+    // Only Windows has an out-of-process capture helper whose park glue
+    // can race a warp. On every other platform warp_cursor is
+    // synchronous and lands exactly once; re-warping on a readback
+    // mismatch there is actively harmful: the user's hand is still
+    // moving right after a crossing/return, so the old retry loop
+    // yanked the visible cursor back to the landing pixel up to ten
+    // times over ~300ms — the "spring back and forth" glitch on
+    // entry and exit. Single-shot is both honest and smooth.
+    #[cfg(not(target_os = "windows"))]
+    {
+        return warp_cursor(x, y);
+    }
+    #[cfg(target_os = "windows")]
+    {
     const TOLERANCE_PX: i64 = 8;
     fn landed(actual: Option<(u32, u32)>, x: u32, y: u32) -> Option<bool> {
         actual.map(|(cx, cy)| {
@@ -253,6 +267,7 @@ pub fn warp_cursor_verified(x: u32, y: u32) -> Result<(), PlatformError> {
         "warp_cursor_verified: cursor did not land on the warp target after retries"
     );
     Err(PlatformError::Capture("warp did not land on target".into()))
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

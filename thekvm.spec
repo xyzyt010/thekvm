@@ -14,7 +14,7 @@
 %global debug_package %{nil}
 
 Name:           thekvm
-Version:        0.9.99
+Version:        0.10.0
 Release:        1%{?dist}
 Summary:        Cross-OS keyboard/mouse sharing over QUIC (Windows + Linux)
 License:        GPL-3.0-or-later
@@ -124,5 +124,8 @@ fi
 %config(noreplace) %{_sysconfdir}/xdg/autostart/thekvm-ui.desktop
 
 %changelog
+* Tue Dec 22 2026 TheKVM project <https://github.com/xyzyt010/thekvm> - 0.10.0-1
+- Smooth Linux crossings, exact X11 text injection, Android two-position rotation UI
+
 * Sun Dec 13 2026 TheKVM project <https://github.com/xyzyt010/thekvm> - 0.9.99-1
 - Initial RPM packaging for Fedora-family distros.

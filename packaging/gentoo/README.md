@@ -1,11 +1,11 @@
 # Gentoo ebuild
 
-TheKVM **0.9.99** package for systemd-based Gentoo (X11 and Wayland sessions,
+TheKVM **0.10.0** package for systemd-based Gentoo (X11 and Wayland sessions,
 amd64 and arm64).
 
 ## Files
 
-- `thekvm-0.9.99.ebuild` — source ebuild using `cargo.eclass`; `CRATES` is
+- `thekvm-0.10.0.ebuild` — source ebuild using `cargo.eclass`; `CRATES` is
   pinned to this tree's `Cargo.lock`, so crates are fetched from crates.io and
   builds work under Portage's network sandbox.
 - `metadata.xml` — package metadata for the overlay.
@@ -17,16 +17,16 @@ Manifest:
 
 ```sh
 mkdir -p /var/db/repos/local/net-misc/thekvm
-cp packaging/gentoo/thekvm-0.9.99.ebuild packaging/gentoo/metadata.xml \
+cp packaging/gentoo/thekvm-0.10.0.ebuild packaging/gentoo/metadata.xml \
    /var/db/repos/local/net-misc/thekvm/
 cd /var/db/repos/local/net-misc/thekvm
-ebuild thekvm-0.9.99.ebuild manifest
+ebuild thekvm-0.10.0.ebuild manifest
 emerge -av net-misc/thekvm
 ```
 
-The ebuild fetches the GitHub source tarball for tag `v0.9.99`
-(`https://github.com/xyzyt010/thekvm/archive/refs/tags/v0.9.99.tar.gz`,
-unpacked as `thekvm-0.9.99`) plus the crate tarballs from crates.io.
+The ebuild fetches the GitHub source tarball for tag `v0.10.0`
+(`https://github.com/xyzyt010/thekvm/archive/refs/tags/v0.10.0.tar.gz`,
+unpacked as `thekvm-0.10.0`) plus the crate tarballs from crates.io.
 
 ## Installed files
 

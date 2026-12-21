@@ -52,6 +52,9 @@ final class Native {
 
     static native void nativeCycleRotation();
 
+    /** Set the single supported orientation: 0 = portrait, 1 = landscape (90°). */
+    static native void nativeSetRotation(int rotation);
+
     static native void nativeSetPasteMode(boolean value);
 
     /** @return false when no computer is live (Java keeps the text). */

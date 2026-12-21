@@ -1,4 +1,4 @@
-# Platform and packaging support matrix (0.9.99)
+# Platform and packaging support matrix (0.10.0)
 
 This page separates what this repository **builds/checks in CI** from what has
 been **physically verified** on hardware. "Builds in CI" is not a promise that
@@ -12,7 +12,7 @@ without validation on that machine.
 | Debian / Ubuntu / Mint | x86_64 (`amd64`), ARM64 (`arm64`) | `packaging/linux/build-deb.sh`, `.deb` from release, or `install-github.sh` | Linux x86_64 CI (`ubuntu-24.04`) tests/builds/release; native ARM64 CI (`ubuntu-24.04-arm`) checks/builds/release | x86_64 X11 validated on Linux Mint during development; Wayland portal flow and ARM64 desktop need hardware validation |
 | Fedora / RHEL / openSUSE | x86_64, aarch64 | `thekvm.spec` or portable tarball via `install-github.sh` | Same native Linux CI/release builds | RPM build itself not run in this sandbox; package names are conditionalized for Fedora/openSUSE; physical validation pending |
 | Arch Linux | x86_64, aarch64 (`arch=('x86_64' 'aarch64')`) | `PKGBUILD` or portable tarball | Native CI compiles the same sources for x86_64 and ARM64 | `PKGBUILD` has not been run with `makepkg` here; run `updpkgsums` to replace `sha256sums=('SKIP')` with the tag tarball hash |
-| Gentoo | ~amd64, ~arm64 | `packaging/gentoo/thekvm-0.9.99.ebuild` + `metadata.xml`, or portable tarball | Ebuild is syntax-checked only in this environment (no Portage/crates fetch here); `CRATES` is generated from `Cargo.lock` for offline sandboxed builds | Needs `emerge` validation on a real Gentoo system; requires systemd + udev |
+| Gentoo | ~amd64, ~arm64 | `packaging/gentoo/thekvm-0.10.0.ebuild` + `metadata.xml`, or portable tarball | Ebuild is syntax-checked only in this environment (no Portage/crates fetch here); `CRATES` is generated from `Cargo.lock` for offline sandboxed builds | Needs `emerge` validation on a real Gentoo system; requires systemd + udev |
 | Void / Alpine | x86_64, ARM64 (Void) | portable tarball via `install-github.sh` | Same compiled release binaries | Not a turnkey systemd package: Alpine's default init is OpenRC and Void may use runit. The packaged units require systemd; on non-systemd systems install manually and run `kvm-daemon serve`/`connect` under your init. |
 
 ### glibc baseline and architecture notes

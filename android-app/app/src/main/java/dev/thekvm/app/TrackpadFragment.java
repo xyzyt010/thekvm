@@ -1,15 +1,17 @@
 package dev.thekvm.app;
 
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.content.Context;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -17,7 +19,7 @@ import androidx.fragment.app.Fragment;
 
 import dev.thekvm.app.databinding.FragmentTrackpadBinding;
 
-/** The live trackpad: status header, gesture surface, click/type controls. */
+/** The live trackpad: thin device header, gesture surface, compact type bar. */
 public class TrackpadFragment extends Fragment implements NativeBridge.Listener {
 
     private FragmentTrackpadBinding binding;
@@ -26,6 +28,11 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
     private long lastTextSeq;
     private final android.os.Handler ackTimeout = new android.os.Handler(android.os.Looper.getMainLooper());
     private Runnable ackTimeoutRun;
+
+    private float headerDownX;
+    private float headerDownY;
+    private String lastActiveFingerprint = "";
+    private static boolean hintDismissed;
 
     @Nullable
     @Override
@@ -37,23 +44,23 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
         Native.nativeSetDensity(Math.max(0.1f,
                 requireContext().getResources().getDisplayMetrics().density));
 
-        binding.trackpad.setListener(() ->
-                binding.trackpadHint.setVisibility(View.GONE));
+        binding.trackpad.setListener(() -> {
+            hintDismissed = true;
+            binding.trackpadHint.setVisibility(View.GONE);
+        });
+        if (hintDismissed) {
+            binding.trackpadHint.setVisibility(View.GONE);
+        }
         // Per-desktop auto-calibration input: live pad size in dp.
         binding.trackpad.setPadSizeListener((wDp, hDp) ->
                 Native.nativeSetPadSize(wDp, hDp));
-        // Initialize the orientation strip immediately; repeated state
-        // snapshots with the same rotation are ignored by the view.
+        // Initialize the orientation illustration; it animates across the
+        // Activity recreation that follows a screen-orientation change.
         binding.orientationIndicator.setTrackpadRotation(NativeBridge.get().state().rotation);
 
-        binding.leftClick.setOnClickListener(v -> Native.nativeClick(0));
-        binding.rightClick.setOnClickListener(v -> Native.nativeClick(1));
-        binding.rotate.setOnClickListener(v -> Native.nativeCycleRotation());
+        binding.rotate.setOnClickListener(v -> MainActivity.toggleTrackpadRotation());
         binding.disconnect.setOnClickListener(v -> Native.nativeStop(""));
-        // Crossing to another connected computer: the same engine path
-        // as the two-finger sideways swipe, as explicit buttons.
-        binding.prevComputer.setOnClickListener(v -> Native.nativeSwitchNext(-1));
-        binding.nextComputer.setOnClickListener(v -> Native.nativeSwitchNext(1));
+        setupHeaderSwipe();
 
         binding.send.setOnClickListener(v -> sendText());
         binding.textInput.setOnEditorActionListener((v, actionId, event) -> {
@@ -65,6 +72,32 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
             return false;
         });
         return binding.getRoot();
+    }
+
+    /** Swipe sideways anywhere on the device header to switch computers. */
+    private void setupHeaderSwipe() {
+        final float threshold = 44f * getResources().getDisplayMetrics().density;
+        binding.headerCard.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    headerDownX = event.getRawX();
+                    headerDownY = event.getRawY();
+                    return true;
+                case MotionEvent.ACTION_UP: {
+                    float dx = event.getRawX() - headerDownX;
+                    float dy = event.getRawY() - headerDownY;
+                    if (Math.abs(dx) >= threshold
+                            && Math.abs(dx) > Math.abs(dy) * 1.4f) {
+                        Native.nativeSwitchNext(dx < 0f ? 1 : -1);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    return true;
+                default:
+                    return true;
+            }
+        });
     }
 
     private void sendText() {
@@ -80,8 +113,8 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
             // field and say so, instead of silently clearing text that
             // never sent.
             binding.textInput.requestFocus();
-            android.widget.Toast.makeText(requireContext(),
-                    R.string.not_connected_keep_text, android.widget.Toast.LENGTH_LONG).show();
+            Toast.makeText(requireContext(),
+                    R.string.not_connected_keep_text, Toast.LENGTH_LONG).show();
             return;
         }
         // Queued is not delivered: hold the text until the desktop acks
@@ -151,23 +184,62 @@ public class TrackpadFragment extends Fragment implements NativeBridge.Listener 
                 pendingText = null;
                 cancelAckTimeout();
                 if (!state.textOk) {
-                    android.widget.Toast.makeText(requireContext(),
-                            R.string.text_not_delivered, android.widget.Toast.LENGTH_LONG).show();
+                    Toast.makeText(requireContext(),
+                            R.string.text_not_delivered, Toast.LENGTH_LONG).show();
                     binding.textInput.requestFocus();
                 }
             }
         }
         binding.orientationIndicator.setTrackpadRotation(state.rotation);
-        binding.connectedName.setText(
-                state.connectedName.isEmpty() ? getString(R.string.nav_trackpad) : state.connectedName);
-        String status = state.status;
-        if (state.connected.size() > 1) {
-            status = status + " · " + state.connected.size() + " computers — swipe sideways with two fingers to cross";
+        String name = state.connectedName.isEmpty()
+                ? getString(R.string.nav_trackpad)
+                : state.connectedName;
+        boolean activeChanged = !lastActiveFingerprint.isEmpty()
+                && !state.activeFingerprint.isEmpty()
+                && !state.activeFingerprint.equals(lastActiveFingerprint);
+        if (activeChanged) {
+            int n = state.connected.size();
+            int oldIndex = -1;
+            int newIndex = -1;
+            for (int i = 0; i < n; i++) {
+                Device device = state.connected.get(i);
+                if (device.fingerprint.equals(lastActiveFingerprint)) {
+                    oldIndex = i;
+                }
+                if (device.fingerprint.equals(state.activeFingerprint)) {
+                    newIndex = i;
+                }
+            }
+            int direction = 1;
+            if (oldIndex >= 0 && newIndex >= 0 && n > 0) {
+                direction = (((newIndex - oldIndex + n) % n) == 1) ? 1 : -1;
+            }
+            float shift = 28f * getResources().getDisplayMetrics().density * direction;
+            binding.connectedName.animate().cancel();
+            binding.connectedName.setTranslationX(shift);
+            binding.connectedName.setAlpha(0.25f);
+            binding.connectedName.setText(name);
+            binding.connectedName.animate()
+                    .translationX(0f)
+                    .alpha(1f)
+                    .setDuration(170)
+                    .start();
+        } else {
+            binding.connectedName.setText(name);
+        }
+        if (!state.activeFingerprint.isEmpty()) {
+            lastActiveFingerprint = state.activeFingerprint;
+        }
+        String status;
+        if (state.reconnecting) {
+            status = "Reconnecting…";
+        } else if (state.connected.size() > 1) {
+            status = "Live · " + state.connected.size()
+                    + " computers · swipe top bar to switch";
+        } else {
+            status = "Live · connected";
         }
         binding.trackpadStatus.setText(status);
-        boolean multi = state.connected.size() > 1;
-        binding.prevComputer.setEnabled(multi);
-        binding.nextComputer.setEnabled(multi);
         int dot = state.reconnecting
                 ? Color.parseColor("#FACC15")
                 : Color.parseColor("#22C55E");

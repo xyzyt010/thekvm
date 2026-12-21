@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/xyzyt010/thekvm/main/packaging/linu
 
 Native sources: [`thekvm.spec`](thekvm.spec) (Fedora/RHEL/openSUSE) ·
 [`PKGBUILD`](PKGBUILD) (Arch) ·
-[`packaging/gentoo/thekvm-0.9.99.ebuild`](packaging/gentoo/thekvm-0.9.99.ebuild)
+[`packaging/gentoo/thekvm-0.10.0.ebuild`](packaging/gentoo/thekvm-0.10.0.ebuild)
 (Gentoo). Log out and back in once on Linux so the `thekvm`/`input` groups
 apply.
 

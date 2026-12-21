@@ -14,8 +14,6 @@
     <string name="watch_no_results">No results yet — search for a movie or show above.</string>
     <string name="watch_searching">Searching…</string>
     <string name="watch_failed">Could not reach simplex. Check the connection and try again.</string>
-    <string name="prev_computer">Previous computer</string>
-    <string name="next_computer">Next computer</string>
     <string name="not_connected_keep_text">Not connected — text kept, connect a computer first.</string>
     <string name="text_not_delivered">Text didn\'t arrive on the computer — kept here, tap Send to retry.</string>
 
@@ -35,9 +33,7 @@
     <string name="connected">Connected</string>
     <string name="known">Paired</string>
 
-    <string name="trackpad_hint">Drag to move the pointer. Tap to click, two-finger drag to scroll, pinch to zoom. Two-finger swipe sideways crosses to the next computer.</string>
-    <string name="left_click">Left click</string>
-    <string name="right_click">Right click</string>
+    <string name="trackpad_hint">Drag to move · tap to click · two-finger tap for right click · two-finger drag to scroll · pinch to zoom · swipe the top bar to switch computer</string>
     <string name="type_text">Type text on the computer</string>
     <string name="send">Send</string>
     <string name="paste_mode">Paste mode (Ctrl+V)</string>
@@ -46,16 +42,13 @@
     <string name="settings_pointer">Pointer speed</string>
     <string name="settings_scroll">Scroll speed</string>
     <string name="settings_natural">Natural scrolling</string>
-    <string name="settings_rotation">Trackpad rotation</string>
     <string name="settings_paste">Paste mode (Ctrl+V)</string>
     <string name="settings_about">About</string>
     <string name="settings_version">TheKVM %1$s</string>
     <string name="settings_about_text">Controller-only Android app. The pointer and gestures drive the selected computer over an encrypted QUIC link; pairing is approved on the computer.</string>
     <string name="rotate">Rotate</string>
     <string name="ok">OK</string>
-    <string name="accessibility_rotation">Rotate the trackpad</string>
-    <string name="orientation_caption">Trackpad orientation</string>
-    <string name="orientation_degrees">%1$d°</string>
-    <string name="accessibility_orientation">Trackpad orientation: %1$d degrees</string>
-    <string name="accessibility_orientation_initial">Trackpad orientation: 0 degrees</string>
+    <string name="accessibility_rotation">Rotate trackpad and screen orientation</string>
+    <string name="accessibility_orientation_portrait">Trackpad orientation: portrait</string>
+    <string name="accessibility_orientation_landscape">Trackpad orientation: landscape</string>
 </resources>

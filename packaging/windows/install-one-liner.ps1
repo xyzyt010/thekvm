@@ -13,10 +13,10 @@
     against the release SHA256SUMS.txt when published, and runs it
     silently. Pin a version with:
 
-        & ([scriptblock]::Create((irm .../install-one-liner.ps1))) -Version 0.9.99
+        & ([scriptblock]::Create((irm .../install-one-liner.ps1))) -Version 0.10.0
 
 .PARAMETER Version
-    Release version to install ("latest" by default, or e.g. "0.9.99").
+    Release version to install ("latest" by default, or e.g. "0.10.0").
 #>
 param(
     [string]$Version = "latest"

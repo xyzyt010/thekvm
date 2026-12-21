@@ -46,7 +46,6 @@ public class SettingsFragment extends Fragment implements NativeBridge.Listener 
                 Native.nativeSetPasteMode(isChecked);
             }
         });
-        binding.rotateButton.setOnClickListener(v -> Native.nativeCycleRotation());
 
         try {
             String version = requireContext().getPackageManager()
